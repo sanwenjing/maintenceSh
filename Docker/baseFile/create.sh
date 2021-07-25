@@ -1,6 +1,6 @@
 #!/bin/sh
-sn=eyeos
-ver=2.5
+sn=joomla
+ver=20210725
 echo "Building a server for $sn?(y/n)"
 read key
 if [ $key = 'y' ]; then

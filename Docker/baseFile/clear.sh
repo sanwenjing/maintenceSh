@@ -1,6 +1,6 @@
 #!/bin/sh
-target=eyeos
-ver=2.5
+target=joomla
+ver=20210725
 images=repo.local.com/$target:$ver
 
 docker stop $target

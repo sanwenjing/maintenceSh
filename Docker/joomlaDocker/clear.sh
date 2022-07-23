@@ -14,3 +14,15 @@ docker images
 
 
 fi
+echo "Building a server for $target?(y/n)"
+read key
+if [ $key = 'y' ]; then
+docker run --restart=always -d \
+    --name $target \
+    -p 80:80 \
+    -p 443:443 \
+repo.local.com/$target:$ver    
+#sanwenjing/np:1.0
+fi
+echo "Visit web http://localhost/ via webrower"
+

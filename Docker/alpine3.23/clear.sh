@@ -1,6 +1,6 @@
 #!/bin/sh
-target=web
-ver=1.1
+target=ssh-alpine
+ver=1.0
 images=repo.local.com/$target:$ver
 
 echo "clear $target and delete $images(y/n)"
@@ -27,7 +27,7 @@ if [ $key = 'y' ]; then
 
 docker run --restart=always -d \
     --name $target \
-    -p 80:80 \
+    -p 2222:22 \
     -v /html:/html \
 $images
 docker logs $target

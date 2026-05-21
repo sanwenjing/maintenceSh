@@ -1,0 +1,11 @@
+version: '3.3'
+services:
+  serv1:
+    image: docker.1ms.run/mattermost/focalboard
+    container_name: focalboard
+    ports:
+      - 8080:8000
+#    volumes:
+#      - /root/data/kityminder:/var/www/localhost/htdocs
+    restart:
+      unless-stopped

@@ -54,16 +54,9 @@ RUN sed -i "s|https://dl-cdn.alpinelinux.org|http://repo.local.com:8080|g" /etc/
  && echo Asia/Shanghai > /etc/timezone \
  && apk del tzdata
 
-# ---- 语音识别：whisper.cpp（本机离线，不联网、不需要密钥）----
-# 上游没有 alpine 包，单独编一个静态链接的 whisper-cli（1.7MB），
-# 只依赖镜像本来就有的 libstdc++，运行期不背包袱。
-FROM repo.local.com/alpine:v3.23 AS whisperbuild
-RUN apk add --no-cache build-base cmake curl \
- && curl -sL -o /tmp/w.tar.gz https://ghproxy.net/https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v1.7.4.tar.gz \
- && mkdir -p /w && tar xzf /tmp/w.tar.gz -C /w --strip-components=1 \
- && cd /w && cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
-      -DWHISPER_BUILD_TESTS=OFF -DGGML_OPENMP=OFF >/dev/null \
- && cmake --build build -j4 --target whisper-cli >/dev/null
+# ---- 语音识别：whisper.cpp 已移出本镜像 ----
+# ASR+TTS 属于独立项目（/root/git/maintenceSh/Docker/fs-voice/），不进这个镜像，
+# 保持「一台电话交换机」的单一职责，体积也不再膨胀。
 
 # ---- 主镜像 ----
 FROM repo.local.com/alpine:v3.23
@@ -82,7 +75,7 @@ RUN apk add --no-cache \
       php83-simplexml php83-dom php83-xmlreader php83-xmlwriter \
       php83-bcmath php83-pgsql php83-sodium \
       postgresql16 postgresql16-client \
-      sox espeak-ng py3-onnxruntime py3-numpy \
+      sox \
       zip unzip \
       s6-overlay \
  && rm -rf /usr/share/freeswitch/fonts /usr/share/freeswitch/htdocs \
@@ -114,24 +107,12 @@ RUN mkdir -p /var/www/fusionpbx \
 # ---- 运行时文件（s6 服务定义、nginx 站点、PHP 配置、初始化脚本）----
 COPY rootfs/ /
 
-# ---- 语音模型（离线）：识别用 whisper tiny（31MB），合成用 piper 中文音色（60MB）----
-# 都是纯数据文件，构建时一次拉齐，运行期不联网。
-COPY --from=whisperbuild /w/build/bin/whisper-cli /opt/voice/bin/whisper-cli
-RUN mkdir -p /opt/voice/models /opt/voice/sounds /tmp/ai \
- && chmod +x /opt/voice/bin/whisper-cli \
- && wget -q -O /opt/voice/models/ggml-tiny-q5_1.bin \
-      https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main/ggml-tiny-q5_1.bin \
- && wget -q -O /opt/voice/models/piper-zh.onnx \
-      https://hf-mirror.com/rhasspy/piper-voices/resolve/main/zh/zh_CN/huayan/medium/zh_CN-huayan-medium.onnx \
- && wget -q -O /opt/voice/models/piper-zh.onnx.json \
-      https://hf-mirror.com/rhasspy/piper-voices/resolve/main/zh/zh_CN/huayan/medium/zh_CN-huayan-medium.onnx.json \
- && ls -lh /opt/voice/models/
+# ---- 语音模型：不在本镜像内（ASR/TTS 见独立镜像 fs-voice）----
 
 RUN find /etc/s6-overlay/s6-rc.d -type f -name run -print0 \
       | xargs -0 chmod +x \
  && chmod +x /usr/local/bin/fs-pbx-bootstrap.sh /usr/local/bin/fs-pbx-fix-conf.sh \
              /usr/local/bin/fs-pbx-cleanup.sh /usr/local/bin/fs-pbx-notify.sh \
-             /opt/voice/bin/fs-pbx-voice-turn.sh \
              /etc/cont-init.d/*.sh \
  && ln -sf /usr/local/bin/fs-pbx-notify.sh /usr/local/bin/fs-pbx-notify \
  && chmod 600 /etc/crontabs/root \

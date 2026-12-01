@@ -1,0 +1,59 @@
+# fs-pbx 一键启动
+#
+#   cd /root/git/maintenceSh/Docker/fs-pbx
+#   docker compose up -d          # 启动
+#   docker compose logs -f        # 看日志
+#   docker compose down           # 停止（数据在宿主机目录里，不会丢）
+#
+# 说明：
+#   * 用 host 网络：FreeSWITCH 要直接占用 5060 和整段 RTP 端口，做 NAT 又平白加一层。
+#   * 三个挂载点是语音系统的全部身家（数据库、录音、留言），换镜像不换目录。
+#   * 环境变量都有默认值，要改就在同目录放一个 .env，或者直接改下面。
+
+services:
+  fs-pbx:
+    image: repo.local.com/fs-pbx:0.27
+    container_name: fs-pbx
+    restart: unless-stopped
+    network_mode: host
+
+    environment:
+      # 域 / 管理员
+      FPBX_DOMAIN: ${FPBX_DOMAIN:-192.168.31.150}
+      FPBX_ADMIN_USER: ${FPBX_ADMIN_USER:-admin}
+      FPBX_ADMIN_PASS: ${FPBX_ADMIN_PASS:-FusionPBX2026!}
+      FPBX_LANGUAGE: ${FPBX_LANGUAGE:-zh-cn}
+
+      # 首次启动自动创建的分机（逗号分隔），密码留空则随机生成并打在启动日志
+      FPBX_DEFAULT_EXTENSIONS: ${FPBX_DEFAULT_EXTENSIONS:-1001,1002}
+      FPBX_DEFAULT_EXT_PASS: ${FPBX_DEFAULT_EXT_PASS:-}
+
+      # RTP 端口段：3000 个口，公网安全组只放这一段
+      FPBX_RTP_START: ${FPBX_RTP_START:-16384}
+      FPBX_RTP_END: ${FPBX_RTP_END:-19384}
+
+      # 磁盘增长控制：录音 / 话单 / 留言 / 杂项各保留多少天
+      FPBX_KEEP_RECORDINGS_DAYS: ${FPBX_KEEP_RECORDINGS_DAYS:-30}
+      FPBX_KEEP_CDR_DAYS: ${FPBX_KEEP_CDR_DAYS:-30}
+      FPBX_KEEP_VOICEMAIL_DAYS: ${FPBX_KEEP_VOICEMAIL_DAYS:-30}
+      FPBX_KEEP_MISC_DAYS: ${FPBX_KEEP_MISC_DAYS:-30}
+
+    volumes:
+      - ${FPBX_DATA_DIR:-/srv/fs-pbx}/pg:/var/lib/postgresql
+      - ${FPBX_DATA_DIR:-/srv/fs-pbx}/recordings:/var/lib/freeswitch/recordings
+      - ${FPBX_DATA_DIR:-/srv/fs-pbx}/storage:/var/lib/freeswitch/storage
+
+    # 健康检查镜像里自带（fs_cli status + 面板探活），不用在这里重复写
+
+  # ------------------------------------------------------------------
+  # 可选：中文语音能力（独立镜像，和电话系统解耦，不想要就整段注释掉）
+  # 启动方式：docker compose --profile voice up -d
+  # 接口：POST /tts {"text":"..."} -> wav；POST /asr <wav> -> 文本
+  # ------------------------------------------------------------------
+  fs-voice:
+    image: repo.local.com/fs-voice:0.1
+    container_name: fs-voice
+    restart: unless-stopped
+    profiles: ["voice"]
+    ports:
+      - "127.0.0.1:18090:18090"

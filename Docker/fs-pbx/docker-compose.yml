@@ -12,7 +12,7 @@
 
 services:
   fs-pbx:
-    image: repo.local.com/fs-pbx:0.30
+    image: repo.local.com/fs-pbx:0.60
     container_name: fs-pbx
     restart: unless-stopped
     network_mode: host
@@ -24,6 +24,10 @@ services:
       FPBX_ADMIN_PASS: ${FPBX_ADMIN_PASS:-FusionPBX2026!}
       FPBX_LANGUAGE: ${FPBX_LANGUAGE:-zh-cn}
 
+      # 管理面板端口（默认 8060）。nginx 启动时按这个值改写 listen，
+      # 话单回传地址和健康检查也跟着变。host 网络下改完直接生效，不用映射端口。
+      FPBX_WEB_PORT: ${FPBX_WEB_PORT:-8060}
+
       # 首次启动自动创建的分机（逗号分隔），密码留空则随机生成并打在启动日志
       FPBX_DEFAULT_EXTENSIONS: ${FPBX_DEFAULT_EXTENSIONS:-1001,1002}
       FPBX_DEFAULT_EXT_PASS: ${FPBX_DEFAULT_EXT_PASS:-}
@@ -32,11 +36,32 @@ services:
       FPBX_RTP_START: ${FPBX_RTP_START:-16384}
       FPBX_RTP_END: ${FPBX_RTP_END:-19384}
 
+      # 公网地址通告：auto=本机是公网 IP 就用它；NAT/端口映射场景填死公网 IP
+      FPBX_PUBLIC_IP: ${FPBX_PUBLIC_IP:-auto}
+      # 入站来源限制：auth=所有来源都要 SIP 密码认证（默认，公网推荐）
+      #               domains=信任域名解析出的 IP（免认证）
+      #               1.2.3.0/24,...=信任指定网段（免认证）
+      FPBX_SIP_ACL: ${FPBX_SIP_ACL:-auth}
+
       # 磁盘增长控制：录音 / 话单 / 留言 / 杂项各保留多少天
       FPBX_KEEP_RECORDINGS_DAYS: ${FPBX_KEEP_RECORDINGS_DAYS:-30}
       FPBX_KEEP_CDR_DAYS: ${FPBX_KEEP_CDR_DAYS:-30}
       FPBX_KEEP_VOICEMAIL_DAYS: ${FPBX_KEEP_VOICEMAIL_DAYS:-30}
       FPBX_KEEP_MISC_DAYS: ${FPBX_KEEP_MISC_DAYS:-30}
+
+      # 日志体积：容器内 freeswitch.log 单文件超过 MAX_MB 就轮转，最多留 KEEP 份
+      # 总占用上限 = MAX_MB * (KEEP + 1)，默认 64 x 5 = 320MB
+      FPBX_LOG_MAX_MB: ${FPBX_LOG_MAX_MB:-64}
+      FPBX_LOG_KEEP: ${FPBX_LOG_KEEP:-4}
+
+    # docker logs（宿主机 /var/lib/docker 下）单独限一道：
+    # 容器内 freeswitch.log 有自己的轮转，但 stdout 走的是 docker 的 json-file
+    # 驱动，不清会一直长。两者互不相干，都要管。
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
     volumes:
       - ${FPBX_DATA_DIR:-/srv/fs-pbx}/pg:/var/lib/postgresql
@@ -45,15 +70,6 @@ services:
 
     # 健康检查镜像里自带（fs_cli status + 面板探活），不用在这里重复写
 
-  # ------------------------------------------------------------------
-  # 可选：中文语音能力（独立镜像，和电话系统解耦，不想要就整段注释掉）
-  # 启动方式：docker compose --profile voice up -d
-  # 接口：POST /tts {"text":"..."} -> wav；POST /asr <wav> -> 文本
-  # ------------------------------------------------------------------
-  fs-voice:
-    image: repo.local.com/fs-voice:0.1
-    container_name: fs-voice
-    restart: unless-stopped
-    profiles: ["voice"]
-    ports:
-      - "127.0.0.1:18090:18090"
+# 语音能力（fs-voice）不在这个 compose 里：它已经是独立项目
+#   /root/git/maintenceSh/Docker/fs-voice/  （自带 compose，注册成 8100 分机）
+# 以前放在这里的 voice 段已经删掉，避免同一容器名/端口被两处定义。

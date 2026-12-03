@@ -1,0 +1,126 @@
+#!/bin/sh
+# 把 FusionPBX / FreeSWITCH 的配置改成容器可用状态。幂等，构建时和首启后各跑一次。
+#
+# 为什么要跑两次：构建时改的是 Alpine 样例配置；首启时 FusionPBX 的 --defaults
+# 会重新生成 /etc/freeswitch 下的大部分文件，可能把 IPv6 绑定又写回来、
+# 也可能漏写容器里必须有的变量。
+set -e
+
+CONF=/etc/freeswitch
+VARS="$CONF/vars.xml"
+DOMAIN=${FPBX_DOMAIN:-$(hostname)}
+
+# 1) 容器里没有 IPv6。绑 :: 会让 event_socket 起不来（fs_cli 连不上、健康检查挂），
+#    ipv6 profile 创建失败会让 mod_sofia 整个模块加载失败（电话全废）。
+rm -f "$CONF/sip_profiles/internal-ipv6.xml" "$CONF/sip_profiles/external-ipv6.xml"
+rm -rf "$CONF/sip_profiles/internal-ipv6" "$CONF/sip_profiles/external-ipv6"
+if [ -f "$CONF/autoload_configs/event_socket.conf.xml" ]; then
+  sed -i 's#value="::"#value="127.0.0.1"#' "$CONF/autoload_configs/event_socket.conf.xml"
+fi
+
+# 2) 摘掉 Alpine 没打包的模块，加载即 CRIT。
+#    样例写 module="xxx"，FusionPBX 可能写 name="mod_xxx"，两种都覆盖。
+if [ -f "$CONF/autoload_configs/modules.conf.xml" ]; then
+  sed -i '/module="mod_av"/d; /module="mod_signalwire"/d; /module="mod_fsv"/d; /module="mod_verto"/d' \
+      "$CONF/autoload_configs/modules.conf.xml"
+  sed -i '/name="mod_av"/d; /name="mod_signalwire"/d; /name="mod_fsv"/d; /name="mod_verto"/d' \
+      "$CONF/autoload_configs/modules.conf.xml"
+  sed -i 's#<!--<load module="mod_h26x"/>-->#<load module="mod_h26x"/>#' \
+      "$CONF/autoload_configs/modules.conf.xml"
+fi
+
+# 2.5) 日志级别。样例配置是 debug：一通电话就写几十行，是这台机器最大的
+#      增长源之一。改成 notice，正常通话只留关键事件；排障时用
+#      fs_cli -x "console loglevel debug" 临时提回来，不用改文件。
+if [ -f "$CONF/autoload_configs/switch.conf.xml" ]; then
+  sed -i 's#<param name="loglevel" value="[^"]*"#<param name="loglevel" value="notice"#' \
+      "$CONF/autoload_configs/switch.conf.xml"
+fi
+
+# 2.6) 样例网关 example.xml（joeuser@example.com）会在 sofia status 里常驻一条
+#      NOREG，看着像故障。真网关由面板「中继网关」页生成，这个删掉。
+rm -f "$CONF/sip_profiles/external/example.xml"
+
+# 2.7) 样例分机：1000-1019、brian、example.com、skinny-example 共 24 个文件，
+#      密码就是 default_password=1234，放到公网上等于留了一排后门账号。
+#      这些还顺带产生了那条 example.com 网关（example.com.xml 里有 <gateway>）。
+#      真分机由面板写到 directory/<域>.xml，所以 default/ 下的样例可以全清。
+rm -f "$CONF/directory/default/"*.xml
+
+# 2.8) RTP 端口段。样例里这两行是注释掉的，等于用默认 16384-32768（一万六千个口）。
+#      说明：端口号段本身不占内存，占的是每路的 socket，范围开大开小都能跑；
+#      显式限定到 3000 个口（约 1500 路并发），防火墙/安全组也只需要放这一段。
+RTP_START=${FPBX_RTP_START:-16384}
+RTP_END=${FPBX_RTP_END:-19384}
+SW="$CONF/autoload_configs/switch.conf.xml"
+if [ -f "$SW" ]; then
+  sed -i '/name="rtp-start-port"/d; /name="rtp-end-port"/d' "$SW"
+  sed -i "s#<settings>#<settings>\n    <param name=\"rtp-start-port\" value=\"$RTP_START\"/>\n    <param name=\"rtp-end-port\" value=\"$RTP_END\"/>#" "$SW"
+fi
+
+# 2.9) 话单（CDR）。前几版这里漏了：mod_xml_cdr 在 modules.conf.xml 里是注释状态，
+#      结果一通电话都不落库，排查问题时没有任何通话记录可查。
+#      FusionPBX 的 xml_cdr.php 接收端本来就在，只差把模块打开 + 指向 8060 端口。
+if [ -f "$CONF/autoload_configs/modules.conf.xml" ]; then
+  sed -i 's#<!-- *<load module="mod_xml_cdr"/> *-->#<load module="mod_xml_cdr"/>#' \
+      "$CONF/autoload_configs/modules.conf.xml"
+  grep -q 'load module="mod_xml_cdr"' "$CONF/autoload_configs/modules.conf.xml" || \
+      sed -i 's#</modules>#  <load module="mod_xml_cdr"/>\n</modules>#' "$CONF/autoload_configs/modules.conf.xml"
+fi
+if [ -f /usr/local/share/fpbx-conf/xml_cdr.conf.xml ]; then
+  cp -f /usr/local/share/fpbx-conf/xml_cdr.conf.xml "$CONF/autoload_configs/xml_cdr.conf.xml"
+fi
+
+# 3) vars.xml 补齐关键变量。
+#    缺 internal_sip_port / external_sip_port 时两个 profile 都退到 5060 抢端口，
+#    external 先绑上，internal 直接起不来 —— 这是实测踩到的坑。
+if [ -f "$VARS" ]; then
+  add_var() {
+    grep -q "data=\"$1=" "$VARS" || \
+      echo "<X-PRE-PROCESS cmd=\"set\" data=\"$1=$2\" />" >> "$VARS"
+  }
+  add_var internal_sip_port 5060
+  add_var external_sip_port 5080
+  add_var internal_tls_port 5061
+  add_var external_tls_port 5081
+  # 域是唯一允许"改已有值"的变量：换 IP / 域名时要能覆盖。
+  #   FPBX_DOMAIN 显式给了 -> 强制写成它
+  #   没给但文件里已有   -> 保持原样（否则每次重启会被 hostname 覆盖掉）
+  #   都没有            -> 用 hostname 兜底
+  if [ -n "$FPBX_DOMAIN" ] && grep -q 'data="domain=' "$VARS"; then
+    sed -i 's#data="domain=[^"]*"#data="domain='"$DOMAIN"'"#g' "$VARS"
+  else
+    add_var domain "$DOMAIN"
+  fi
+  add_var default_password 1234
+
+  # 开机去公网 STUN 拿外网地址，内网会卡启动。改成本机 IPv4。
+  sed -i 's#cmd="stun-set" data="\(external_[a-z_]*ip\)=stun:stun.freeswitch.org"#cmd="set" data="\1=$${local_ip_v4}"#' "$VARS"
+fi
+
+# 4) internal profile 带 wss 绑定（7443），没有证书会整个 profile 创建失败：
+#    "[ERR] Error Creating SIP UA for profile: internal ... Bad WSS.PEM certificate"
+#    生成一张自签证书，wss.pem = 证书 + 私钥拼接（FS 要求）。
+TLS="$CONF/tls"
+mkdir -p "$TLS"
+# 构建阶段跳过（--no-cert）：证书要按容器生成，不能烤进镜像里让所有实例共用一把私钥
+if [ "$1" != "--no-cert" ] && [ ! -s "$TLS/wss.pem" ]; then
+  php -r '
+    $cfg = ["private_key_bits" => 2048, "private_key_type" => OPENSSL_KEYTYPE_RSA];
+    $k = openssl_pkey_new($cfg);
+    $csr = openssl_csr_new(["commonName" => "fs-pbx"], $k, ["digest_alg" => "sha256"]);
+    $crt = openssl_csr_sign($csr, null, $k, 3650, ["digest_alg" => "sha256"]);
+    openssl_x509_export($crt, $c);
+    openssl_pkey_export($k, $p);
+    file_put_contents($argv[1], $c . $p);
+  ' "$TLS/wss.pem"
+  echo "fix-conf: 生成自签证书 $TLS/wss.pem"
+fi
+chmod 644 "$TLS/wss.pem" 2>/dev/null || true
+
+# 5) 权限：面板（nginx, uid 101）要能写 /etc/freeswitch 生成配置；
+#    FS（freeswitch, uid 100, gid 101）只需要读，靠组权限。
+chown -R nginx:freeswitch "$CONF" 2>/dev/null || true
+chmod -R u+rwX,g+rX,o-rwx "$CONF" 2>/dev/null || true
+
+echo "fix-conf: done (domain=$DOMAIN)"

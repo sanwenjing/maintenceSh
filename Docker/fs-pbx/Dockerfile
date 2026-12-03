@@ -5,9 +5,31 @@
 #     Web 面板必须同容器，才能共享 /etc/freeswitch 配置目录（面板直接生成 FS 的
 #     XML 配置）、录音目录和 unix socket。拆成多镜像会引入跨容器配置同步，
 #     对一个不读代码的使用者来说是不可维护的。
-#   体积目标：v0.4 ≤ 400MB（FusionPBX 源码解压后本身就 135MB）。
 #
-# 底座：内网 alpine v3.23（内网源唯一可用版本之一）
+# 本版（0.50）瘦身原则：
+#   - 只做「用户看不见也不用」的减法，功能一个不减。
+#   - 所有删除动作与产生文件的 apk add 放在同一个 RUN 里：
+#     镜像按层叠加，事后另起一层 rm 不但不减小，反而多一层垃圾。
+#   - 英文音库整套移除（提示音已全部改为中文整句录音），
+#     先删 sounds/en 再建回空的 en/us/callie 目录，避免 sound_prefix 找不到目录刷警告。
+#   - music 18MB 背景音乐一并移除：本机不使用等待音乐/会议背景音。
+#   - FusionPBX 源码改为独立阶段解包，34.9MB 的原始 tar 不进最终镜像。
+#
+# 0.52 追加「日志治理」（不增体积）：公网被 SIP 扫描器刷到 928MB/1.5 天，
+#   - loglevel 由 notice 钉到 warning（去掉占 74% 的 NOTICE 呼叫流水）；
+#   - 新增 fs-pbx-logrotate.sh，crond 每小时按体积轮转（64MB/份，留 4 份），
+#     绕开「cleanup 一天只跑一次、跨不过突发流量」的漏洞。
+
+# ============ 阶段一：只负责解包 FusionPBX 源码 ============
+FROM repo.local.com/alpine:v3.23 AS fusionpbx-src
+
+COPY src/fusionpbx-5.6.5.tar.gz /tmp/fusionpbx.tar.gz
+RUN mkdir -p /out \
+ && tar xzf /tmp/fusionpbx.tar.gz -C /out --strip-components=1 \
+ && rm -f /tmp/fusionpbx.tar.gz \
+ && mkdir -p /out/resources/cache /out/resources/tmp
+
+# ============ 阶段二：运行镜像 ============
 FROM repo.local.com/alpine:v3.23
 
 LABEL description="FreeSWITCH + FusionPBX all-in-one voice server"
@@ -30,6 +52,11 @@ ENV FPBX_DB_HOST=127.0.0.1 \
     FPBX_DOMAIN= \
     FPBX_LANGUAGE=zh-cn
 
+# 管理面板（FusionPBX Web）监听端口。nginx 的 listen 在启动时按这个值改写，
+# 所以换端口只需要 -e FPBX_WEB_PORT=8070，不用重建镜像。
+# 注意：改了这里，话单回传地址（xml_cdr）会跟着改，健康检查也会跟着探新端口。
+ENV FPBX_WEB_PORT=8060
+
 # 默认分机：首启自动建，一部署就能互拨。
 #   FPBX_DEFAULT_EXTENSIONS=1001,1002  -> 要建的分机号，留空则一个都不建
 #   FPBX_DEFAULT_EXT_PASS=xxx          -> 统一密码；留空则每个分机随机生成并打在启动日志
@@ -40,6 +67,18 @@ ENV FPBX_DEFAULT_EXTENSIONS=1001,1002 \
 ENV FPBX_RTP_START=16384 \
     FPBX_RTP_END=19384
 
+# ---- 公网部署（这套镜像就按公网单机交付，内网也能跑）----
+# FPBX_PUBLIC_IP：公网地址通告。写进 vars.xml 的 external_rtp_ip / external_sip_ip。
+#   auto（默认）= 本机网卡是公网 IP 就直接用；是内网 IP 则沿用 local_ip_v4
+#   1.2.3.4     = 显式指定（NAT / 端口映射场景必须给，否则「能打通、没声音」）
+#   local       = 强制用 local_ip_v4
+# FPBX_SIP_ACL：入站来源限制（FreeSWITCH 里白名单命中 = 免认证，所以默认不开白名单）
+#   auth（默认） = 关闭来源白名单，所有来源一律走 SIP 认证（用户名+密码）
+#   domains      = 信任 FPBX_DOMAIN 解析出的 IP（免认证），其余要求认证
+#   1.2.3.0/24   = 信任这些网段（免认证），其余要求认证
+ENV FPBX_PUBLIC_IP=auto \
+    FPBX_SIP_ACL=auth
+
 # 磁盘增长策略：保留天数。改这里不用重建镜像，docker run -e 覆盖即可。
 # 录音目录和 v_xml_cdr 的大小完全由这几个数字决定。
 ENV FPBX_KEEP_RECORDINGS_DAYS=30 \
@@ -47,23 +86,16 @@ ENV FPBX_KEEP_RECORDINGS_DAYS=30 \
     FPBX_KEEP_VOICEMAIL_DAYS=30 \
     FPBX_KEEP_MISC_DAYS=30
 
-# ---- 源改写 + 时区（副本落地后立刻删 tzdata，净增 0）----
-RUN sed -i "s|https://dl-cdn.alpinelinux.org|http://repo.local.com:8080|g" /etc/apk/repositories \
- && apk add --no-cache tzdata \
- && cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
- && echo Asia/Shanghai > /etc/timezone \
- && apk del tzdata
-
-# ---- 语音识别：whisper.cpp 已移出本镜像 ----
-# ASR+TTS 属于独立项目（/root/git/maintenceSh/Docker/fs-voice/），不进这个镜像，
-# 保持「一台电话交换机」的单一职责，体积也不再膨胀。
-
-# ---- 主镜像 ----
-FROM repo.local.com/alpine:v3.23
+# 日志体积控制（0.52 起）。公网环境会被 SIP 扫描器持续刷，日志级别已钉到
+# warning；这里再给一个硬上限：单个文件超过 MAX_MB 就切走，最多留 KEEP 份。
+# 最坏情况总占用 = MAX_MB * (KEEP + 1)，默认 64 x 5 = 320MB。
+ENV FPBX_LOG_MAX_MB=64 \
+    FPBX_LOG_KEEP=4
 
 # ---- 运行依赖 ----
 # freeswitch-sample-config：FusionPBX 首启前要先能起 FS；面板接管后这份样例会被覆盖。
-# 瘦身：fonts(10.4M) 只服务会议/verto 字幕，htdocs(3.9M) 是 verto 网页客户端，都不用。
+# 瘦身移除：fonts(10.4M) 只服务会议/verto 字幕，htdocs(3.9M) 是 verto 网页客户端，都不用；
+#           英文音库 en(23M) 与 music(18M) 本机不用（提示音全中文）。
 RUN apk add --no-cache \
       freeswitch freeswitch-sample-config \
       freeswitch-sounds-en-us-callie-8000 freeswitch-sounds-music-8000 \
@@ -78,8 +110,16 @@ RUN apk add --no-cache \
       sox \
       zip unzip \
       s6-overlay \
+      tzdata \
+ && cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
+ && echo Asia/Shanghai > /etc/timezone \
+ && apk del tzdata \
  && rm -rf /usr/share/freeswitch/fonts /usr/share/freeswitch/htdocs \
- && rm -f /usr/share/freeswitch/sounds/en/us/callie/misc/8000/misc-*.wav \
+ && rm -rf /usr/share/freeswitch/sounds/en /usr/share/freeswitch/sounds/music \
+ && mkdir -p /usr/share/freeswitch/sounds/en/us/callie \
+ && rm -rf /etc/freeswitch/lang/de /etc/freeswitch/lang/es /etc/freeswitch/lang/fr \
+           /etc/freeswitch/lang/he /etc/freeswitch/lang/pt /etc/freeswitch/lang/ru \
+           /etc/freeswitch/lang/sv \
  && rm -f /etc/nginx/http.d/default.conf \
  && ln -sf /usr/bin/php83 /usr/bin/php \
  && mkdir -p /var/log/freeswitch /var/run/freeswitch /run/nginx /run/postgresql \
@@ -87,22 +127,27 @@ RUN apk add --no-cache \
              /etc/freeswitch/languages /etc/freeswitch/tls \
              /usr/share/freeswitch/scripts /usr/share/freeswitch/sounds \
              /var/lib/freeswitch/recordings /var/lib/freeswitch/storage/voicemail \
-             /var/lib/freeswitch/db \
+             /var/lib/freeswitch/db /var/www/pbxapi/data \
  && ( grep -q '^www-data:' /etc/passwd \
       || echo "www-data:x:101:82:www-data:/var/www:/sbin/nologin" >> /etc/passwd ) \
  && addgroup nginx freeswitch 2>/dev/null || true \
  && chown -R freeswitch:freeswitch /var/log/freeswitch /var/run/freeswitch /var/lib/freeswitch /usr/share/freeswitch \
  && chmod -R g+rwX /var/lib/freeswitch /usr/share/freeswitch/scripts \
  && chown -R postgres:postgres /var/lib/postgresql /run/postgresql \
+ && chown nginx:nginx /var/cache/fusionpbx /var/run/fusionpbx \
  && rm -rf /var/cache/apk/*
 
-# ---- FusionPBX 源码（5.6.5，tarball 已在构建上下文 src/ 下）----
-COPY src/fusionpbx-5.6.5.tar.gz /tmp/fusionpbx.tar.gz
-RUN mkdir -p /var/www/fusionpbx \
- && tar xzf /tmp/fusionpbx.tar.gz -C /var/www/fusionpbx --strip-components=1 \
- && rm -f /tmp/fusionpbx.tar.gz \
- && mkdir -p /var/www/fusionpbx/resources/cache /var/www/fusionpbx/resources/tmp \
- && chown -R nginx:nginx /var/www/fusionpbx /var/cache/fusionpbx /var/run/fusionpbx
+# ---- FusionPBX 源码：直接拿阶段一的解包结果，原始 tar 不进本镜像 ----
+COPY --from=fusionpbx-src --chown=nginx:nginx /out /var/www/fusionpbx
+
+# ---- 封禁能力：iptables + 文件能力 ----
+# 单独一层，不动上面那条大的 apk 行，否则每次改这里都要重下 FreeSWITCH 全家桶。
+# xtables 上的 cap_net_admin 让以 nginx 用户运行的 API 也能增删规则；
+# /run/xtables.lock 必须可写，否则非 root 调用会失败。
+RUN apk add --no-cache iptables libcap \
+ && touch /run/xtables.lock && chmod 666 /run/xtables.lock \
+ && setcap cap_net_admin+ep /usr/sbin/xtables-nft-multi \
+ && rm -rf /var/cache/apk/*
 
 # ---- 运行时文件（s6 服务定义、nginx 站点、PHP 配置、初始化脚本）----
 COPY rootfs/ /
@@ -113,7 +158,13 @@ RUN find /etc/s6-overlay/s6-rc.d -type f -name run -print0 \
       | xargs -0 chmod +x \
  && chmod +x /usr/local/bin/fs-pbx-bootstrap.sh /usr/local/bin/fs-pbx-fix-conf.sh \
              /usr/local/bin/fs-pbx-cleanup.sh /usr/local/bin/fs-pbx-notify.sh \
+             /usr/local/bin/fs-pbx-net-conf.sh /usr/local/bin/fs-pbx-api-init.sh \
+             /usr/local/bin/fs-pbx-darling.sh /usr/local/bin/fs-pbx-logrotate.sh \
+             /usr/local/bin/fs-pbx-api-menu.php \
+             /var/www/pbxapi/bin/pbxapi \
              /etc/cont-init.d/*.sh \
+ && touch /etc/nginx/api-allow.conf \
+ && ln -sf /var/www/pbxapi/bin/pbxapi /usr/local/bin/pbxapi \
  && ln -sf /usr/local/bin/fs-pbx-notify.sh /usr/local/bin/fs-pbx-notify \
  && chmod 600 /etc/crontabs/root \
  && /usr/local/bin/fs-pbx-fix-conf.sh --no-cert \
@@ -121,10 +172,12 @@ RUN find /etc/s6-overlay/s6-rc.d -type f -name run -print0 \
  && php /usr/local/bin/fs-pbx-zh-text.php
 
 # 一条健康检查盖住整条链：交换机能应答 + 面板（PHP）能出页面
+# 面板端口跟随 FPBX_WEB_PORT，换端口后健康检查不会误判
 HEALTHCHECK --interval=20s --timeout=10s --start-period=90s --retries=3 \
   CMD fs_cli -x "status" 2>/dev/null | grep -q UP && \
-      wget -q -O /dev/null http://127.0.0.1:8060/ || exit 1
+      wget -q -O /dev/null "http://127.0.0.1:${FPBX_WEB_PORT:-8060}/" || exit 1
 
+# EXPOSE 只是文档：实际监听端口由 FPBX_WEB_PORT 决定（换端口记得同步放行/映射）
 EXPOSE 5060/tcp 5060/udp 5061/tcp 5080/tcp 5080/udp 7443/tcp 8060/tcp 16384-19384/udp
 
 STOPSIGNAL SIGTERM

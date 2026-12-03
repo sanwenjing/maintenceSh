@@ -1,0 +1,5 @@
+#!/bin/sh
+# -nf    不 fork，留在前台让 s6 监管（这是 docker stop 能秒停的前提）
+# -nonat 不做 NAT 探测（容器里没有意义）
+# -u/-g  降到 freeswitch 用户，不用 root 跑 SIP 解析器
+exec /usr/bin/freeswitch -nf -nonat -u freeswitch -g freeswitch

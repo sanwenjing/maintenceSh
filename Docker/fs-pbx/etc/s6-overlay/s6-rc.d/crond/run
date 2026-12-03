@@ -1,0 +1,4 @@
+#!/bin/sh
+# busybox crond：-f 前台（否则 s6 认为服务退出了）
+# -c 指定 crontab 目录（Alpine 默认在 /var/spool/cron/crontabs，镜像里统一放 /etc/crontabs）
+exec crond -f -c /etc/crontabs -l 5

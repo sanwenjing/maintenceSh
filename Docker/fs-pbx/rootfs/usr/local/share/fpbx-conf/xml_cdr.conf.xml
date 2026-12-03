@@ -1,0 +1,27 @@
+<configuration name="xml_cdr.conf" description="XML CDR CURL logger">
+  <!--
+    CDR 落到面板：mod_xml_cdr 把每通电话的详单 POST 给 FusionPBX，
+    再由它写入 v_xml_cdr 表。镜像里这份配置由 fs-pbx-fix-conf.sh 每次启动重写，
+    所以改这里的值就够，不用进面板。
+  -->
+  <settings>
+    <!-- 面板地址。注意入口是 xml_cdr_import.php（免登录的接收端），
+         xml_cdr.php 是给浏览器看的列表页，POST 给它会被权限拦掉。 -->
+    <param name="url" value="http://127.0.0.1:8060/app/xml_cdr/xml_cdr_import.php"/>
+
+    <!-- 失败重试：面板 PHP 偶尔慢，重试两次基本都能落库 -->
+    <param name="retries" value="2"/>
+    <param name="delay" value="5"/>
+
+    <!-- 只走 HTTP，不在磁盘留 XML 副本：磁盘占用只由数据库行数决定 -->
+    <param name="log-http-and-disk" value="false"/>
+    <param name="log-dir" value=""/>
+
+    <!-- 只记 a 腿，一通电话一行，够看时长和挂断原因 -->
+    <param name="log-b-leg" value="false"/>
+    <param name="prefix-a-leg" value="true"/>
+
+    <param name="encode" value="true"/>
+    <param name="disable-100-continue" value="true"/>
+  </settings>
+</configuration>

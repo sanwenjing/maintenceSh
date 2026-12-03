@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 语音助手：拨打 8100 进入，说完停 1.2 秒自动识别并回答。
+     识别、合成全部在本机完成（whisper + piper），不联网、不需要密钥。
+     主循环在 /opt/voice/bin/ai_console.lua，最多 9 轮。 -->
+<include>
+  <extension name="ai_console">
+    <condition field="destination_number" expression="^8100$">
+      <action application="answer"/>
+      <action application="lua" data="/opt/voice/bin/ai_console.lua"/>
+    </condition>
+  </extension>
+</include>

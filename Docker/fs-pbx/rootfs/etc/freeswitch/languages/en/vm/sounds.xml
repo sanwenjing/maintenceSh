@@ -1,0 +1,335 @@
+<?xml version="1.0"?>
+<!-- 中文提示音：由 32-bit 8k 单声道录音整句播放，不使用 say/tts，避免英文数字 -->
+<!-- 覆盖 en 语言目录下的 sounds.xml / tts.xml / voicemail.xml，保证任一加载顺序都是中文 -->
+<include>
+  <macro name="voicemail_enter_id">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-enter-id.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_enter_pass">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-enter-pass.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_fail_auth">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-fail-auth.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_change_pass_success">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-pass-changed.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_change_pass_fail">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-pass-weak.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_hello">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-hello.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_goodbye">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-goodbye.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_abort">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-abort.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_message_count">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-have-new.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_menu">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-menu.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_config_menu">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-config-menu.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_record_name">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-record-name.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_record_file_check">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-record-ask.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_record_urgent_check">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-urgent-ask.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_forward_prepend">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-forward-ask.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_forward_message_enter_extension">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-forward-ext.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_invalid_extension">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-invalid-ext.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_listen_file_check">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-listen-ask.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_choose_greeting">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-choose-greeting.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_choose_greeting_fail">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-choose-greeting.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_record_greeting">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-record-greeting.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_record_message">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-record-message.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_greeting_selected">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-greeting-selected.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_play_greeting">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-unavailable.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_say_message_number">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-playing.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_say_phone_number">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-message-from.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_disk_quota_exceeded">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-mailbox-full.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="goodbye">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-goodbye.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="tutorial_intro">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-tutorial-intro.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="tutorial_record_greeting">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-record-greeting.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="tutorial_record_name">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-record-name.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="tutorial_change_password">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-enter-pass.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="tutorial_skip">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-skip.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_change_pass_repeat_success">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-pass-changed.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_enter_new_pass">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-enter-pass.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_listen_file_options">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-listen-ask.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_main_menu">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-menu.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_password_below_minimum">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-pin-short.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_password_not_secure">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-pass-weak.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_post_forward_action">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-forward-ask.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_record_file_deleted">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-deleted-ok.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_record_file_options">
+    <input pattern="(.*)">
+      <match>
+        <action function="play-file" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-record-ask.wav"/>
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_say_name">
+    <input pattern="(.*)">
+      <match>
+        <!-- 静默：姓名/日期需要 say 读，会出英文 -->
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_say_date">
+    <input pattern="(.*)">
+      <match>
+        <!-- 静默：姓名/日期需要 say 读，会出英文 -->
+      </match>
+    </input>
+  </macro>
+  <macro name="voicemail_say_number">
+    <input pattern="(.*)">
+      <match>
+        <!-- 静默：姓名/日期需要 say 读，会出英文 -->
+      </match>
+    </input>
+  </macro>
+  <macro name="valet_announce_ext">
+    <input pattern="^([^\:]+):(.*)$">
+      <match><action function="say" data="$2" method="pronounced" type="name_spelled"/></match>
+    </input>
+  </macro>
+  <macro name="valet_lot_full">
+    <input pattern="^(.*)$">
+      <match><action function="play-file" data="tone_stream://%(275,10,600);%(275,100,300)"/></match>
+    </input>
+  </macro>
+  <macro name="valet_lot_empty">
+    <input pattern="^(.*)$">
+      <match><action function="play-file" data="tone_stream://%(275,10,600);%(275,100,300)"/></match>
+    </input>
+  </macro>
+</include>

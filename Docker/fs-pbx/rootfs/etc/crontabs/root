@@ -1,0 +1,23 @@
+# 保留 Alpine 自带的 periodic 机制，另加每日业务清理
+# min	hour	day	month	weekday	command
+*/15	*	*	*	*	run-parts /etc/periodic/15min
+0	*	*	*	*	run-parts /etc/periodic/hourly
+0	2	*	*	*	run-parts /etc/periodic/daily
+0	3	*	*	6	run-parts /etc/periodic/weekly
+0	5	1	*	*	run-parts /etc/periodic/monthly
+
+# fs-pbx：每天 03:30 清理录音 / CDR / 留言 / 缓存 / 日志
+30	3	*	*	*	/usr/local/bin/fs-pbx-cleanup.sh >> /var/log/fs-pbx-cleanup.log 2>&1
+
+# fs-pbx：每小时看一次 FS 日志体积，超阈值就切走。
+# 一天一次不够用 —— 被扫描器刷的时候一小时就能涨几十兆，等到 03:30 再管，
+# 中间这段时间单文件已经是几百兆了。阈值与保留份数见 fs-pbx-logrotate.sh。
+13	*	*	*	*	/usr/local/bin/fs-pbx-logrotate.sh > /var/log/fs-pbx-logrotate.log 2>&1
+
+# fs-pbx：每分钟把面板里改过的分机/拨号方案同步成 FreeSWITCH 配置。
+# 脚本自带变更检测，没改动时一个文件都不碰、也不重载，所以跑得再勤也没开销。
+# 日志用 > 覆盖写，只留最近一次的结果，不会越长越大。
+*	*	*	*	*	php /usr/local/bin/fs-pbx-sync-conf.php --reload > /var/log/fs-pbx-sync.log 2>&1; /usr/local/bin/fs-pbx-net-conf.sh >> /var/log/fs-pbx-net.log 2>&1
+
+# 封禁名单：每分钟清一次过期项（mod_blacklist 不认 TTL）
+* * * * * php /var/www/pbxapi/bin/blocklist-gc.php >/dev/null 2>&1

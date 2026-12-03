@@ -1,0 +1,16 @@
+#!/bin/sh
+# 只监听回环：数据库不出容器。
+# 内存参数按「小机器」压过：默认值是给 1GB+ 内存的机器配的，
+# 这台要和 FreeSWITCH 抢内存，shared_buffers 砍到 64MB、WAL 上限砍到 256MB。
+exec su postgres -s /bin/sh -c "exec /usr/bin/postgres \
+  -D /var/lib/postgresql/data \
+  -c listen_addresses=127.0.0.1 \
+  -c unix_socket_directories=/run/postgresql \
+  -c shared_buffers=64MB \
+  -c max_connections=40 \
+  -c work_mem=4MB \
+  -c maintenance_work_mem=32MB \
+  -c max_wal_size=256MB \
+  -c min_wal_size=32MB \
+  -c checkpoint_timeout=600s \
+  -c wal_compression=on"

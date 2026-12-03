@@ -1,0 +1,33 @@
+    // ---------- 封禁 ----------
+    [
+        'method' => 'GET', 'path' => '/api/v1/blocklist', 'scope' => 'read', 'handler' => 'bl_index',
+        'meta' => [
+            'summary' => '当前封禁名单',
+            'desc'    => '只列内存里还在期内的来源。容器重启即空，这是刻意的：短封不需要活过重启。',
+            'params'  => [],
+            'returns' => ['items' => 'array', 'total' => 'int', 'cap' => 'int'],
+        ],
+    ],
+    [
+        'method' => 'POST', 'path' => '/api/v1/blocklist', 'scope' => 'write', 'handler' => 'bl_create',
+        'meta' => [
+            'summary' => '封禁一个来源',
+            'desc'    => '写入 FreeSWITCH 的内存名单，带过期时间。默认 5 分钟，允许 300-86400 秒。重复封同一地址等于续期。',
+            'params'  => [
+                ['name' => 'ip', 'in' => 'body', 'type' => 'string', 'required' => true, 'desc' => '来源地址'],
+                ['name' => 'ttl', 'in' => 'body', 'type' => 'int', 'required' => false, 'desc' => '秒，默认 300，范围 300-86400'],
+                ['name' => 'reason', 'in' => 'body', 'type' => 'string', 'required' => false, 'desc' => '封禁原因，列表里会回显'],
+            ],
+            'returns' => ['ip' => 'string', 'ttl' => 'int', 'expire' => 'int', 'refresh' => 'bool'],
+        ],
+    ],
+    [
+        'method' => 'DELETE', 'path' => '/api/v1/blocklist/{ip}', 'scope' => 'write', 'handler' => 'bl_delete',
+        'meta' => [
+            'summary' => '解封',
+            'desc'    => '幂等：本来就不在名单里也返回成功。用于人工撤销自动处置。',
+            'params'  => [['name' => 'ip', 'in' => 'path', 'type' => 'string', 'required' => true, 'desc' => '来源地址']],
+            'returns' => ['ip' => 'string', 'removed' => 'bool'],
+        ],
+    ],
+

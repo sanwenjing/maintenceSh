@@ -1,0 +1,180 @@
+#!/usr/bin/env php
+<?php
+/**
+ * pbxapi —— token 管理命令行。
+ *
+ * 只能在容器里跑：docker exec fs-pbx pbxapi token new --name host-main --scope read,write
+ *
+ * 为什么重置不做成 API：那等于一个永久后门——拿到旧 token 的人可以把自己
+ * 重置成合法持有者。所以它只能是"人进了容器"这个动作。
+ */
+declare(strict_types=1);
+
+if (PHP_SAPI !== 'cli') {
+    http_response_code(404);
+    exit('Not Found');
+}
+
+require dirname(__DIR__) . '/lib/core.php';
+require dirname(__DIR__) . '/lib/auth.php';
+
+$argv = $_SERVER['argv'] ?? [];
+array_shift($argv);
+$cmd  = array_shift($argv) ?: 'help';
+$sub  = array_shift($argv) ?: '';
+$opts = [];
+for ($i = 0; $i < count($argv); $i++) {
+    if (strpos($argv[$i], '--') === 0) {
+        $k = substr($argv[$i], 2);
+        if (isset($argv[$i + 1]) && strpos($argv[$i + 1], '--') !== 0) {
+            $opts[$k] = $argv[$i + 1];
+            $i++;
+        } else {
+            $opts[$k] = true;
+        }
+    }
+}
+
+function cli_out(string $s): void
+{
+    fwrite(STDOUT, $s . PHP_EOL);
+}
+
+/** CLI 以 root 跑时，写出来的文件归 root，php-fpm(nginx) 就写不动了，修回来 */
+function fix_owner(): void
+{
+    if (function_exists('posix_geteuid') && posix_geteuid() === 0) {
+        @chown(PBXAPI_DATA . '/tokens.json', 'nginx');
+        @chgrp(PBXAPI_DATA . '/tokens.json', 'nginx');
+        @chmod(PBXAPI_DATA . '/tokens.json', 0660);
+    }
+}
+
+function token_plain_cli(): string
+{
+    return rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '=');
+}
+
+function usage(): void
+{
+    cli_out('PBX API token 工具');
+    cli_out('');
+    cli_out('  pbxapi token new --name <名字> [--scope read,write] [--ttl 90]');
+    cli_out('  pbxapi token list');
+    cli_out('  pbxapi token revoke <id>');
+    cli_out('  pbxapi token status');
+    cli_out('');
+    cli_out('scope 可组合：read / write / admin');
+    cli_out('生成的明文只显示这一次，请立刻保存到 Host 后台。');
+}
+
+switch ($cmd) {
+    case 'token':
+        switch ($sub) {
+            case 'new':
+                $name  = (string) ($opts['name'] ?? 'default');
+                $scope = array_values(array_filter(array_map('trim', explode(',', (string) ($opts['scope'] ?? 'read,write')))));
+                foreach ($scope as $s) {
+                    if (!in_array($s, ['read', 'write', 'admin'], true)) {
+                        cli_out("scope 非法：{$s}（只能是 read / write / admin）");
+                        exit(1);
+                    }
+                }
+                $ttl = max(1, (int) ($opts['ttl'] ?? 90));
+                $now = time();
+                $plain = token_plain_cli();
+                $id  = 't_' . substr(bin2hex(random_bytes(4)), 0, 8);
+
+                with_token_lock(function (array &$d) use ($id, $name, $scope, $now, $ttl, $plain) {
+                    $d['tokens'][] = [
+                        'id'          => $id,
+                        'name'        => $name,
+                        'hash'        => hash('sha256', $plain),
+                        'scope'       => $scope,
+                        'created'     => $now,
+                        'expires'     => $now + $ttl * 86400,
+                        'grace_until' => 0,
+                        'last_used'   => 0,
+                        'last_ip'     => '',
+                        'status'      => 'active',
+                    ];
+                });
+                fix_owner();
+
+                $GLOBALS['__token_name'] = 'cli';
+                audit('CLI 生成 token', ['name' => $name, 'id' => $id, 'scope' => $scope, 'token' => '***']);
+
+                cli_out('');
+                cli_out('  已生成 token：' . $name);
+                cli_out('  id     : ' . $id);
+                cli_out('  scope  : ' . implode(',', $scope));
+                cli_out('  expires: ' . date('Y-m-d H:i:s', $now + $ttl * 86400) . "（{$ttl} 天）");
+                cli_out('');
+                cli_out('  token  : ' . $plain);
+                cli_out('');
+                cli_out('  这串明文只显示这一次，请立刻填进 Host 后台。丢了只能重新生成。');
+                cli_out('');
+                break;
+
+            case 'list':
+                $d = tokens_load();
+                if (!$d['tokens']) {
+                    cli_out('（没有任何 token）');
+                    break;
+                }
+                foreach ($d['tokens'] as $t) {
+                    $dead = max((int) $t['expires'], (int) ($t['grace_until'] ?? 0));
+                    $left = (int) floor(($dead - time()) / 86400);
+                    cli_out(sprintf(
+                        '%s  %-14s  %-16s  %-9s  剩 %3d 天  上次 %s %s',
+                        $t['id'],
+                        $t['name'],
+                        implode(',', (array) $t['scope']),
+                        $t['status'],
+                        $left,
+                        $t['last_used'] ? date('Y-m-d H:i', (int) $t['last_used']) : '从未',
+                        $t['last_ip'] ?? ''
+                    ));
+                }
+                break;
+
+            case 'revoke':
+                $id = (string) ($argv[0] ?? '');
+                if ($id === '') {
+                    cli_out('用法：pbxapi token revoke <id>（先 list 看 id）');
+                    exit(1);
+                }
+                $found = false;
+                with_token_lock(function (array &$d) use ($id, &$found) {
+                    foreach ($d['tokens'] as &$t) {
+                        if (($t['id'] ?? '') === $id) {
+                            $t['status'] = 'revoked';
+                            $found = true;
+                        }
+                    }
+                    unset($t);
+                });
+                fix_owner();
+                $GLOBALS['__token_name'] = 'cli';
+                audit('CLI 吊销 token', ['id' => $id]);
+                cli_out($found ? "已吊销 {$id}（立即生效）" : "没找到 {$id}");
+                exit($found ? 0 : 1);
+
+            case 'status':
+                $d = tokens_load();
+                foreach ($d['tokens'] as $t) {
+                    $left = token_days_left($t);
+                    cli_out(sprintf('%s %s %s 剩 %d 天 需要续期:%s',
+                        $t['id'], $t['name'], $t['status'], $left,
+                        token_needs_rotate($t) ? '是' : '否'));
+                }
+                break;
+
+            default:
+                usage();
+        }
+        break;
+
+    default:
+        usage();
+}

@@ -1,0 +1,21 @@
+# 运行时与凭据：部署现场的东西，永不入库
+.env
+.env.*
+!.env.example
+data/
+logs/
+*.log
+
+# 本地备份与临时文件
+*.bak*
+*.tmp
+*.orig
+*.rej
+*~
+
+# 压缩包不进版本库：构建用的包在 readme.md 里记下载地址
+*.tar
+*.tar.gz
+*.tar.xz
+*.tgz
+*.zip

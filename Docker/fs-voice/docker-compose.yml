@@ -1,0 +1,59 @@
+# fs-voice 实例一「小丽」—— 分机 1004，负责外呼播报和任务通知
+#
+#   cd /root/git/maintenceSh/Docker/fs-voice
+#   docker compose up -d
+#
+# 说明：
+#   * host 网络：SIP 和一大段 RTP 端口要直通，桥接会平白多一层 NAT。
+#   * 代码走 volumes 挂载，改完 docker restart 即生效，不用重建镜像。
+#   * 任务/消息落在 ./data/{tasks,inbox}.jsonl，主 Agent 直接读文件。
+
+services:
+  fs-voice:
+    image: repo.local.com/fs-voice:2.2
+    container_name: fs-voice
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      # 整个 app 挂进去（含 darling 包）：改完 docker restart 即生效
+      - ./app:/opt/voice/app:ro
+      - ./data:/opt/voice/data
+
+    environment:
+      HTTP_PORT: ${HTTP_PORT:-18090}
+      # 这个实例的名字，电话里自报家门、任务回传都用它
+      VOICE_NAME: ${VOICE_NAME:-小丽}
+      VOICE_DATA_DIR: /opt/voice/data
+      # 可选的 webhook：任务/通话事件 POST 过去；留空只落本地文件
+      VOICE_REPORT_URL: ${VOICE_REPORT_URL:-}
+
+      # 达令：主人号码对到档案上，省得第一次还要现建档
+      VOICE_OWNER_NUMBER: ${VOICE_OWNER_NUMBER:-}
+      VOICE_OWNER_NAME: ${VOICE_OWNER_NAME:-}
+      # 初始两码（只写一次，落库即哈希）。查询码宽松，支付码 3 次就锁
+      VOICE_QUERY_CODE: ${VOICE_QUERY_CODE:-}
+      VOICE_EXECUTE_CODE: ${VOICE_EXECUTE_CODE:-}
+      # 等待模型时的底噪：1.2 秒后起，-40dB，6 秒加一句口播
+      VOICE_HOLD_DELAY: ${VOICE_HOLD_DELAY:-1.2}
+      VOICE_HOLD_DB: off
+      SIP_LOG_LEVEL: ${SIP_LOG_LEVEL:-3}
+      VOICE_OUTBOUND_DOMAIN: 
+      VOICE_HOLD_PROMPT_AT: ${VOICE_HOLD_PROMPT_AT:-6}
+      VOICE_HOLD_PROMPT: ${VOICE_HOLD_PROMPT:-我查一下，稍等。}
+
+      # SIP 身份：要和 FusionPBX 里那条分机完全一致
+      SIP_DOMAIN: ${SIP_DOMAIN:-frp.kixijo.com}
+      SIP_EXT: ${SIP_EXT:-1004}
+      SIP_PASS: ${SIP_PASS:-}
+      # 注册地址：留空=用 SIP_DOMAIN；机器人在 PBX 本机时可填 127.0.0.1
+      SIP_REGISTRAR: ${SIP_REGISTRAR:-}
+      # 公网地址通告：auto=启动时探测；机器人同机/同内网时填 local
+      SIP_PUBLIC_IP: ${SIP_PUBLIC_IP:-auto}
+      SIP_PORT: ${SIP_PORT:-5070}
+      SIP_RTP_START: ${SIP_RTP_START:-40000}
+      SIP_RTP_COUNT: ${SIP_RTP_COUNT:-100}
+
+      # 可选：OpenAI 兼容接口。留空则用内置固定话术
+      VOICE_LLM_URL: ${VOICE_LLM_URL:-}
+      VOICE_LLM_KEY: ${VOICE_LLM_KEY:-}
+      VOICE_LLM_MODEL: ${VOICE_LLM_MODEL:-gpt-4o-mini}

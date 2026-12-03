@@ -1,0 +1,84 @@
+# fs-voice 双实例说明
+
+同一份代码（`fs-voice/app/`，只读挂载），跑两个互不干扰的分机。**1.3 起是「达令」**：认人、建档、补槽、验码、回执都有。
+
+## 达令（1.3）做了什么
+
+- **认人**：来电号码查 `data/numbers.json` → `persons.json` → `profiles/<人>.json`，接通就叫得出称呼。
+- **首通建档**：陌生人第一次打进来，只问三样（怎么称呼、什么时间方便接、我该怎么自称），问完落档案。
+- **问题清单**：说"帮我订个餐厅"，就按槽位一个个问人数、时间、地点、预算、忌口；齐了先复述一遍再办。
+- **两码授权**：查询码（宽松，只读）/ 支付码（3 次就锁），都靠拨号键输入，码只存哈希，不进日志。
+- **回执**：通话结束落 `data/receipts.jsonl`，带已确认项、没问到项、原话、下一步。
+- **原声**：通话音频同步存 `data/rec/*.wav`，识别错了能回去听。
+- **时机**：外呼前先看免打扰（22:00-08:00、12:00-14:00）和当日次数上限，不能打就排队不硬打。
+
+初始码可以在 `.env` 里给一次：`VOICE_QUERY_CODE` / `VOICE_EXECUTE_CODE`（落库即哈希，之后改码走 `POST /auth/set`，不走电话）。
+主人号码可以对上档案：`VOICE_OWNER_NUMBER` + `VOICE_OWNER_NAME`。
+
+## 两个实例
+
+| 实例 | 目录 | 容器 | 分机 | 名字 | SIP 口 | HTTP 口 | RTP 段 | 角色 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 一 | `Docker/fs-voice` | `fs-voice` | 1004 | 阿哨 | 5070 | 18090 | 40000-40099 | 外呼播报、任务通知 |
+| 二 | `Docker/fs-voice2` | `fs-voice2` | 1005 | 阿簿 | 5076 | 18096 | 40200-40299 | 接活、记任务、回传 |
+
+两个都注册到公网 PBX `frp.kixijo.com`，都在 `auto` 模式下探测本机公网 IP 写进 SDP。
+
+## 怎么改
+
+- 改代码：改 `fs-voice/app/` 下的文件（含 `darling/` 包），`docker restart fs-voice fs-voice2` 生效。
+- 改名字：各目录 `.env` 里的 `VOICE_NAME`（电话里自报家门、任务回传都带这个名字）。
+- 改分机/密码/端口：各目录 `.env`。
+- 改"念完多久没人说话才挂断"：`SIP_HANGUP_SILENCE`（秒，默认 10；fs-voice 已设 20）。
+
+## 任务与消息
+
+- 任务表：`/opt/voice/data/tasks.jsonl`（容器内），宿主机在各自目录的 `data/`。
+- 消息流水：`/opt/voice/data/inbox.jsonl`，事件类型 `online` / `task_new` / `task_done` / `call_end` / `profile_new` / `ticket_open` / `receipt`。
+- 达令新增：`tickets/*.json`（工单，带进度游标）、`receipts.jsonl`（回执）、`audit/auth.jsonl`（授权审计，不含明文码）、`rec/`（原声）。
+- 有 webhook 就在 `.env` 填 `VOICE_REPORT_URL`，事件会 POST 过去；留空只落文件。
+
+## 等待时的声音（1.6 起：只有口播，没有底噪）
+
+| 等待时长 | 放什么 |
+| --- | --- |
+| < 1.2 秒 | 什么都不放（这段时间人感知不到） |
+| 1.2 秒起 | 仍然什么都不放（**1.6 起底噪默认关**，`VOICE_HOLD_DB=off`） |
+| 6 秒起 | 一句"我查一下，稍等"（启动时已预热合成），说完回到静音 |
+
+要恢复底噪：`VOICE_HOLD_DB=-40`。理由写在这儿——**底噪在电话里听着像电流声，用户第一次听就否了**，静音比"证明没断线"更重要。
+
+## 组织与代理（1.4）
+
+- 每人可有 `reports_to`（唯一上级）与 `authority`（额度）：`max_amount` / `can_commit` / `external_commit`。
+- 每个动作先判四档：**auto**（直接干，留痕）/ **notify**（办完报一声）/ **ask**（要授权才动）/ **hold**（碰红线，不做）。
+- 判据是后果不是身份：花不花钱、能不能撤回、有没有对外承诺、牵扯几个人。
+- 请示带 TTL 与默认动作，到点没回就按最保守的那个处理，并回报“没等到您，按 X 处理了”。
+- 审计：`data/org/journal.jsonl`（每个决定），`data/org/approvals.jsonl`（请示单）。
+- 接口：`GET /approvals` 待批清单，`POST /approvals/approve {"id":"A001","by":"p_x","action":"approve|reject"}`。
+
+## HTTP 接口
+
+```
+GET  /status          -> 名字、分机、注册状态、待办数
+GET  /tasks           -> 任务列表
+GET  /inbox           -> 最近 100 条消息
+GET  /persons         -> 号码表 + 人名表
+GET  /profile?id=...  -> 某个人的档案与两码状态
+GET  /tickets         -> 所有工单
+GET  /receipts        -> 最近 100 条回执
+POST /tasks           {"text":"..."}          新建任务
+POST /tasks/done      {"id":"T001","result":"..."}  标记完成
+POST /auth/set        {"person":"p_1005","type":"query","code":"123456"}  设码（只走后台）
+POST /persons         {"number":"1005","person":"p_1005"}  号码绑人
+POST /call            {"to":"1001","text":"...","priority":"normal"}    外呼播报
+POST /tts  /asr                                语音合成/识别
+```
+
+## 已知问题
+
+- 被叫是那台 FlyingVoice ATA（1001/1002）时，PBX 在接听瞬间返回 `500 No session set by user`；
+  同样的一通从 1004 打到 1005（另一个 bot）是正常的 `200 / CONFIRMED`，而且 1005 能听清并识别 1004 说的话，
+  所以媒体链路没问题，故障只在 ATA 被叫那一侧。
+- whisper 在这台机器上受 CPU 抢占影响，一句话识别从 3 秒到 50 秒不等；已经用 `-t 4 -bs 1` 压过一次，
+  真要稳定还得把 voice 搬到独立的机器上。

@@ -32,7 +32,22 @@ RUN mkdir -p /out \
 # ============ 阶段二：运行镜像 ============
 FROM repo.local.com/alpine:v3.23
 
-LABEL description="FreeSWITCH + FusionPBX all-in-one voice server"
+# ---- 构建版本（image-skill 版本管理要求）----
+# 三个值都由构建命令通过 --build-arg 注入，缺省值只用于本地随手试：
+#   API_VERSION   契约版本，API 消费方据此判断要不要改代码
+#   BUILD_ID      镜像版本（如 0.63），核对线上跑的是哪一版用这个
+#   BUILD_COMMIT  对应提交，出事后能追到源码
+ARG API_VERSION=1.1.0
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+ARG BUILD_TAG=dev
+
+LABEL description="FreeSWITCH + FusionPBX all-in-one voice server" \
+      org.opencontainers.image.version="${BUILD_ID}" \
+      org.opencontainers.image.revision="${BUILD_COMMIT}" \
+      org.opencontainers.image.created="${BUILD_TIME}" \
+      org.opencontainers.image.ref.name="${BUILD_TAG}"
 
 ENV TZ=Asia/Shanghai
 
@@ -96,6 +111,11 @@ ENV FPBX_LOG_MAX_MB=64 \
 # freeswitch-sample-config：FusionPBX 首启前要先能起 FS；面板接管后这份样例会被覆盖。
 # 瘦身移除：fonts(10.4M) 只服务会议/verto 字幕，htdocs(3.9M) 是 verto 网页客户端，都不用；
 #           英文音库 en(23M) 与 music(18M) 本机不用（提示音全中文）。
+# apk 只走内网源（image-skill 铁律）：官方 dl-cdn 是本机 30KB/s，
+# 装 freeswitch 全家桶能跑半小时；内网源几秒级。
+RUN sed -i 's#https://dl-cdn.alpinelinux.org#http://repo.local.com:8080#g' /etc/apk/repositories \
+ && cat /etc/apk/repositories
+
 RUN apk add --no-cache \
       freeswitch freeswitch-sample-config \
       freeswitch-sounds-en-us-callie-8000 freeswitch-sounds-music-8000 \
@@ -151,6 +171,15 @@ RUN apk add --no-cache iptables libcap \
 
 # ---- 运行时文件（s6 服务定义、nginx 站点、PHP 配置、初始化脚本）----
 COPY rootfs/ /
+
+# ---- 版本自述文件 ----
+# API 从 /etc/pbx-build.json 读版本，而不是把常量写死在 core.php：
+# 这样镜像里的代码永远等于仓库里的代码，排查时不会出现「这行是谁改的」对不上。
+RUN printf '{"version":"%s","build":"%s","commit":"%s","time":"%s","tag":"%s"}\n' \
+      "$API_VERSION" "$BUILD_ID" "$BUILD_COMMIT" "$BUILD_TIME" "$BUILD_TAG" \
+      > /etc/pbx-build.json \
+ && chmod 644 /etc/pbx-build.json \
+ && echo "--- 版本自述 ---" && cat /etc/pbx-build.json
 
 # ---- 语音模型：不在本镜像内（ASR/TTS 见独立镜像 fs-voice）----
 

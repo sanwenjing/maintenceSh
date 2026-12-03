@@ -16,10 +16,10 @@ return [
         'method' => 'GET', 'path' => '/api/v1/ping', 'scope' => 'public', 'handler' => 'sys_ping',
         'meta' => [
             'summary' => '存活探针',
-            'desc'    => '不查库，只回答服务在不在、FreeSWITCH 在不在。',
+            'desc'    => '不查库。回答三件事：服务在不在、FreeSWITCH 在不在、这个实例是什么版本以及部署是否完整（runtime 里有 NET_ADMIN 与网络模式）。',
             'params'  => [],
-            'returns' => ['version' => 'string', 'fs_up' => 'bool'],
-            'example' => ['response' => ['ok' => true, 'data' => ['version' => '1.0.0', 'fs_up' => true]]],
+            'returns' => ['version' => 'string', 'build' => 'string', 'commit' => 'string', 'runtime' => 'object', 'fs_up' => 'bool'],
+            'example' => ['response' => ['ok' => true, 'data' => ['version' => '1.1.0', 'build' => '0.63', 'commit' => 'a1b2c3d', 'fs_up' => true, 'runtime' => ['net' => 'host', 'net_admin' => true]]]],
         ],
     ],
     [
@@ -162,16 +162,25 @@ return [
         'method' => 'GET', 'path' => '/api/v1/blocklist', 'scope' => 'read', 'handler' => 'bl_index',
         'meta' => [
             'summary' => '当前封禁名单',
-            'desc'    => '只列内存里还在期内的来源。容器重启即空，这是刻意的：短封不需要活过重启。',
+            'desc'    => '以内核链为准：先与 data/blocklist.json 对账，链上已无记录的会被清掉，所以看到的永远是真正在封的地址。容器重启后内核规则清空，记账随之对账删除。',
             'params'  => [],
             'returns' => ['items' => 'array', 'total' => 'int', 'cap' => 'int'],
+        ],
+    ],
+    [
+        'method' => 'GET', 'path' => '/api/v1/blocklist/stats', 'scope' => 'read', 'handler' => 'bl_stats',
+        'meta' => [
+            'summary' => '封禁效果曲线',
+            'desc'    => '每分钟一个点，全是增量不是累计：hit 是内核 AIP_BLOCK 链这一分钟丢掉多少包（门外），invite 是这一分钟进到 FreeSWITCH 的 INVITE（门内），auth 是其中被 401 挡回的。两边对照才有意义：hit 在涨而 invite 不涨，说明封禁真在起作用；两个一起降，多半是攻击自己停了，别记成功劳。',
+            'params'  => [['name' => 'window', 'in' => 'query', 'type' => 'string', 'required' => false, 'desc' => '1h / 6h / 24h，默认 1h']],
+            'returns' => ['window' => 'string', 'bucket' => 'int', 'series' => 'array', 'summary' => 'object'],
         ],
     ],
     [
         'method' => 'POST', 'path' => '/api/v1/blocklist', 'scope' => 'write', 'handler' => 'bl_create',
         'meta' => [
             'summary' => '封禁一个来源',
-            'desc'    => '写入 FreeSWITCH 的内存名单，带过期时间。默认 5 分钟，允许 300-86400 秒。重复封同一地址等于续期。',
+            'desc'    => '写入内核 iptables 链 AIP_BLOCK：只丢 5060/5080 信令、不丢 RTP，误封时通话不受影响。带过期时间，默认 5 分钟，允许 300-86400 秒；重复封同一地址等于续期。',
             'params'  => [
                 ['name' => 'ip', 'in' => 'body', 'type' => 'string', 'required' => true, 'desc' => '来源地址'],
                 ['name' => 'ttl', 'in' => 'body', 'type' => 'int', 'required' => false, 'desc' => '秒，默认 300，范围 300-86400'],

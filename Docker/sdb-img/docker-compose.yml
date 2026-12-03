@@ -1,0 +1,53 @@
+# sdb 一键启动（执行沙箱）
+#
+#   ./up.sh                       # 首次/更新：建网络、加防火墙规则、起容器
+#   docker-compose logs -f        # 看日志
+#   docker-compose down           # 容器里不留任何数据，删了就没了，本来也不该留
+#
+# 为什么要 up.sh 而不是直接 docker-compose up：
+#   容器的"出不了网"不是靠 internal 网络实现的（internal 下端口映射会失效，
+#   实测 health=000）。而是靠宿主 iptables 在 DOCKER-USER 链上掐掉它的出站。
+#   那条规则要跟着容器的固定 IP 走，所以写进 up.sh 里，别手敲。
+#
+# 关键约束（别改掉）：
+#   · 固定 IP 172.30.99.2 + 宿主 iptables 只放行已建立连接 —— 容器出不了网、也横向不到 31.14
+#   · read_only + tmpfs /tmp  —— 跑到一半也写不进站点目录
+#   · cap_drop ALL + no-new-privileges —— 拿不到任何额外权限
+#   · 端口默认只绑 127.0.0.1；站点在另一台机器上调用时用
+#     BIND=0.0.0.0 SANDBOX_TOKEN=<一串随机> ./up.sh，并把这个 token 填进站点。
+#     裸奔在 0.0.0.0 且无 token 等于把"能跑任意 Python"的接口交给整个内网。
+#   · version 2.4 —— v3 下 mem_limit/cpus 只有 swarm 认，写进去等于没写
+
+version: '2.4'
+
+services:
+  sdb:
+    image: repo.local.com/sdb:1.0
+    container_name: sdb
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 128
+    mem_limit: 1g
+    cpus: 2.0
+    ports:
+      - "${BIND:-127.0.0.1}:${PORT:-8099}:8099"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      # 留空表示不校验；跨机调用务必设一个，站点请求时带 X-Sandbox-Token
+      SANDBOX_TOKEN: ${SANDBOX_TOKEN:-}
+    networks:
+      sdb_net:
+        ipv4_address: 172.30.99.2
+
+networks:
+  sdb_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.99.0/24

@@ -12,10 +12,13 @@
 
 services:
   fs-pbx:
-    image: repo.local.com/fs-pbx:0.60
+    image: repo.local.com/fs-pbx:0.62
     container_name: fs-pbx
     restart: unless-stopped
     network_mode: host
+    # 封禁要写宿主机防火墙：少了这个，容器里的 iptables 一律 Operation not permitted
+    cap_add:
+      - NET_ADMIN
 
     environment:
       # 域 / 管理员

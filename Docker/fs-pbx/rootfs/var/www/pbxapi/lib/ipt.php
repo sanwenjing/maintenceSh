@@ -33,6 +33,10 @@ function aip_init(): bool
     if (!aip_sh('-n -L ' . AIP_CHAIN)['ok']) {
         aip_sh('-N ' . AIP_CHAIN);
     }
+    // 这里刻意不做「链内自环」检查。nft 后端会把 INPUT 里 -j AIP_BLOCK 那条
+    // 跳转也渲染进 -L 输出，看起来像链内自环，实际不是；用 -C 去探会误判成存在，
+    // 一旦 -D 就会把封禁链和 INPUT 的挂接点一起摘掉，等于悄悄关掉封禁。
+
     if (!aip_sh('-C INPUT -j ' . AIP_CHAIN)['ok']) {
         aip_sh('-I INPUT 1 -j ' . AIP_CHAIN);
     }

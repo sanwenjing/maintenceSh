@@ -6,6 +6,10 @@
  * 还没进 dialplan，任何拨号方案里的检查都走不到。只有协议栈入口的丢包
  * 才拦得住扫描。
  *
+ * 落盘约定：iptables 规则活在核里、不落盘，容器重启即空；但名单记账落在
+ * data/blocklist.json，为的是重启后能和空链对账、把过期记录清掉。
+ * 所以「不落盘」说的是规则，不是这个文件不写。
+ *
  * TTL 由本文件负责，iptables 不认过期：过期项靠 bl_gc() 删掉，
  * 容器 crontab 每分钟触发一次（bin/blocklist-gc.php）。
  *
@@ -185,4 +189,37 @@ function bl_delete(array $args): void
     audit('blocklist_del', ['ip' => $ip, 'was' => $had]);
 
     respond_ok(['ip' => $ip, 'removed' => $had]);
+}
+
+
+/**
+ * GET /api/v1/blocklist/stats —— 封禁效果曲线。
+ *
+ * 返回的是「每分钟增量」而不是累计值：累计值画出来是条斜线，看不出形状。
+ * hit 是门外（内核丢的），invite 是门内（FreeSWITCH 收到的），
+ * 两者对照才分得清「封住了」和「攻击自己停了」。
+ */
+function bl_stats(array $args): void
+{
+    require_once __DIR__ . '/../lib/stats.php';
+
+    $w   = (string) ($args['window'] ?? ($_GET['window'] ?? '1h'));
+    $map = ['1h' => 60, '6h' => 360, '24h' => 1440];
+    if (!isset($map[$w])) {
+        throw new ApiError('bad_request', 'window 只支持 1h / 6h / 24h');
+    }
+
+    $series  = st_series($map[$w]);
+    $summary = st_summary($series);
+
+    // 顺手带上「现在真封着几个」，省得调用方再打一次 /blocklist
+    $summary['banned'] = count(bl_load());
+
+    respond_ok([
+        'window'  => $w,
+        'bucket'  => 60,
+        'points'  => count($series),
+        'series'  => $series,
+        'summary' => $summary,
+    ]);
 }

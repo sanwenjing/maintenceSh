@@ -21,3 +21,7 @@
 
 # 封禁名单：每分钟清一次过期项（mod_blacklist 不认 TTL）
 * * * * * php /var/www/pbxapi/bin/blocklist-gc.php >/dev/null 2>&1
+
+# 封禁效果：每分钟采一次「门外丢包」与「门内 INVITE」，落 data/blocklist-stats.jsonl。
+# 必须 cron 跑而不是只在有人看面板时算 —— 被扫的时候恰恰没人看。
+* * * * * php /var/www/pbxapi/bin/blocklist-sampler.php >/dev/null 2>&1

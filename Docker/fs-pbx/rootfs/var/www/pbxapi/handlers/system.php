@@ -6,8 +6,13 @@ declare(strict_types=1);
 
 function sys_ping(array $args): void
 {
+    $b = pbx_build();
     respond_ok([
-        'version' => PBXAPI_VERSION,
+        'version' => $b['version'],   // 契约版本：变了就意味着调用方要改
+        'build'   => $b['build'],     // 这一版构建：用来核对线上跑的是哪个镜像
+        'commit'  => $b['commit'],
+        'time'    => $b['time'],
+        'runtime' => pbx_runtime(),   // 部署自证：有没有 NET_ADMIN、是不是 host 网络
         'fs_up'   => fs_up(),
     ]);
 }
@@ -51,6 +56,7 @@ function sys_status(array $args): void
         'calls'      => $calls,
         'extensions' => $extCount,
         'disk'       => $disk,
-        'version'    => PBXAPI_VERSION,
+        'version'    => pbx_build()['version'],
+        'build'      => pbx_build()['build'],
     ]);
 }

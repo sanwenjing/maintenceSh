@@ -1,0 +1,48 @@
+# fs-voice 实例二「小明」—— 分机 1005，负责接活、记任务、把消息回传给主 Agent
+#
+#   cd /root/git/maintenceSh/Docker/fs-voice2
+#   docker compose up -d
+#
+# 和实例一共用同一份代码（只读挂载），但端口、RTP 段、分机号、名字都错开，
+# 两个实例可以在同一台机器上同时跑，互相打电话做自测。
+
+services:
+  fs-voice2:
+    image: repo.local.com/fs-voice:2.11
+    container_name: fs-voice2
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ../fs-voice/app:/opt/voice/app:ro
+      - ./data:/opt/voice/data
+
+    environment:
+      HTTP_PORT: ${HTTP_PORT:-18096}
+      VOICE_NAME: ${VOICE_NAME:-小明}
+      VOICE_OWNER_NUMBER: ${VOICE_OWNER_NUMBER:-}
+      VOICE_OWNER_NAME: ${VOICE_OWNER_NAME:-}
+      VOICE_QUERY_CODE: ${VOICE_QUERY_CODE:-}
+      VOICE_EXECUTE_CODE: ${VOICE_EXECUTE_CODE:-}
+      # 等待模型时的底噪：1.2 秒后起，-40dB，6 秒加一句口播
+      VOICE_HOLD_DELAY: ${VOICE_HOLD_DELAY:-1.2}
+      VOICE_HOLD_DB: off
+      VOICE_OUTBOUND_DOMAIN: 
+      VOICE_HOLD_PROMPT_AT: ${VOICE_HOLD_PROMPT_AT:-6}
+      VOICE_HOLD_PROMPT: ${VOICE_HOLD_PROMPT:-我查一下，稍等。}
+      VOICE_DATA_DIR: /opt/voice/data
+      VOICE_REPORT_URL: ${VOICE_REPORT_URL:-}
+
+      SIP_DOMAIN: ${SIP_DOMAIN:-frp.kixijo.com}
+      SIP_LOG_LEVEL: ${SIP_LOG_LEVEL:-3}
+      SIP_EXT: ${SIP_EXT:-1005}
+      SIP_PASS: ${SIP_PASS:-}
+      SIP_REGISTRAR: ${SIP_REGISTRAR:-}
+      SIP_PUBLIC_IP: ${SIP_PUBLIC_IP:-auto}
+      # 端口/RTP 段必须和实例一错开，否则抢同一个 UDP 口
+      SIP_PORT: ${SIP_PORT:-5076}
+      SIP_RTP_START: ${SIP_RTP_START:-40200}
+      SIP_RTP_COUNT: ${SIP_RTP_COUNT:-100}
+
+      VOICE_LLM_URL: ${VOICE_LLM_URL:-}
+      VOICE_LLM_KEY: ${VOICE_LLM_KEY:-}
+      VOICE_LLM_MODEL: ${VOICE_LLM_MODEL:-gpt-4o-mini}

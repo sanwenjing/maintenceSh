@@ -149,8 +149,27 @@ function api_conf(): array
     return $c;
 }
 
+/**
+ * 调用方地址：主控端在被控端眼里是哪个 IP。
+ *
+ * 只认 TCP 直连的对端地址。被控端是直连暴露的，前面没有代理，
+ * 所以任何 X-Forwarded-For 都只可能是伪造——认它等于让人随手
+ * 把别人的地址写成自己的。
+ *
+ * 这个值不是给本机判断用的。主控端拿它去算封禁策略，避免策略
+ * 把下发通道自己封掉。被控端只负责如实交出观测到的事实。
+ */
+function caller_ip(): string
+{
+    if (PHP_SAPI === 'cli') {
+        return 'cli';
+    }
+    return $_SERVER['REMOTE_ADDR'] ?? '';
+}
+
 function json_out(array $payload, int $http = 200): void
 {
+    $payload['caller_ip'] = caller_ip();
     if (!headers_sent()) {
         http_response_code($http);
         header('Content-Type: application/json; charset=utf-8');
@@ -183,7 +202,7 @@ function audit(string $action, array $detail = [], bool $ok = true): void
         'ts'     => time(),
         // source 用来分辨"人进了容器"和"API 调用"——重置 token 只能来自 cli，这一条是审计的关键
         'source' => PHP_SAPI === 'cli' ? 'cli' : 'api',
-        'ip'     => $_SERVER['REMOTE_ADDR'] ?? '',
+        'ip'     => caller_ip(),
         'token'  => $GLOBALS['__token_name'] ?? 'cli',
         'action' => $action,
         'ok'     => $ok,

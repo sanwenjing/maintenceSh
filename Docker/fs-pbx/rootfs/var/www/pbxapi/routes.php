@@ -18,7 +18,7 @@ return [
             'summary' => '存活探针',
             'desc'    => '不查库。回答三件事：服务在不在、FreeSWITCH 在不在、这个实例是什么版本以及部署是否完整（runtime 里有 NET_ADMIN 与网络模式）。',
             'params'  => [],
-            'returns' => ['version' => 'string', 'build' => 'string', 'commit' => 'string', 'runtime' => 'object', 'fs_up' => 'bool'],
+            'returns' => ['version' => 'string', 'build' => 'string', 'commit' => 'string', 'runtime' => 'object', 'fs_up' => 'bool', 'caller_ip' => 'string'],
             'example' => ['response' => ['ok' => true, 'data' => ['version' => '1.1.0', 'build' => '0.63', 'commit' => 'a1b2c3d', 'fs_up' => true, 'runtime' => ['net' => 'host', 'net_admin' => true]]]],
         ],
     ],

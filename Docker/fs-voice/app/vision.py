@@ -1,0 +1,95 @@
+# -*- coding: utf-8 -*-
+"""看图 —— 接一个 OpenAI 兼容的多模态接口（可选能力）。
+
+设计上就是"配了就开，不配等于没有"：
+  * 配置在 `data/vision_cfg.json`（可用 VOICE_VISION_CFG 指到别处），
+    形如 {"url": "http://192.168.31.33:9200/v1", "model": "qwen2.5-vl-7b", "prompt": "...", "timeout": 20}
+  * url 或 model 任一为空 → available() 返回 False，describe() 返回空串，
+    调用方走原来那句「图我收到了，看图这本事还没接上」，功能一点不受影响。
+  * 只看、不进对话上下文，返回一句干净的中文描述给上层去念。
+
+放在这个文件里的理由：视觉模型是可插拔的外部服务，跟语音链路没有耦合，
+哪天机器带得动了，改一个 json 就能开，不用重做镜像。
+"""
+import base64
+import json
+import os
+import urllib.request
+
+CFG = os.environ.get("VOICE_VISION_CFG", "/opt/voice/data/vision_cfg.json")
+
+_MIME = {
+    ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+    ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp",
+    ".heic": "image/heic", ".tif": "image/tiff", ".tiff": "image/tiff",
+}
+
+# 别让模型自由发挥："说图里没有的东西"比"没看懂"更糟
+_DEFAULT_ASK = ("用一句话客观描述这张图片的主要内容，不超过四十个字。"
+                "只说你确实看到的，看不清就说看不清，不要猜。")
+
+
+def cfg():
+    try:
+        with open(CFG, encoding="utf-8") as f:
+            return json.load(f) or {}
+    except Exception:
+        return {}
+
+
+def available():
+    c = cfg()
+    return bool(str(c.get("url") or "").strip() and str(c.get("model") or "").strip())
+
+
+def describe(path, question=""):
+    """图片 -> 一句中文描述。没配、读不到、调不通都返回空串，绝不抛异常给上层。"""
+    c = cfg()
+    url = str(c.get("url") or "").strip().rstrip("/")
+    model = str(c.get("model") or "").strip()
+    if not (url and model):
+        return ""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except Exception as e:
+        print("[voice] [vision] 读图失败：", e, flush=True)
+        return ""
+    limit = int(c.get("max_bytes") or 8 * 1024 * 1024)
+    if len(raw) > limit:
+        print("[voice] [vision] 图太大，跳过：%d 字节" % len(raw), flush=True)
+        return ""
+
+    mime = _MIME.get(os.path.splitext(path)[1].lower(), "image/jpeg")
+    b64 = base64.b64encode(raw).decode()
+    body = {
+        "model": model,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": question or c.get("prompt") or _DEFAULT_ASK},
+                {"type": "image_url",
+                 "image_url": {"url": "data:%s;base64,%s" % (mime, b64)}},
+            ],
+        }],
+        "max_tokens": int(c.get("max_tokens") or 120),
+        "temperature": 0,
+    }
+    headers = {"Content-Type": "application/json"}
+    key = str(c.get("key") or "").strip()
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    endpoint = url if url.endswith("/chat/completions") else url + "/chat/completions"
+
+    try:
+        req = urllib.request.Request(endpoint, data=json.dumps(body).encode(),
+                                     headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=float(c.get("timeout") or 20)) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+        txt = (data.get("choices") or [{}])[0].get("message", {}).get("content", "")
+        if isinstance(txt, list):  # 有些实现会回分段内容
+            txt = "".join(p.get("text", "") for p in txt if isinstance(p, dict))
+        return (txt or "").strip()
+    except Exception as e:
+        print("[voice] [vision] 调用失败：%s" % e, flush=True)
+        return ""

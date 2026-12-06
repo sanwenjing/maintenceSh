@@ -1,0 +1,460 @@
+# -*- coding: utf-8 -*-
+"""学习：不会就学，学完先用草稿，验过了才转正。
+
+为什么分成两步：
+
+- 学，是探索。可以让它大胆猜接口、读样本、拼字段。
+- 用，是承诺。电话里念出去的每个字都收不回来。
+
+所以学到的东西一律落 `data/skills/_draft/`，不进正式目录。
+加载器只扫 `data/skills/*.json` 一层，草稿天然不生效。
+转正要么人工 `mv`，要么由看门狗跑够 N 次都对再提升。
+"""
+import json
+import os
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+LLM_URL = (os.environ.get("VOICE_LLM_URL", "") or "").strip()
+LLM_KEY = (os.environ.get("VOICE_LLM_KEY", "") or "").strip()
+LLM_MODEL = (os.environ.get("VOICE_LLM_MODEL", "") or "").strip()
+
+MAX_TRY = 4
+MAX_BODY = 200000
+HTTP_TIMEOUT = 8
+LLM_TIMEOUT = 30
+
+
+def _log(*a):
+    print("[learn]", *a, flush=True)
+
+
+def _dir():
+    d = os.environ.get("VOICE_DATA_DIR", "")
+    if not d:
+        return ""
+    return os.path.join(d, "skills")
+
+
+def draft_dir():
+    d = _dir()
+    if not d:
+        return ""
+    p = os.path.join(d, "_draft")
+    try:
+        os.makedirs(p, exist_ok=True)
+    except Exception:
+        return ""
+    return p
+
+
+# ---------------- 取样本 ----------------
+
+def probe(url, clip=True):
+    """GET 一下，返回 (ok, 内容, 说明)。只读，只 GET，别的直接拒。
+
+    clip=True 是喂模型的样本，可以截断；clip=False 是校验用的，必须完整，
+    截断过的 JSON 解析不了，会让人以为接口坏了。
+    """
+    if not re.match(r"^https?://", url or ""):
+        return False, "", "不是 http 地址"
+    req = urllib.request.Request(url, headers={"User-Agent": "darling-learn/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as r:
+            raw = r.read(MAX_BODY).decode("utf-8", "replace")
+        body = raw.strip()
+        if not body:
+            return False, "", "空的"
+        if clip:
+            # JSON 尽量压缩样本，省得把模型喂爆
+            try:
+                j = json.loads(body)
+                body = json.dumps(j, ensure_ascii=False)[:6000]
+            except Exception:
+                body = body[:3000]
+        return True, body, "ok"
+    except urllib.error.HTTPError as e:
+        return False, "", "HTTP %s" % e.code
+    except Exception as e:
+        return False, "", str(e)[:120]
+
+
+# ---------------- 问模型 ----------------
+
+def _ask(messages, timeout=LLM_TIMEOUT):
+    if not LLM_URL:
+        return ""
+    body = {"model": LLM_MODEL, "messages": messages, "temperature": 0, "max_tokens": 900}
+    if LLM_MODEL.startswith("deepseek"):
+        body["reasoning_effort"] = "none"
+    req = urllib.request.Request(LLM_URL, data=json.dumps(body).encode(), headers={
+        "Content-Type": "application/json",
+        **({"Authorization": "Bearer " + LLM_KEY} if LLM_KEY else {}),
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode())
+        msg = data["choices"][0]["message"]
+        return (msg.get("content") or "").strip()
+    except Exception as e:
+        _log("问模型失败", e)
+        return ""
+
+
+def _json_of(txt, arr=False):
+    """从模型的回话里抠出 JSON。它爱包代码块、爱加解释，不能指望纯。"""
+    if not txt:
+        return None
+    s = txt.strip()
+    s = re.sub(r"^```[a-zA-Z]*\s*", "", s)
+    s = re.sub(r"\s*```$", "", s)
+    a, b = ("[", "]") if arr else ("{", "}")
+    i, j = s.find(a), s.rfind(b)
+    if i < 0 or j <= i:
+        return None
+    try:
+        return json.loads(s[i:j + 1])
+    except Exception:
+        return None
+
+
+def suggest_urls(need):
+    """模型给出可能的公开数据源。编的也没关系，下一步会真的去打。"""
+    txt = _ask([
+        {"role": "system", "content":
+         "你只输出 JSON 数组，别的什么也不说。给的是能直接 GET 的公开接口地址。"},
+        {"role": "user", "content":
+         "要在电话里回答这个问题：%s\n"
+         "列出 3 个可能返回所需数据的公开 API 地址，需要是 GET、返回 JSON、不需要密钥。"
+         "只输出形如 [\"https://...\"] 的数组。" % need},
+    ])
+    arr = _json_of(txt, arr=True)
+    if not isinstance(arr, list):
+        return []
+    return [str(u) for u in arr if isinstance(u, str) and u.startswith("http")][:MAX_TRY]
+
+
+def shape_of(need, url, sample):
+    """让模型从样本里挑字段。挑错下一步会验出来。"""
+    txt = _ask([
+        {"role": "system", "content":
+         "你在写电话机器人的技能配置。只输出一个 JSON 对象，不要解释，不要代码块。"},
+        {"role": "user", "content":
+         "需求：%s\n数据源：%s\n返回样本：%s\n\n"
+         "只输出：\n"
+         '{"name":"小写英文名","match":"能匹配这句话的中文正则",'
+         '"pick":{"变量名":"样本里的取值路径"},'
+         '"say":"播报模板，用{变量名}占位，一句不超过40字",'
+         '"value_map":{"变量名":{"原始值":"中文说法"}}}\n'
+         "取值路径用点号，数组下标写数字，例如 current_condition.0.temp_C。\n"
+         "say 里每个 {变量} 必须在 pick 里有同名键。"
+         % (need, url, sample)},
+    ])
+    return _json_of(txt)
+
+
+def repair(need, url, sample, cfg, why):
+    """把失败原因原样回给它，让它改。学东西本来就得试错。"""
+    txt = _ask([
+        {"role": "system", "content":
+         "你在修一份电话机器人的技能配置。只输出修正后的完整 JSON，不要解释，不要代码块。"},
+        {"role": "user", "content":
+         "需求：%s\n数据源：%s\n返回样本：\n%s\n\n"
+         "当前配置：\n%s\n\n"
+         "校验没通过，原因：\n- %s\n\n"
+         "请修正后输出完整 JSON，字段同前：name / match / pick / say / value_map。"
+         "硬要求：say 里每个 {占位符} 都必须在 pick 里有同名键；pick 的路径必须真的能在样本里取到值。"
+         % (need, url, sample, json.dumps(cfg, ensure_ascii=False), "\n- ".join(why))},
+    ])
+    return _json_of(txt)
+
+
+# ---------------- 取路径 ----------------
+
+def pluck(data, path):
+    cur = data
+    for seg in str(path).split("."):
+        if seg == "":
+            continue
+        if isinstance(cur, list):
+            try:
+                cur = cur[int(seg)]
+            except Exception:
+                return None
+        elif isinstance(cur, dict):
+            if seg not in cur:
+                return None
+            cur = cur[seg]
+        else:
+            return None
+    return cur
+
+
+# ---------------- 校验 ----------------
+
+def _safe_name(raw, url):
+    """名字只留小写字母数字下划线；模型爱写中文，直接按域名重起一个。"""
+    n = re.sub(r"[^a-z0-9_]", "", str(raw or "").lower())[:20]
+    if re.match(r"^[a-z][a-z0-9_]{1,20}$", n):
+        return n
+    host = ""
+    try:
+        host = url.split("//", 1)[1].split("/", 1)[0].split(":")[0]
+    except Exception:
+        pass
+    base = re.sub(r"[^a-z0-9]", "", host.split(".")[0].lower())[:10] or "auto"
+    return (base + "_skill")[:20]
+
+
+def check(cfg, url):
+    """真的跑一遍，看能不能渲染出一句人话。过不了的不许转正。"""
+    why = []
+    name = str(cfg.get("name") or "").strip()
+    if not re.match(r"^[a-z][a-z0-9_]{1,20}$", name):
+        why.append("name 不合规")
+    m = cfg.get("match")
+    if isinstance(m, list):
+        m = "|".join(str(x) for x in m if str(x).strip())
+    try:
+        re.compile(str(m or ""))
+    except Exception:
+        why.append("match 正则编译不过")
+    pick = cfg.get("pick")
+    if not isinstance(pick, dict) or not pick:
+        why.append("pick 空")
+        pick = {}
+    say = str(cfg.get("say") or "")
+    vars_ = cfg.get("vars") or {}
+    holes = set(re.findall(r"\{(\w+)\}", say))
+    if not holes:
+        why.append("say 没有占位符")
+    for h in holes:
+        if h not in pick and h not in vars_:
+            why.append("模板里的 %s 没有对应字段" % h)
+
+    # url 里可能有 {lat}/{city} 这类占位，校验时要按默认值渲染出来再打，
+    # 否则拿带花括号的地址去请求，对方直接 403
+    probe_url = url
+    try:
+        probe_url = url.format(**{k: urllib.parse.quote(str(v).split("|")[-1], safe="")
+                                  for k, v in vars_.items()}) if vars_ else url
+    except Exception:
+        probe_url = url
+    ok, body, note = probe(probe_url, clip=False)
+    if not ok:
+        why.append("数据源打不开：%s" % note)
+        return why, ""
+    try:
+        data = json.loads(body)
+    except Exception:
+        why.append("返回不是 JSON")
+        return why, ""
+
+    vals = {}
+    for k, p in pick.items():
+        v = pluck(data, p)
+        if v is None:
+            why.append("字段 %s 取不到（%s）" % (k, p))
+        vals[k] = v
+
+    rendered = say
+    vmap = cfg.get("value_map") or {}
+    for k, v in vals.items():
+        if v is None:
+            continue
+        show = v
+        m = vmap.get(k) if isinstance(vmap.get(k), dict) else None
+        if m and str(v) in m:
+            show = m[str(v)]
+        rendered = rendered.replace("{%s}" % k, str(show))
+    # vars 里的占位（city_cn 这类）按默认值代进去再判
+    for h in holes:
+        if "{%s}" % h in rendered and h in vars_:
+            dflt = str(vars_[h]).split("|")[-1]
+            rendered = rendered.replace("{%s}" % h, dflt)
+    if "{" in rendered:
+        why.append("模板没填满：%s" % rendered)
+    return why, rendered
+
+
+# ---------------- 主流程 ----------------
+
+def learn(need, urls=None, keep=True):
+    """学一个本事：探测 -> 让模型写配置 -> 真跑一遍验 -> 通过才落草稿。"""
+    need = (need or "").strip()
+    if not need:
+        return {"ok": False, "why": "没说要学什么"}
+
+    cands = [u for u in (urls or []) if u]
+    if not cands:
+        cands = suggest_urls(need)
+    if not cands:
+        return {"ok": False, "why": "想不到能查的地方"}
+
+    tried = []
+    for url in cands[:MAX_TRY]:
+        ok, body, note = probe(url)
+        if not ok:
+            tried.append("%s -> %s" % (url, note))
+            continue
+        cfg = shape_of(need, url, body)
+        if not cfg:
+            # 小模型一次能成一次不成，同样的提示再来一遍，比换地址划算
+            cfg = shape_of(need, url, body)
+        if not cfg:
+            tried.append("%s -> 模型没给出配置" % url)
+            continue
+        cfg["url"] = url
+        cfg.setdefault("method", "GET")
+        cfg.setdefault("timeout", HTTP_TIMEOUT)
+        cfg.setdefault("budget_soft", 3.0)
+        cfg.setdefault("budget_hard", 9.0)
+        cfg.setdefault("cache_ttl", 300)
+        cfg.setdefault("say_wait", "我看一下啊。")
+        cfg.setdefault("say_async", "这个我得查一会儿，查完给您回电。")
+        cfg.setdefault("enabled", False)      # 草稿一律不启用
+
+        why, rendered = [], ""
+        for attempt in range(3):
+            cfg["name"] = _safe_name(cfg.get("name"), url)
+            why, rendered = check(cfg, url)
+            if not why:
+                break
+            if attempt >= 2:
+                break
+            fixed = repair(need, url, body, cfg, why)
+            if not fixed:
+                break
+            # 只接受它改的这几个字段，url 和预算不许它碰
+            for k in ("name", "match", "pick", "say", "value_map"):
+                if k in fixed:
+                    cfg[k] = fixed[k]
+        if why:
+            tried.append("%s -> %s" % (url, "；".join(why)))
+            continue
+
+        path = ""
+        rep = ""
+        if keep:
+            d = draft_dir()
+            if d:
+                path = os.path.join(d, "%s.json" % cfg["name"])
+                try:
+                    with open(path, "w", encoding="utf-8") as f:
+                        json.dump(cfg, f, ensure_ascii=False, indent=2)
+                    # 报告写给人看：机器验的是跑不跑得通，好不好用得人来判
+                    rep = os.path.join(d, "%s.md" % cfg["name"])
+                    with open(rep, "w", encoding="utf-8") as f:
+                        f.write(report(cfg, rendered, need))
+                except Exception as e:
+                    _log("写草稿失败", e)
+                    path = ""
+                    rep = ""
+        _log("学会：%s -> %s" % (cfg["name"], rendered))
+        return {"ok": True, "name": cfg["name"], "say": rendered, "cfg": cfg,
+                "draft": path, "report": rep,
+                "suspects": suspects(cfg, rendered), "tried": tried}
+
+    return {"ok": False, "why": "试了 %d 个都不成" % len(tried), "tried": tried}
+
+
+def suspects(cfg, rendered):
+    """挑几个可能让它难看的地方，给人当判断的抓手。
+
+    机器只能验「跑不跑得通」，好不好用只有人能判。所以这里不替人下结论，
+    只把可疑处挑出来，省得人从头读配置。
+    """
+    out = []
+    say = str(cfg.get("say") or "")
+    holes = re.findall(r"\{(\w+)\}", say)
+    if len(holes) > 3:
+        out.append("播报要塞 %d 个数据，电话里人记不住这么多" % len(holes))
+    vmap = cfg.get("value_map") or {}
+    for k, m in vmap.items():
+        if not isinstance(m, dict):
+            continue
+        for kk in m:
+            if re.match(r"^-?\d+(\.\d+)?$", str(kk)):
+                out.append("「%s」把具体数值 %s 写死了，换个数就不认" % (k, kk))
+                break
+    pick = cfg.get("pick") or {}
+    if len(pick) > 4:
+        out.append("取了 %d 个字段，多半用不完" % len(pick))
+    m = str(cfg.get("match") or "")
+    if len(m) < 4:
+        out.append("触发词只有「%s」，换个说法就匹配不上" % m)
+    if not out:
+        out.append("没看出硬伤，但还得听一遍顺不顺")
+    return out
+
+
+def report(cfg, rendered, need):
+    """一份给人看的学习报告。重点不是配置，是「以后会这么答」那一行。"""
+    lines = ["# 学会了：%s" % need, "",
+             "## 以后会这么答", "", "> %s" % rendered, "",
+             "## 什么时候会用它", "", "`%s`" % (cfg.get("match") or ""), "",
+             "## 数据源", "", cfg.get("url") or "", "",
+             "## 取的字段", ""]
+    for k, v in (cfg.get("pick") or {}).items():
+        lines.append("- `%s` ← `%s`" % (k, v))
+    lines += ["", "## 我拿不准的地方", ""]
+    for s in suspects(cfg, rendered):
+        lines.append("- %s" % s)
+    lines += ["", "---", "",
+              "觉得行就说一句「用吧」，我搬进正式目录；不行就说扔。",
+              "在这之前它不会生效，也不影响任何一通电话。"]
+    return "\n".join(lines)
+
+
+def promote(name, min_ok=3):
+    """草稿转正。**只由人触发**，系统任何地方都不许自己调。
+
+    这里再复验几次，防的是「人看报告那会儿接口还活着、真转正时已经挂了」。
+    判断好不好用是人的事，验能不能跑是它的事，两件别混。
+    宁可让人多按一次「用吧」，也不替人发这张上岗证。
+    """
+    d = draft_dir()
+    p = os.path.join(d, "%s.json" % name) if d else ""
+    if not p or not os.path.exists(p):
+        return {"ok": False, "why": "没有这个草稿"}
+    try:
+        cfg = json.load(open(p, encoding="utf-8"))
+    except Exception as e:
+        return {"ok": False, "why": "草稿读不了：%s" % e}
+
+    good = 0
+    for _ in range(min_ok):
+        why, rendered = check(cfg, cfg.get("url"))
+        if why:
+            return {"ok": False, "why": "复验没过：%s" % "；".join(why)}
+        good += 1
+
+    cfg["enabled"] = True
+    cfg["promoted_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    dst = os.path.join(_dir(), "%s.json" % name)
+    try:
+        with open(dst, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        os.remove(p)
+    except Exception as e:
+        return {"ok": False, "why": "搬不过去：%s" % e}
+    _log("转正：%s（复验 %d 次）" % (name, good))
+    return {"ok": True, "name": name, "to": dst}
+
+
+def drafts():
+    """看看手里攒了哪些还没敢用的。"""
+    d = draft_dir()
+    out = []
+    if not d:
+        return out
+    try:
+        for n in sorted(os.listdir(d)):
+            if n.endswith(".json"):
+                out.append(n[:-5])
+    except Exception:
+        pass
+    return out

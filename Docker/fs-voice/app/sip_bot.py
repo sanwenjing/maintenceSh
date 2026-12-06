@@ -1,0 +1,4647 @@
+#!/usr/bin/env python3
+"""fs-voice 的 SIP 机器人 —— 把自己当成一个分机（默认 8100）注册到 FreeSWITCH。
+
+和 HTTP 版的关系：TTS/ASR 还是本机离线那套（见 voice_core.py），
+这里多了一层 SIP 终端 + 双向实时音频：
+   对方说话 -> 8k PCM -> 静音检测切句 -> whisper 识别 -> 生成回复 -> piper 合成 -> 推回对方
+
+对外接口（HTTP，默认 18090）：
+   GET  /health                     -> ok
+   GET  /status                     -> 注册状态 JSON
+   POST /tts   {"text":"..."}       -> wav
+   POST /asr   <wav 字节>            -> 文本
+   POST /call  {"to":"1001","text":"..."}  -> 主动呼叫并播报（任务完成通知）
+
+环境变量：SIP_DOMAIN / SIP_EXT / SIP_PASS / SIP_PORT / HTTP_PORT
+           VOICE_LLM_URL / VOICE_LLM_KEY（可选，接大模型；不填走固定话术）
+"""
+import io
+import datetime
+import json
+import os
+import queue
+import re
+import secrets
+import socket
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import audioop
+import pjsua2 as pj
+
+import rcs
+import vision
+import zh
+import voice_core as vc
+
+# 语音转写等确认：号码 -> 转出来的话
+_SMS_PENDING = {}
+import sipmsg
+import jobs as jobstore
+from darling import auth as d_auth, intent
+from darling import apidoc as d_apidoc, hooks as d_hooks
+from darling import (agentloop, brief as dbrief, confirm, dialogue, hold, identity,
+                     learn, memory, org, policy, receipts, share, skills, smsstore,
+                     store, websearch)
+try:                                   # 会算的执行器；缺了也不影响其它功能
+    from darling import coder as _coder
+except Exception as _e:                # noqa: BLE001
+    _coder = None
+    print("coder 没加载：%s" % _e)
+
+DOMAIN = os.environ.get("SIP_DOMAIN", "192.168.31.150")
+EXT = os.environ.get("SIP_EXT", "8100")
+PASS = os.environ.get("SIP_PASS", "fs8100pass")
+SIP_PORT = int(os.environ.get("SIP_PORT", "5070"))
+HTTP_PORT = int(os.environ.get("HTTP_PORT", "18090"))
+RTP_START = int(os.environ.get("SIP_RTP_START", "40000"))
+RTP_COUNT = int(os.environ.get("SIP_RTP_COUNT", "100"))
+# 注册目标：默认就是 SIP_DOMAIN，可单独指定 host[:port]。
+# 机器人跑在公网 PBX 的本机时可以填 127.0.0.1，省一次绕外网。
+REGISTRAR = (os.environ.get("SIP_REGISTRAR", "") or "").strip()
+# 公网地址通告：机器人自己在 NAT 后面时必须给，否则 SDP 里是自己的内网地址，
+# 对方把 RTP 打过来全是黑洞（"能接通、没声音"）。
+#   auto（默认）= 启动时问一次公网 IP 接口；查不到就退回本机内网地址
+#   1.2.3.4     = 直接指定
+#   local       = 不用（同机/同内网时正确）
+PUBLIC_IP = (os.environ.get("SIP_PUBLIC_IP", "auto") or "auto").strip()
+# 这个实例的名字：电话里自报家门用它，任务回传里也带它
+VOICE_NAME = (os.environ.get("VOICE_NAME", "") or "小丽").strip()
+DATA_DIR = (os.environ.get("VOICE_DATA_DIR", "/opt/voice/data") or "/opt/voice/data").strip()
+# 任务/消息回传地址（POST JSON）；留空就只落本地文件
+REPORT_URL = (os.environ.get("VOICE_REPORT_URL", "") or "").strip()
+LLM_URL = os.environ.get("VOICE_LLM_URL", "").strip()
+LLM_KEY = os.environ.get("VOICE_LLM_KEY", "").strip()
+LLM_MODEL = os.environ.get("VOICE_LLM_MODEL", "gpt-4o-mini")
+
+SR = 8000
+FRAME = 320          # 20ms @ 8k / 16bit
+SPEECH_RMS = 500     # 单人说话经验阈值，可按现场噪声调
+START_FRAMES = 3     # 连续 3 帧算开口
+END_SILENCE = 48     # 静音 0.96s 算说完。原来 1.3s，人听着就是"慢半拍"
+EARLY_SILENCE = 24   # 静音 0.48s 就先偷偷转一遍：真说完时字已经在手里了
+BARGE_FRAMES = 15    # 播放中连续 0.3s 有声就打断
+MIN_SPEECH = 12      # 少于 0.24s 的当噪声丢掉
+MAX_UTTER = 500      # 单句最长 10s。30s 的句子这台机器转不完，切碎才有救
+
+
+def _silence_wav(sec=1.0, rate=SR):
+    """一段静音 wav，用来把 whisper 的冷启动先踩热。"""
+    import io as _io
+    import wave as _wave
+    buf = _io.BytesIO()
+    w = _wave.open(buf, "wb")
+    w.setnchannels(1)
+    w.setsampwidth(2)
+    w.setframerate(rate)
+    w.writeframes(b"\x00\x00" * int(rate * sec))
+    w.close()
+    return buf.getvalue()
+
+
+def log(*a):
+    print("[voice]", *a, flush=True)
+
+
+def _is_private(ip):
+    try:
+        p = [int(x) for x in ip.split(".")]
+    except Exception:
+        return True
+    if len(p) != 4:
+        return True
+    return (p[0] in (10, 127) or (p[0] == 192 and p[1] == 168)
+            or (p[0] == 172 and 16 <= p[1] <= 31) or (p[0] == 169 and p[1] == 254))
+
+
+def _resolve(host):
+    """自己解析，别让 pjsua 的解析器插一脚（它没有 DNS 模块时会走 NAPTR/SRV
+    再落到 getaddrinfo，头一次发送经常 EUNSUPTRANSPORT，同一条 INVITE 发两遍，
+    PBX 那边就容易会话错乱）。"""
+    try:
+        return socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_DGRAM)[0][4][0]
+    except Exception:
+        return host
+
+
+def _peer_names():
+    """机器人同事的名字。默认 1004=小丽、1005=小明，可用 VOICE_ROBOT_NAMES 覆盖。"""
+    out = {"1004": "小丽", "1005": "小明"}
+    for item in (os.environ.get("VOICE_ROBOT_NAMES") or "").split(","):
+        if "=" in item:
+            k, v = item.split("=", 1)
+            if k.strip() and v.strip():
+                out[k.strip()] = v.strip()
+    return out
+
+
+def _target_uri(to):
+    # 同一个宿主机上的机器人互打，直接走本机端口，别绕 PBX+frp。
+    # 绕出去的话 200 OK 和 ACK 经常对不上：主叫侧 CONFIRMED、被叫侧 32 秒后 408，
+    # 一通电话两本账。VOICE_PEER_URI 例：1005=sip:1005@127.0.0.1:5076
+    try:
+        _num = identity.digits_of(to)
+        for _item in (os.environ.get("VOICE_PEER_URI") or "").split(","):
+            _item = _item.strip()
+            if not _item or "=" not in _item:
+                continue
+            _ext, _uri = _item.split("=", 1)
+            if _ext.strip() == str(_num):
+                return _uri.strip()
+    except Exception as e:
+        log("读 VOICE_PEER_URI 出错：", e)
+    host = REGISTRAR or DOMAIN
+    port = "5060"
+    if ":" in host:
+        host, port = host.rsplit(":", 1)
+    # 外呼 URI 里写 IP，FS 认不出这个域，可能直接 503/480。
+    # VOICE_OUTBOUND_DOMAIN 置成 frp.kixijo.com[:5080] 就让请求头带域名与端口（解析仍走本机 DNS）。
+    override = os.environ.get("VOICE_OUTBOUND_DOMAIN", "").strip()
+    if override:
+        host = override
+        if ":" in host:
+            host, port = host.rsplit(":", 1)
+    else:
+        host = _resolve(host)
+    return "sip:%s@%s:%s;transport=udp" % (to, host, port)
+
+
+def resolve_public_ip():
+    """机器人在 NAT 后面时，SDP/Contact 里必须通告公网地址，否则没有声音。"""
+    want = PUBLIC_IP
+    if want in ("", "local", "none", "off"):
+        return ""
+    if want != "auto":
+        return want if not _is_private(want) else ""
+    for url in ("http://ip.3322.net", "http://ipv4.icanhazip.com",
+                "http://ifconfig.me/ip", "http://myip.ipip.net"):
+        try:
+            with urllib.request.urlopen(url, timeout=4) as r:
+                body = r.read(200).decode("utf-8", "replace")
+            m = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", body)
+            if m and not _is_private(m.group(1)):
+                return m.group(1)
+        except Exception:
+            continue
+    return ""
+
+
+def pcm_rms(buf):
+    """PCM 16bit 的均方根。用标准库算，不为这一行把 numpy 打进镜像。"""
+    b = bytes(buf or b"")
+    if len(b) < 2:
+        return 0
+    try:
+        db = audioop.rms(b[:len(b) - len(b) % 2], 2)
+    except Exception:
+        return 0
+    return float(db)
+
+
+def wav_bytes(pcm, rate=SR):
+    bio = io.BytesIO()
+    with wave.open(bio, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(pcm)
+    return bio.getvalue()
+
+
+def clean_for_speech(s):
+    """把大模型的输出收拾成能直接念的一段话：去 markdown、去括号注释、去表情。"""
+    s = zh.to_simplified(s)   # 念出来之前一律简体，模型会飘繁体
+    s = re.sub(r"```.*?```", "", s, flags=re.S)
+    s = re.sub(r"[*_`#>~\-\u2022]+", " ", s)
+    s = re.sub(r"[（(][^）)]{0,30}[）)]", "", s)
+    s = re.sub(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) > 160:
+        s = s[:160].rsplit("，", 1)[0] + "。"
+    return s
+
+
+def _ability_line():
+    """自己会什么：照代码事实讲，不吹也不瞒。
+    data/skills 里装了什么就报什么，没有就说没有——但"能学"这件事本身在。"""
+    names = []
+    try:
+        for x in skills.load():
+            nm = getattr(x, "title", "") or getattr(x, "name", "")
+            if nm:
+                names.append(str(nm))
+    except Exception:
+        pass
+    line = "记事、到点提醒（发消息或打电话）、发消息传话；能上网查东西"
+    if names:
+        line += "，现成会" + "、".join(names[:6])
+    line += "；别的本事能现学，学完先试过才敢正式用"
+    return line
+
+
+def _is_lookup(t):
+    """是不是让我去查个外部事实。
+
+    交给模型判断，不维护说法表：「查一下元旦怎么放假」要查，
+    「查一下我几点开会」是查自己记过的，不该上网。
+    有现成本事的先走本事，别绕远路去搜。
+    """
+    t = (t or "").strip()
+    if not t:
+        return False
+    # 算数不是查资料：37乘58 交给算数工具，别去搜
+    if re.search(r"\d\s*[\+\-\*/×÷]", t) or \
+            re.search(r"[0-9一二三四五六七八九十百千]{1,6}\s*(乘|除以|加|减|的百分之)", t):
+        return False
+    try:
+        if skills.match(t):
+            return False
+    except Exception:
+        pass
+    # 日期推算有本地工具，别绕去搜网：搜出来的模型会把「工具：日期…」当答案念出来
+    try:
+        if _needs_tool(t) == "日期":
+            return False
+    except Exception:
+        pass
+    return intent.is_lookup(t)
+
+
+def _capability_reply(t):
+    """「你会什么」「能不能上网」这类，用本地事实答。
+    模型容易把有的说成没有，也容易把没有的答应下来——两头都不能靠它自觉。"""
+    t = (t or "").strip()
+    if not t or len(t) > 30:
+        return None
+    if re.search(r"会什么|会些什么|有什么本事|有什么技能|有什么能力|有没有.*(技能|本事|能力)|"
+                 r"会不会学|能不能学|学习能力|能干什么|都能干啥|有什么(用|本事)", t):
+        return "我能%s。" % _ability_line()
+    if re.search(r"能上网|会上网|能联网|能查|能搜", t):
+        if skills.match(t):
+            return None          # 有对应本事，交给正常流程真去查
+        return "能上网，但只有手头装好的那几样能当场查；没装的我不硬答应，可以先学。"
+    if re.search(r"上网|网上|联网|搜索|搜一下|百度", t) and not skills.match(t):
+        return "这个我手头没有现成的本事，硬答应就是骗你；要我现学一个吗？"
+    return None
+
+
+SYSTEM_PROMPT = (
+    "你叫%(name)s，是一个电话语音助手，正在和用户通电话。"
+    "第一人称自称%(name)s，要口语化、像真人说话，最多两句话，不要用列表、编号、符号、表情。"
+    "用户的话来自电话语音识别，可能有同音错字或漏字，请先按最合理的语义理解，再回答，不要反过来纠正用户。"
+    "拿不准的事情就直说不知道，不要编造具体数字、天气、价格。"
+    "但问到你自己会什么、有没有某样本事，别推说不知道，按实情讲：你能%(ability)s。"
+    "不许把明明有的本事说成没有，也不许吹牛说自己马上就能办到本来办不到的事。"
+    "被问到会不会学新东西，别含糊：不会的就学，学完先自己试几遍，验过了才敢正式用。"
+    "被问能不能上网，答能：天气这类是现去网上查的。但上网不等于什么都能查——只有上面列的那几样能当场查；没装的，不许说「我去查一下」，要么直说办不了，要么问要不要现学一个。"
+    "如果用户让你记一件事、派一个活儿，就用一句话确认你已记下，不要复述整段。"
+) % {"name": VOICE_NAME, "ability": _ability_line()}
+
+
+def store_path(name):
+    """任务/消息都落在数据目录里，主 Agent 直接读这些文件就能看到。"""
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+    except Exception:
+        pass
+    return os.path.join(DATA_DIR, name)
+
+
+def _append_jsonl(fname, obj):
+    obj = dict(obj)
+    obj.setdefault("at", store.now_str())
+    obj.setdefault("voice", VOICE_NAME)
+    obj.setdefault("ext", EXT)
+    try:
+        with open(store_path(fname), "a", encoding="utf-8") as f:
+            f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    except Exception as e:
+        log("写 %s 失败：%s" % (fname, e))
+    return obj
+
+
+def report(kind, payload):
+    """双向都要留痕：本地 jsonl 给主 Agent 读，REPORT_URL 给外部 webhook。"""
+    ev = {"kind": kind, "payload": payload}
+    _append_jsonl("inbox.jsonl", ev)
+    if REPORT_URL:
+        def _post():
+            try:
+                req = urllib.request.Request(
+                    REPORT_URL,
+                    data=json.dumps({"voice": VOICE_NAME, "ext": EXT, "kind": kind,
+                                     "payload": payload,
+                                     "at": store.now_str()},
+                                    ensure_ascii=False).encode(),
+                    headers={"Content-Type": "application/json"})
+                urllib.request.urlopen(req, timeout=5).read()
+            except Exception as e:
+                log("回传失败：", e)
+        threading.Thread(target=_post, daemon=True).start()
+
+
+def tasks_all():
+    out = []
+    try:
+        with open(store_path("tasks.jsonl"), encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    try:
+                        out.append(json.loads(line))
+                    except Exception:
+                        pass
+    except FileNotFoundError:
+        pass
+    return out
+
+
+TASK_HINT = re.compile(r"帮我|帮个|记一?下|记下|记住|记录|提醒|安排|待办|任务|跟进|处理一下|告诉豆包|通知豆包|推到|部署|重启")
+
+
+# ---------------- 到点兑现：时间、通道、免打扰 ----------------
+
+QUIET_HOURS = (os.environ.get("VOICE_QUIET_HOURS", "22:00-08:00,12:00-14:00") or "").strip()
+
+# 容器里 TZ 没真正生效，date 仍是 UTC；对外说的时间一律按北京时间，别用容器本地时间
+CST = datetime.timezone(datetime.timedelta(hours=8))
+
+
+def now_cn():
+    """当前北京时间（naive，便于直接格式化）。"""
+    return datetime.datetime.now(CST).replace(tzinfo=None)
+
+_CN_NUM = {"零": 0, "〇": 0, "一": 1, "两": 2, "二": 2, "三": 3, "四": 4,
+           "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+
+
+def _cn2num(s):
+    """'五'->5，'十五'->15，'二十'->20，'半'->0.5，'3'->3；认不出返回 None。"""
+    s = (s or "").strip()
+    if not s:
+        return None
+    if s == "半":
+        return 0.5
+    if s in _CN_NUM:
+        return _CN_NUM[s]
+    m = re.match(r"^([一二两三四五六七八九])?十([一二三四五六七八九])?$", s)
+    if m:
+        tens = _CN_NUM.get(m.group(1), 1) if m.group(1) else 1
+        ones = _CN_NUM.get(m.group(2), 0) if m.group(2) else 0
+        return tens * 10 + ones
+    try:
+        return float(s) if "." in s else int(s)
+    except Exception:
+        return None
+
+
+_REL_MIN = re.compile(r"(\d+|[一二两三四五六七八九十]+|半)\s*分钟\s*(?:之?后|以后)")
+_REL_HOUR = re.compile(r"(\d+|[一二两三四五六七八九十]+|半)\s*个?\s*(?:小时|钟头)\s*(?:之?后|以后)")
+_REL_DAY = re.compile(r"(\d+|[一二两三四五六七八九十]+)\s*(?:天|日)\s*(?:之?后|以后)")
+_AT_CLOCK = re.compile(
+    r"(今天|明天|明早|明晚|今晚|今早|后天)?\s*"
+    r"(早上|上午|中午|下午|傍晚|晚上|夜里|凌晨)?\s*"
+    r"(\d{1,2}|[一二两三四五六七八九十]+)\s*(?:点|时)\s*"
+    r"(半|\d{1,2}|[一二两三四五六七八九十]+)?\s*分?")
+
+
+_FUZZY_SOON = re.compile(r"到时候|过会儿|待会儿|一会儿|等会儿|晚点|晚些|尽快|待会")
+
+
+def due_or_default(text, now=None):
+    """读时间；读不出但说的是"一会儿/到时候"就当半小时。
+
+    「到时候回个电话给我」这种话，人心里是有个数的，只是没说数字。
+    追问"您说几点"会把人问烦（2026-12-05 真事：他回了句"没事了"就挂了）。
+    """
+    due, hint = parse_due(text, now)
+    if due:
+        return due, hint
+    t = text or ""
+    if re.search(r"半小时|半个钟头|半个小时", t):
+        return (now or now_cn()) + datetime.timedelta(minutes=30), "半小时"
+    if _FUZZY_SOON.search(t):
+        return (now or now_cn()) + datetime.timedelta(minutes=30), "一会儿"
+    return None, ""
+
+
+def parse_due(text, now=None):
+    """一句话里读出「什么时候响」。读不出返回 (None, "")。
+    认这几种：五分钟后 / 半小时后 / 两个小时后 / 三天后 / 今天明天后天+几点几分。
+    宁可认不出让人再说一句，也不猜一个错的点。"""
+    now = now or now_cn()
+    t = (text or "").strip()
+    if not t:
+        return None, ""
+
+    # 模型按"现在是几点"自己算好的绝对时刻，直接用，别再猜一遍
+    _iso = re.search(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})[ T]+(\d{1,2}):(\d{2})", t)
+    if _iso:
+        try:
+            d = datetime.datetime(int(_iso.group(1)), int(_iso.group(2)),
+                                  int(_iso.group(3)), int(_iso.group(4)),
+                                  int(_iso.group(5)))
+            return d, _iso.group(0)
+        except Exception:
+            pass
+
+    m = _REL_MIN.search(t)
+    if m:
+        n = _cn2num(m.group(1))
+        if n:
+            return now + datetime.timedelta(minutes=float(n)), m.group(0)
+
+    m = _REL_HOUR.search(t)
+    if m:
+        n = _cn2num(m.group(1))
+        if n:
+            return now + datetime.timedelta(minutes=60.0 * float(n)), m.group(0)
+
+    m = _REL_DAY.search(t)
+    if m:
+        n = _cn2num(m.group(1))
+        if n:
+            d = (now + datetime.timedelta(days=int(n))).replace(
+                hour=8, minute=0, second=0, microsecond=0)
+            return d, m.group(0)
+
+    # 「半小时回个电话」「二十分钟提醒我」——口语里常不带"后"。
+    # 只在带明确动作时认，免得把"一个小时的会"读成到点时间。
+    _dur = re.search(r"(半|[\d一二三四五六七八九十两]+)\s*个?\s*(小时|钟头|分钟|分)",
+                     t)
+    if _dur and re.search(r"回电|回个?电|打给我|打电话|联系我|提醒我|叫我|喊我", t):
+        n = 0.5 if _dur.group(1) == "半" else _cn2num(_dur.group(1))
+        unit = _dur.group(2)
+        if n:
+            mins = 30.0 if (n == 0.5 and unit != "分钟" and unit != "分") else (
+                60.0 * float(n) if unit in ("小时", "钟头") else float(n))
+            return now + datetime.timedelta(minutes=mins), _dur.group(0)
+
+    m = _AT_CLOCK.search(t)
+    if m:
+        day_w, seg_w, h_w, mi_w = m.group(1), m.group(2), m.group(3), m.group(4)
+        hh = _cn2num(h_w)
+        if hh is None or hh > 24:
+            return None, ""
+        mm = 0
+        if mi_w:
+            mm = _cn2num(mi_w)
+            mm = 30 if mm == 0.5 else (mm or 0)
+        seg = seg_w or ""
+        if seg in ("下午", "傍晚", "晚上", "夜里") and hh < 12:
+            hh = hh + 12
+        if seg == "中午" and 1 <= hh <= 3:
+            hh = hh + 12
+        if seg == "凌晨" and hh == 12:
+            hh = 0
+        if hh >= 24 or mm >= 60:
+            return None, ""
+        d = now.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
+        if day_w in ("明天", "明早", "明晚"):
+            d = d + datetime.timedelta(days=1)
+        elif day_w == "后天":
+            d = d + datetime.timedelta(days=2)
+        elif not day_w:
+            # 没说哪天、也没说上下午的「三点」，先按下午理解；还过点就顺到明天同一钟点。
+            # 宁可当明天下午，也不能推成明天凌晨三点去吵人。
+            bumped = False
+            if not seg and hh <= 12 and d.replace(hour=hh + 12) > now:
+                d = d.replace(hour=hh + 12)
+                bumped = True
+            if d < now - datetime.timedelta(seconds=30):
+                d = d + datetime.timedelta(days=1)
+                if not seg and not bumped and hh <= 12:
+                    d = d.replace(hour=hh + 12)
+        return d, m.group(0)
+
+    return None, ""
+
+
+# 「打电话」只是其中一种说法。用户说「电话通知我」「用电话叫我」「打电话说一声」，
+# 意思一模一样，只认前一种就会出现「要电话却发了短信」这种答非所问。
+# 要不要打电话，交给模型判断「他希望被怎样联系」，不维护说法表。
+# 词表补不完，补一次漏一次，漏的时候就是「要电话却发了短信」。
+CALL_WORD = re.compile(r"电话|通话|拨打|来电|打给我|打我|响一声|响铃")
+SMS_WORD = re.compile(r"短信|微信|消息|发给我|字条")
+
+
+def want_call(text):
+    """到点打电话还是发短信。
+
+    嘴上明说「电话」的，就别再让模型去猜——实测「半个小时后电话通知我起床」
+    被判成短信，用户以为没执行。词能定的，词先定；词定不了才问模型。
+    """
+    t = text or ""
+    hit_call, hit_sms = bool(CALL_WORD.search(t)), bool(SMS_WORD.search(t))
+    if hit_call and not hit_sms:
+        return True
+    if hit_sms and not hit_call:
+        return False
+    return intent.want_call(text)
+
+
+def _hhmm(s):
+    h, m = s.strip().split(":")
+    return int(h) * 60 + int(m)
+
+
+def _quiet_ranges():
+    out = []
+    for seg in (QUIET_HOURS or "").split(","):
+        seg = seg.strip()
+        if "-" not in seg:
+            continue
+        a, b = seg.split("-", 1)
+        try:
+            out.append((_hhmm(a), _hhmm(b)))
+        except Exception:
+            pass
+    return out
+
+
+def _robot_exts():
+    """哪些号码是机器人自己（不是人）。机器人互打不看免打扰——那边没人睡觉。
+    默认 1004 小丽 / 1005 小明；加新实例时用 VOICE_ROBOT_EXTS 追加。"""
+    raw = os.environ.get("VOICE_ROBOT_EXTS", "1004,1005")
+    return set(x.strip() for x in raw.split(",") if x.strip())
+
+
+def in_quiet(ts=None):
+    """这个时刻在不在免打扰里。默认 22:00-08:00 与 12:00-14:00。"""
+    now = datetime.datetime.fromtimestamp(ts, CST).replace(tzinfo=None) if ts else now_cn()
+    cur = now.hour * 60 + now.minute
+    for a, b in _quiet_ranges():
+        if a <= b:
+            if a <= cur < b:
+                return True
+        elif cur >= a or cur < b:
+            return True
+    return False
+
+
+def quiet_end(ts=None):
+    """在免打扰里就返回它结束的那一刻，不在返回 None。"""
+    now = datetime.datetime.fromtimestamp(ts, CST).replace(tzinfo=None) if ts else now_cn()
+    cur = now.hour * 60 + now.minute
+    for a, b in _quiet_ranges():
+        if a <= b:
+            if a <= cur < b:
+                return now.replace(hour=b // 60, minute=b % 60, second=0, microsecond=0)
+        else:
+            if cur >= a:
+                return (now + datetime.timedelta(days=1)).replace(
+                    hour=b // 60, minute=b % 60, second=0, microsecond=0)
+            if cur < b:
+                return now.replace(hour=b // 60, minute=b % 60, second=0, microsecond=0)
+    return None
+
+
+def ts_of(s):
+    """任务里的时间字符串（北京时间）-> unix 秒；认不出返回 0。"""
+    try:
+        d = datetime.datetime.strptime(str(s), "%Y-%m-%d %H:%M:%S")
+        return d.replace(tzinfo=CST).timestamp()
+    except Exception:
+        return 0
+
+
+def fmt_due(d):
+    return d.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def due_speak(d, now=None):
+    """给人看的说法：马上 / 五分钟后 / 今天15:30 / 明天08:00。"""
+    now = now or now_cn()
+    delta = int((d - now).total_seconds())
+    if 0 <= delta < 90:
+        return "马上"
+    if 90 <= delta < 3600:
+        return "%d分钟后" % max(1, round(delta / 60.0))
+    if d.date() == now.date():
+        return "今天%02d:%02d" % (d.hour, d.minute)
+    if (d.date() - now.date()).days == 1:
+        return "明天%02d:%02d" % (d.hour, d.minute)
+    return "%d月%d日%02d:%02d" % (d.month, d.day, d.hour, d.minute)
+
+
+def add_task(text, source="call", extra=None, requester=None, due_text=None):
+    tasks = tasks_all()
+    tid = "T%03d" % (len(tasks) + 1)
+    due, hint = parse_due(due_text) if due_text else (None, "")
+    if due is None:
+        due, hint = parse_due(text)
+    made = now_cn()
+    t = {"id": tid, "text": text, "status": "pending", "source": source,
+         "voice": VOICE_NAME, "ext": EXT, "at": fmt_due(made),
+         "created_at": made.strftime("%Y-%m-%d %H:%M:%S"),
+         "requester": str(requester or "").strip(),
+         "due_at": fmt_due(due) if due else None,
+         "due_hint": hint or "",
+         "channel": "call" if source in ("call", "skill", "learn") else "sms",
+         "fallback": "sms"}
+    if extra:
+        t.update(extra)
+    if not t.get("requester"):
+        t["requester"] = str(t.get("to") or "").strip()
+    try:
+        with open(store_path("tasks.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(t, ensure_ascii=False) + "\n")
+    except Exception as e:
+        log("写任务失败：", e)
+    report("task_new", t)
+    return t
+
+
+def done_task(tid, result=""):
+    tasks = tasks_all()
+    hit = None
+    for t in tasks:
+        if t.get("id") == tid:
+            t["status"] = "done"
+            t["result"] = result
+            t["done_at"] = store.now_str()
+            hit = t
+    if hit is None:
+        return None
+    try:
+        with open(store_path("tasks.jsonl"), "w", encoding="utf-8") as f:
+            for t in tasks:
+                f.write(json.dumps(t, ensure_ascii=False) + "\n")
+    except Exception as e:
+        log("更新任务失败：", e)
+    report("task_done", hit)
+    try:
+        d_hooks.emit("task.done", {
+            "robot": VOICE_NAME, "task_id": hit.get("id"),
+            "text": str(hit.get("text") or "")[:120],
+            "result": str(result or "")[:120],
+            "due_at": hit.get("due_at") or "",
+        })
+    except Exception as e:
+        log("回调事件失败：", e)
+    return hit
+
+
+def mark_task(tid, **kv):
+    """给任务补字段（比如 needs_agent），不动 status。"""
+    tasks = tasks_all()
+    hit = None
+    for t in tasks:
+        if t.get("id") == tid:
+            t.update(kv)
+            hit = t
+    if hit is None:
+        return None
+    try:
+        with open(store_path("tasks.jsonl"), "w", encoding="utf-8") as f:
+            for t in tasks:
+                f.write(json.dumps(t, ensure_ascii=False) + "\n")
+    except Exception as e:
+        log("标记任务失败：", e)
+    return hit
+
+
+# 9B 爱顺口编查询结果：「快递查到了，停在杭州中转站」。账上根本没有这条结果，
+# 电话里说出来就收不回。所以代码兜一道，不指望它每次都听话。
+_FABRICATE = re.compile(r"查(到|好了|出来|过了)|在(路上|途中|转运)|已经(到|送|发)|中转站|派送")
+_SELF_SKILLS = re.compile(r"天气|空气|汇率|股票|大盘|紫外线|日出|日落|气温")
+HONEST_NO_RESULT = "这个还没查到结果，查到我就告诉您。"
+
+
+def _ground(reply, brief):
+    """账上没结果，就别让"查到了"出口。只看这通真有没办完的事，别误伤查天气。"""
+    if not reply or not brief:
+        return reply
+    if brief.get("resolved"):          # 这通电话手上确实有结果，随便它说
+        return reply
+    if not brief.get("open_tasks"):
+        return reply
+    if _FABRICATE.search(reply) and not _SELF_SKILLS.search(reply):
+        log("答话里编了查询结果，改成实话：%s" % reply[:40])
+        return HONEST_NO_RESULT
+    return reply
+
+
+# 换脑子的开关：开了就由模型每轮自己决定说什么、办什么；不开还是老路。
+# 先只在小丽（fs-voice）上开，听完效果再给小明。
+AGENT_LOOP = (os.environ.get("VOICE_AGENT_LOOP", "") == "1"
+              or (os.environ.get("VOICE_AGENT_LOOP", "") != "0"
+                  and VOICE_NAME in ("小丽", "小明")))
+
+
+def llm_chat(messages, system, timeout=8, max_tokens=200):
+    """把整段 system 交给模型（由调用方自己写）。失败返回 None。"""
+    if not LLM_URL:
+        return None
+    body = {
+        "model": LLM_MODEL,
+        "messages": ([{"role": "system", "content": system}] + list(messages)[-10:]),
+        "temperature": 0.4,
+        "max_tokens": max_tokens,
+    }
+    if LLM_MODEL.startswith("deepseek"):
+        body["reasoning_effort"] = "none"
+    req = urllib.request.Request(LLM_URL, data=json.dumps(body).encode(), headers={
+        "Content-Type": "application/json",
+        **({"Authorization": "Bearer " + LLM_KEY} if LLM_KEY else {}),
+    })
+    t0 = time.time()
+    for _try in (1, 2):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                d = json.loads(r.read().decode())
+            out = (d["choices"][0]["message"].get("content") or "").strip()
+            log("脑子 %0.2fs：%s" % (time.time() - t0, out[:80]))
+            return out or None
+        except Exception as e:
+            if _try == 2:
+                log("脑子调用失败：", e)
+                return None
+            time.sleep(0.3)
+
+
+PHONE_NO_TOOL = ("电话里别写任何「工具：」开头的行，系统自己会查。"
+                 "能查的只有天气、空气、汇率、股市、日出日落、紫外线；"
+                 "别的查不了就说查不了，别说「我查一下」，也别现编结果。")
+
+
+def llm_reply(messages, timeout=8, brief=None, tools=True):
+    """接 OpenAI 兼容接口；失败返回 None，由固定话术兜底。"""
+    if not LLM_URL:
+        return None
+    body = {
+        "model": LLM_MODEL,
+        "messages": ([{"role": "system", "content": SYSTEM_PROMPT + chr(10) + "【现在】" + _now_line()
+                                              + "涉及日期、星期、时间照这个说，不要自己推算。"
+                                              + (chr(10) + dbrief.render(brief) if brief else "")
+                                              + chr(10) + (tool_prompt(_last_user(messages)) if tools
+                                                           else PHONE_NO_TOOL)}]
+                     + messages[-6:]),
+        "temperature": 0.6,
+        "max_tokens": 240,
+    }
+    if LLM_MODEL.startswith("deepseek"):
+        # 这家的 deepseek-flash 默认会先长篇思考，电话里等不起，直接关掉
+        body["reasoning_effort"] = "none"
+    req = urllib.request.Request(LLM_URL, data=json.dumps(body).encode(), headers={
+        "Content-Type": "application/json",
+        **({"Authorization": "Bearer " + LLM_KEY} if LLM_KEY else {}),
+    })
+    t0 = time.time()
+    data = None
+    for _try in (1, 2):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                data = json.loads(r.read().decode())
+            break
+        except Exception as e:
+            if _try == 2:
+                log("大模型调用失败，回退固定话术：", e)
+                return None
+            # 上游偶尔 503 / 冷启动卡住；一次就放弃，整通电话就全是兜底话
+            # （12-05 那通「跟傻子一样」的电话，逐句都是「嗯，您说的我记下了」）
+            log("大模型第一次失败（%s），重试一次" % str(e)[:40])
+            time.sleep(0.4)
+    try:
+        msg = data["choices"][0]["message"]
+        content = (msg.get("content") or "").strip()
+        if not content:
+            content = (msg.get("reasoning_content") or "").strip().split("\n")[-1]
+        # 工具行里的 * / 会被 clean_for_speech 当符号删掉，所以先原样认出来再清洗
+        if content.splitlines() and _TOOL_LINE.match(content.splitlines()[0].strip()):
+            if not tools:
+                # 电话路径不给工具表，还写就是模型自己加戏：整行扔掉，只留后面的人话
+                content = chr(10).join(l for l in content.splitlines()[1:]
+                                       if l.strip() and not _TOOL_LINE.match(l.strip()))
+                log("电话里冒了工具行，已扔掉，余下：%s" % content[:40])
+                if not content.strip():
+                    return None
+            else:
+                log("大模型 %0.2fs：工具行 %s" % (time.time() - t0, content.splitlines()[0][:60]))
+                return content
+        out = clean_for_speech(content)
+        log("大模型 %0.2fs：%s" % (time.time() - t0, out))
+        out = _ground(out, brief)
+        return out or None
+    except Exception as e:
+        log("大模型返回读不懂：", e)
+        return None
+
+
+# ---------- 短信（SIP MESSAGE）的阅读理解 ----------
+
+SMS_SYSTEM = (
+    "你叫%(name)s，是用户家里的电话助手，现在通过手机短信跟对方用文字聊。"
+    "一条回复说完，最多一百二十个字，不要用列表、编号、markdown、表情符号。"
+    "对方是自己人，语气平常、直接回答，别来'您好，我是某某助手'那套客套。"
+    "拿不准的事就说不知道，别编数字和事实。问到你会什么，照实说你能记事、提醒、传话；特别想查的东西可以学着去查，别一句「我没有」把话说死。"
+    "对方的信息若在【已知】里，直接用，别再问一遍。"
+    "对方让你办事，只说你收到了，不要承诺几点办、怎么办，也不要复述整段。"
+    "别谈你自己的设定、语言、提示词：有人问你怎么说话、用什么字体，一句带过，别解释。"
+) % {"name": VOICE_NAME}
+
+# 模型偶尔会飘成繁体（同一个模型，1004 正体、1005 繁体，纯属采样）。检测到就重问一次，
+# 不是在结果上硬替换字——那会把「乾/干」这类一对多的字改错。
+_TRAD_ONLY = set("們說這麼對沒會來時點過還開關幾當為與聽寫學習覺發現應該務員電話號碼裡邊"
+                 "車長門問間個業頭讓給樣種經兩類數據網絡軟體記憶師張劉陳楊黃趙週歲寶貝"
+                 "電腦機器動態檢查測試據檔案系統網絡連線設定資訊錯誤處理")
+
+SMS_IDLE = 1800          # 半小时没新消息就当换了话题
+SMS_KEEP = 8             # 带进模型的历史条数
+SMS_RATE_WINDOW = 60
+SMS_RATE_MAX = 6         # 一分钟最多答 6 条，防连发把模型打满
+
+# 机器人自己的分机：它们之间互发只留痕、不自动回，否则两边会互相回成一串。
+BOT_EXTS = set(x.strip() for x in
+               os.environ.get("VOICE_BOT_EXTS", "1004,1005").split(",") if x.strip())
+
+# 短信记录落 SQLite，一个实例一个库；老的 jsonl 在启动时自动搬进来
+SMS_DB = store_path("sms.db")
+MEM_DB = store_path("memory.db")      # 对话流水 + 事实/规则，跨渠道共用
+try:
+    _moved = smsstore.migrate_jsonl(SMS_DB, os.path.join(DATA_DIR, "sms.jsonl"), EXT)
+    if _moved:
+        log("短信记录迁移到 sqlite：%d 条" % _moved)
+except Exception as _e:
+    log("短信记录迁移失败：", _e)
+
+_sms_threads = {}
+_sms_rate = {}
+_sms_lock = threading.Lock()
+
+
+def _sms_is_receipt(ctype, body):
+    """送达回执 / 正在输入 / presence 这些是协议层的东西，不是人说的话。
+
+    手机客户端收到我们的短信后会回一条 message/imdn+xml 的"已送达"通知，
+    以前把它当用户消息回，对方再回执，来回滚成几十条。
+    """
+    c = (ctype or "").lower()
+    if any(k in c for k in ("imdn", "delivery-notification", "im-iscomposing",
+                            "cpim", "pidf", "sipfrag", "message/feedback")):
+        return True
+    b = (body or "")[:600].lower()
+    return ("<imdn" in b) or ("delivery-notification" in b) or ("<iscomposing" in b)
+
+
+_sms_seen = {}
+_sms_seen_lock = threading.Lock()
+
+
+def _sms_dup(num, body, window=60):
+    """同一个人 60 秒内发来一模一样的话，只答一次（客户端重发、网络重传）。"""
+    key = (num, (body or "").strip()[:200])
+    now = time.time()
+    with _sms_seen_lock:
+        last = _sms_seen.get(key)
+        _sms_seen[key] = now
+        if len(_sms_seen) > 500:
+            for k in [k for k, v in _sms_seen.items() if now - v > 600]:
+                _sms_seen.pop(k, None)
+    return bool(last and now - last < window)
+
+
+def _sms_binary(body, ctype):
+    """图片/文件能不能当文本读：ctype 是 image/ 或有 NUL 的都是二进制。"""
+    if (ctype or "").lower().startswith("image/"):
+        return True
+    if (ctype or "").lower().startswith("application/"):
+        return True
+    return ("\x00" in body) or ("\udc00" in body)
+
+
+def _sms_rate_ok(num):
+    now = time.time()
+    with _sms_lock:
+        arr = [t for t in _sms_rate.get(num, []) if now - t < SMS_RATE_WINDOW]
+        _sms_rate[num] = arr
+        if len(arr) >= SMS_RATE_MAX:
+            return False
+        arr.append(now)
+        return True
+
+
+def build_brief(num, text="", job_id="", incoming=False):
+    """打电话前先备课：为什么打、账上记着他什么、他最近说了什么。
+
+    在这之前外呼只有一句 say —— 模型不知道自己为什么打、上次聊到哪，
+    用户一追问「我让你查的快递呢」就只能靠正则去猜（2026-12-05 那次"跟傻子一样"）。
+    备课把它补上：账本原文、到点时间、这个人最近说过的话，全塞进【这通电话】。
+    """
+    try:
+        num = str(identity.digits_of(num) or num or "")
+        pid, _why = identity.resolve(num) if num else (None, "")
+        rows = tasks_all()
+        task = {}
+        ref = str(job_id or "")
+        tid = ref.split("-", 1)[1] if ref.startswith("task-") else ""
+        if tid:
+            for t in rows:
+                if str(t.get("id")) == tid:
+                    task = t
+                    break
+        if not task and text:
+            for t in reversed(rows):
+                if str(t.get("say") or "") == text or str(t.get("text") or "") == text:
+                    task = t
+                    break
+        pend, done = [], []
+        for t in rows:
+            who = str(t.get("requester") or t.get("to") or "")
+            if who != num:
+                continue
+            if str(t.get("status")) == "cancelled":
+                continue                 # 撤了的事别进备课，模型会照着它乱说
+            (pend if str(t.get("status")) == "pending" else done).append(t)
+        mine = pend[:5] + done[-2:]      # 没办完的都带上，办完的只带最近两条
+        chats = memory.recent(MEM_DB, peer=num, limit=8) if num else []
+        facts = memory.prompt_block(MEM_DB, pid) if pid else ""
+        who = ""
+        if pid:
+            who = str((identity.get_person(pid) or {}).get("name") or "")
+        return dbrief.build(num, text=text, task=task, tasks=mine,
+                            chats=chats, facts=facts, voice=VOICE_NAME,
+                            who=who, incoming=incoming)
+    except Exception as e:
+        log("备课失败：", e)
+        return {}
+
+
+def _remember(num, text, channel, direction="in", pid=None):
+    """一句话进来或出去：落流水，进来的顺便抽事实。
+    写不进去只记日志，绝不影响这一次回话。"""
+    try:
+        if not (text or "").strip():
+            return []
+        if pid is None:
+            pid, _why = identity.resolve(num)
+        pid = pid or ""
+        memory.log_chat(MEM_DB, num, channel, direction, text, person=pid)
+        if direction != "in" or not pid:
+            return []
+        got = memory.learn_from_text(MEM_DB, pid, text, source="%s:%s" % (channel, num))
+        for kind, key, value in got:
+            if key == "name":
+                # 名字是转写里最容易错的一项：王辉会被听成王慧、王灰。
+                # 所以不拿转写结果直接改档案，只留一句"他这么说过"，等下一次
+                # 通话里本人再确认，或者人手工改 persons.json。
+                # （2026-12-06：小明把主人叫成王慧，源头就是这里直接覆盖。）
+                log("听到名字（未写入档案）：%s 自称 %s" % (pid, value))
+        return got
+    except Exception as e:
+        log("记忆写入失败：", e)
+        return []
+
+
+def sms_text(s):
+    s = re.sub(r"```.*?```", "", s or "", flags=re.S)
+    s = re.sub(r"[*_`#>~]+", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) > 160:
+        s = s[:160].rsplit("。", 1)[0] + "。"
+    return s
+
+
+def sms_llm(messages, timeout=30, sys_extra=""):
+    """短信可以慢慢想，超时放宽到 30 秒；失败返回 None，由人话兜底。
+    sys_extra 是这个人的长期记忆：规则、事实、偏好。"""
+    if not LLM_URL:
+        return None
+    sys_text = (SMS_SYSTEM
+                + chr(10) + "【现在】" + _now_line()
+                + "涉及日期、星期、时间一律照这个说，不要自己推算；农历不清楚就说不清楚。"
+                + chr(10) + tool_prompt()
+                + ((chr(10) + "【已知】" + chr(10) + sys_extra) if sys_extra else ""))
+    body = {
+        "model": LLM_MODEL,
+        "messages": [{"role": "system", "content": sys_text}] + messages[-SMS_KEEP:],
+        "temperature": 0.5,
+        "max_tokens": 300,
+    }
+    if LLM_MODEL.startswith("deepseek"):
+        body["reasoning_effort"] = "none"
+    req = urllib.request.Request(LLM_URL, data=json.dumps(body).encode(), headers={
+        "Content-Type": "application/json",
+        **({"Authorization": "Bearer " + LLM_KEY} if LLM_KEY else {}),
+    })
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode())
+        m = data["choices"][0]["message"]
+        raw = (m.get("content") or "").strip()
+        if raw.splitlines() and _TOOL_LINE.match(raw.splitlines()[0].strip()):
+            log("短信模型 %0.2fs：工具行 %s" % (time.time() - t0, raw.splitlines()[0][:60]))
+            return raw          # 工具行原样给 agent，别做符号清洗
+        out = sms_text(raw)
+        # 模型会飘成繁体，系统提示压不住，出口处直接确定性转简体（OpenCC 字表）。
+        if out:
+            out = zh.to_simplified(out)
+        log("短信模型 %0.2fs：%s" % (time.time() - t0, out))
+        return out or None
+    except Exception as e:
+        log("短信模型调用失败：", e)
+        return None
+
+
+_DELEG_RE = re.compile(
+    r"(?:给|叫|让|跟)\s*(?P<who>小丽|小明|1004|1005)\s*(?:打个|打|去个)?\s*电话"
+    r"|(?:给|叫|让)\s*(?P<who2>小丽|小明)\s*(?:在|到)?")
+
+
+def _sms_delegate(num, body):
+    """「给1005打个电话，让他在半小时后通知我起床」——这是托付，不是提醒。
+
+    以前这条路一个字都不落库，模型嘴上说「好的我记下了」，其实什么都没发生
+    （2026-12-06 用户：让小丽打给1005，结果小丽只跟他聊了两句）。
+    现在：真给那个机器人打过去，把事用一句它听得懂的话交代清楚。
+    """
+    b = (body or "").strip()
+    if not b or len(b) > 200:
+        return None
+    m = _DELEG_RE.search(b)
+    if not m:
+        return None
+    who = m.group("who") or m.group("who2") or ""
+    ext = {"小丽": "1004", "小明": "1005"}.get(who, identity.digits_of(who) or who)
+    if ext not in _robot_exts():
+        return None
+    if not re.search(r"电话|联系|通知|提醒|叫我|喊我|说一声", b):
+        return None
+    due, _hint = parse_due(b)
+    # 说给对方的原话：把「让我叫他干什么」剥出来
+    say = b
+    for cut in ("打个电话", "打电话", "电话"):
+        if cut in say:
+            say = say.split(cut, 1)[-1]
+    say = re.sub(r"^(给|让|叫|他|她|它|你|我|一下|在|到)+", "", say).strip(" 。，,！!")
+    say = re.sub(r"^(半小时|半个小时|一小时|十分钟|\d+分钟)(以后|之后|后)?", "", say).strip(" 。，,！!")
+    say = re.sub(r"^(通知|提醒|叫|喊)(一下)?", "", say).strip(" 。，,！!") or "该办的事了"
+    when = due_speak(due) if due else "到点"
+    line = "帮我记一下：%s给%s打个电话，说「%s」。" % (
+        (when if due else ""), num, say[:40])
+    try:
+        r = BOT.call_out(ext, line, "normal")
+        log("短信托付 %s：%s -> %s" % (ext, line[:50], r))
+    except Exception as e:
+        log("短信托付失败：", e)
+        return "我这边没打通%s，这事没交代成。" % who
+    return "好，我这就打给%s交代：%s给%s打电话，提醒%s。" % (who or ext, when, num, say[:24])
+
+
+def sms_try_reminder(num, body):
+    """文字里的「到点提醒我 X」：先落库，再如实回一句。
+    落了库才敢说「我提醒你」；没说时间就问，不许空口答应。"""
+    t = (body or "").strip()
+    if not t or len(t) > 200:
+        return None
+    if not re.search(r"提醒|叫我|喊我|通知我|别忘了|到点", t):
+        return None
+    due, hint = parse_due(t)
+    if not due:
+        return "什么时候提醒？给个点，比如「五分钟后」或者「明天八点」，我记下来。"
+    m = re.search(r"(?:提醒|叫|喊|通知)(?:我|一下我|一下)?\s*(.+)$", t)
+    what = (m.group(1) if m else t).strip(" 。，,！!")
+    what = re.sub(r"^(一下|我)", "", what).strip() or "这件事"
+    channel = "call" if want_call(t) else "sms"
+    extra = {"to": num, "channel": channel, "say": what,
+             "due_at": fmt_due(due), "due_hint": hint}
+    add_task(t, source="sms", extra=extra, requester=num)
+    log("提醒落库：%s -> %s %s" % (t[:30], fmt_due(due), channel))
+    when = due_speak(due)
+    if extra.get("deferred_until"):
+        end = datetime.datetime.strptime(extra["deferred_until"], "%Y-%m-%d %H:%M:%S")
+        return "记下了，%s。那会儿是免打扰，我到%s再提醒你%s。" % (when, due_speak(end), what)
+    if channel == "call":
+        return "记下了，%s给你打电话，提醒你%s。" % (when, what)
+    return "记下了，%s发短信提醒你%s。" % (when, what)
+
+
+_LOOK_STOP = ("帮我", "查一下", "查下", "一下", "今天", "明天", "昨天", "现在", "怎么", "什么",
+              "多少", "情况", "可以", "能不能", "有没有", "请问", "麻烦", "我想")
+
+
+_LOOK_PLACES = ("北京", "上海", "广州", "深圳", "成都", "杭州", "南京", "武汉",
+                "西安", "重庆", "天津", "苏州", "青岛", "长沙", "郑州", "厦门",
+                "香港", "澳门", "台北", "东京", "首尔", "曼谷", "新加坡")
+_LOOK_NOUNS = ("机票", "航班", "飞机", "高铁", "火车", "动车", "票价", "机场", "起飞",
+               "降落", "天气", "暴雨", "台风", "限号", "限行", "油价", "电价", "水价",
+               "放假", "地铁", "停运", "封路", "交通管制", "余票", "车次")
+
+
+def _no_data_line(t):
+    """查过、没查到：给一句实话，别拿模型的世界知识顶实时数据。
+    机票价格、航班时刻这种，编一句错的比说不知道贵得多。"""
+    t = str(t or "")
+    if re.search(r"机票|航班|飞机|票价|起飞|降落", t):
+        return ("机票和航班的实时信息我这边没有数据源，查不到，也不敢瞎报一个价。"
+                "你自己在订票平台上看一眼最准；要我帮你查别的就说。")
+    if re.search(r"高铁|火车|动车|车次|余票", t):
+        return "车次和余票的实时信息我这边查不到，12306 上看最准。"
+    return "这个我查了，没找到可靠的说法，就不瞎猜了。"
+
+
+def _query_keys(t):
+    """从问题里挑出"必须出现在资料里"的关键词：地名、名词。"""
+    t = str(t or "")
+    keys = [c for c in ("北京", "上海", "广州", "深圳", "成都", "杭州", "南京", "武汉",
+                        "西安", "重庆", "天津", "苏州", "青岛", "长沙", "郑州", "厦门",
+                        "香港", "澳门", "台北", "东京", "首尔", "曼谷", "新加坡") if c in t]
+    for w in _LOOK_NOUNS:
+        if w in t:
+            keys.append(w)
+    if not keys:
+        # 没抓到明确名词，退回长一点的实词
+        keys = [x for x in re.findall(r"[\u4e00-\u9fa5]{2,4}", t) if x not in _LOOK_STOP][:4]
+    return keys
+
+
+def _lookup_answer(t, fetch_timeout=8, llm_timeout=20, bodies=2):
+    """去网上查一段，压成能直接念的一两句。查不到返回空串。
+    资料和结论分开：资料原样给模型，结论必须能落回资料，别让它自由发挥。"""
+    try:
+        mat = websearch.digest(t, limit=4, timeout=fetch_timeout,
+                               bodies=bodies, body_timeout=fetch_timeout)
+    except Exception as e:
+        log("联网查出错：", e)
+        return ""
+    if not mat:
+        return ""
+    # 搜回来的东西跟问题八竿子打不着（"上海到北京机票"搜回一堆日历黄历），
+    # 这时候喂给模型只会让它顺着资料编。宁可说查不到。
+    keys = _query_keys(t)
+    keys = keys if isinstance(keys, list) else [keys]
+    nouns = [k for k in keys if k in _LOOK_NOUNS]
+    places = [k for k in keys if k in _LOOK_PLACES]
+    if nouns and not any(n in mat for n in nouns):
+        log("资料里没有 %s，判查不到" % "、".join(nouns))
+        return ""
+    if places and not all(p in mat for p in places):
+        log("资料里缺地点 %s，判查不到" % "、".join(p for p in places if p not in mat))
+        return ""
+    # 地点和名词得在同一段里挨着出现：搜「深圳限行」搜到一段讲北京限行的，也不算数
+    if places and nouns:
+        near = False
+        for p in places:
+            i = mat.find(p)
+            while i >= 0 and not near:
+                seg = mat[max(0, i - 80): i + 80]
+                if any(n in seg for n in nouns):
+                    near = True
+                i = mat.find(p, i + 1)
+        if not near:
+            log("地点和 %s 不在同一段，判查不到" % "、".join(nouns))
+            return ""
+    if keys and not any(k in mat for k in keys):
+        log("资料和问题不相关（关键词 %s），判查不到" % "、".join(keys[:5]))
+        return ""
+    ask = ("用户问：%s\n"
+           "照着下面刚查到的资料，用一两句话回答。口语，不要编号、不要列表、不要出处。\n"
+           "只说对方问的那一件事，不要顺手把整份通知念完；总共别超过七十字。\n"
+           "资料只提到一部分，就把能确定的那部分说出来，比如时间、地点、数字，别一句「查不到」打发人；\n"
+           "资料互相打架，就说「几种说法不太一样」；一个字都没有，才说没查到。任何数字都必须能在资料里找到，不许自己补。\n"
+           "资料没提到的事（有没有票、有没有直达、要不要转机、几点起飞）就说不知道，不许推测，也不许说「明天有早班机」这种资料里没有的话。\n"
+           "不要写「工具：…」，你不是在调工具。\n\n"
+           "【资料】\n%s" % (t, mat))
+    try:
+        ans = sms_llm([{"role": "user", "content": ask}], timeout=llm_timeout,
+                      sys_extra="你现在是替主人查东西：只依据给定资料说话，资料没有的就直说没查到。")
+    except Exception as e:
+        log("查资料总结出错：", e)
+        return ""
+    ans = " ".join((ans or "").split())
+    ans = re.sub(r"^(资料显示|根据资料|网上说)[，,]?", "", ans)
+    # 嘴里说"资料没明确/没写清楚"，前面那半句就成了瞎断；这种直接判没查到
+    if re.search(r"资料(里)?(并)?没(有)?(明确|写清|提到|说)|资料不足|没查到具体|查不到具体", ans):
+        log("模型自己承认没依据：%r" % ans[:40])
+        return ""
+    # 查资料这条路上它还是写工具行：真跑一次，再把结果交给它说一句
+    m = _TOOL_LINE.match(ans)
+    if m:
+        try:
+            res = _tool_result(m.group(1), m.group(2).strip(), t, sms_llm, "lookup")
+        except Exception as e:
+            log("查资料里调工具失败：", e)
+            res = ""
+        if not res:
+            return ""
+        try:
+            ans = sms_llm([{"role": "user", "content":
+                            "工具结果：%s\n用户问：%s\n就这个结果用一句话回答，不要写工具行。"
+                            % (res, t)}],
+                          timeout=llm_timeout,
+                          sys_extra="只依据工具结果说话，结果里没有的就说不知道。")
+        except Exception:
+            ans = res
+        ans = " ".join((ans or "").split())
+        if _TOOL_LINE.match(ans):
+            ans = res
+    return ans[:140]
+
+
+_RECALL_RE = re.compile(r"我刚才说(的|了什么|啥)|上一条(短信|消息)|我上次说(的|了什么)")
+
+
+def _recall_line(num):
+    """把上一句进来说的话找出来——这是记忆，不是查资料。"""
+    try:
+        hist = memory.recent(MEM_DB, peer=num, limit=6) or []
+    except Exception:
+        hist = []
+    said = [r.get("body") for r in hist if r.get("direction") == "in" and (r.get("body") or "").strip()]
+    if not said:
+        return "我这儿还没记到你说过的话。"
+    last = said[-1].strip()
+    return "你上一句说的是：%s" % last[:60]
+
+
+def _merge_frag(prev, frag):
+    """「那明天呢」+ 上一句「今天下午会不会下雨」-> 「明天下午会不会下雨」。
+    小模型看不出省略了主语，只能替它把话补全。"""
+    t = str(frag or "")
+    when = ""
+    for w in ("明天", "后天", "今天", "今晚", "明早", "下周"):
+        if w in t:
+            when = w
+            break
+    part = ""
+    for w in ("上午", "下午", "晚上", "早上", "中午"):
+        if w in t:
+            part = w
+            break
+    topic = str(prev or "")
+    topic = re.sub(r"^(哎|诶|嗯|那个|我说|帮我|麻烦|请|你)", "", topic).strip()
+    topic = re.sub(r"今天|明天|后天|今晚|明早|上午|下午|晚上|早上|中午", "", topic).strip()
+    topic = re.sub(r"帮我|麻烦|看看|查查|查一下|看一下|问一下|想问|想知道|一下", "", topic)
+    topic = re.sub(r"[，,。！!？?、\s]+", "", topic).strip()
+    if not topic:
+        return t
+    return "%s%s%s" % (when, part, topic)
+
+
+def _sms_callback(num, body):
+    """短信里交代回电：落一条 call 待办，回一句准话。不是回电的一律返回空。"""
+    t = (body or "").strip()
+    if not t:
+        return ""
+    if not (dialogue.CALLBACK.search(t) or re.search(r"回电", t)):
+        return ""
+    due, _hint = due_or_default(t)
+    if not due:
+        return ""
+    num2 = identity.digits_of(num) or str(num or "")
+    if not num2:
+        return ""
+    try:
+        task = add_task(t, source="call", requester=num2,
+                        extra={"to": num2, "say": "喂，我是小丽，刚才您让我回个电话，您现在方便说吗？",
+                               "kind": "callback"})
+        log("短信约回电：%s -> %s" % (task.get("id"), fmt_due(due)))
+    except Exception as e:
+        log("短信约回电落库失败：", e)
+        return ""
+    return "好，%s给您打过来。" % due_speak(due)
+
+
+_BOT_BY_NAME = {"小丽": "1004", "小明": "1005"}
+
+
+def _agent_add_task(num, body, due=None, to=None):
+    # 同一件事、同一个点，账上已经有了就不再记一条。
+    # 2026-12-06：一次通话里同一句被记了两遍（T031/T032），到点连打两通，
+    # 主人以为它抽风。去重是执行层的事，不是替它判断这句话什么意思。
+    try:
+        _d, _ = parse_due(due) if due else (None, "")
+        if _d is None:
+            _d, _ = parse_due(body)
+        _key = fmt_due(_d)[:16] if _d else ""
+        for old_t in tasks_all():
+            if old_t.get("status") != "pending":
+                continue
+            if str(old_t.get("text") or "").strip() != str(body or "").strip():
+                continue
+            if str(old_t.get("due_at") or "")[:16] == _key:
+                log("同一条待办已经有了：%s，不再记" % old_t.get("id"))
+                return old_t
+    except Exception as _e:
+        log("查重出错：", _e)
+    t = add_task(body, source="call", requester=num, due_text=(due or None),
+                 extra={"to": identity.digits_of(str(to or "")) or num})
+    try:
+        d_hooks.emit("message.left", {
+            "robot": VOICE_NAME, "from": str(num or ""),
+            "text": str(body or "")[:160], "task_id": t.get("id")})
+    except Exception as e:
+        log("回调事件失败：", e)
+    for c in list(BOT.calls.values()):
+        try:
+            if identity.digits_of(c.peer) == str(num):
+                c.new_tasks.append(t)
+        except Exception:
+            pass
+    return t
+
+
+def delegate_to(ext, who, what, due=""):
+    """把事托给别人：打过去，用一句它听得懂的话交代。"""
+    ext = _BOT_BY_NAME.get(str(ext or "").strip(), identity.digits_of(str(ext or "")))
+    if ext not in _robot_exts():
+        log("托付目标不认：%r" % ext)
+        return False
+    body = str(what or "").strip()[:60]
+    if "打个电话" in body or "打电话" in body:
+        # 模型自己把整句话写全了，别再套一层，否则会变成「说「给1001打电话，说「…」」」
+        line = "%s，我这边是%s。帮我记一下：%s%s。" % (
+            _peer_names().get(ext, ""), VOICE_NAME, due, body)
+    else:
+        line = "%s，我这边是%s。帮我记一下：%s给%s打个电话，说「%s」。" % (
+            _peer_names().get(ext, ""), VOICE_NAME, due,
+            identity.digits_of(who) or who, body)
+    try:
+        r = BOT.call_out(ext, line, "normal")
+        log("托付 %s：%s -> %s" % (ext, line[:60], r))
+        return not r.get("queued")
+    except Exception as e:
+        log("托付失败：", e)
+        return False
+
+
+def _fresh_skills():
+    """每次现读脑子和备课两个模块。
+
+    提示词是这套系统改得最勤的地方（一天好几版），每改一次就重启容器，
+    等于把通话全断一遍。这两个模块没有常驻状态，重载很便宜。
+    sip_bot 本身改了还是要重启——那是真改结构。
+    """
+    import importlib
+    for mod in (dbrief, agentloop):
+        try:
+            importlib.reload(mod)
+        except Exception as e:
+            log("重载 %s 失败：", getattr(mod, "__name__", mod), e)
+
+
+def kg_agent(num, brief_dict=None, channel="call"):
+    """造一个脑子。电话、短信共用一套，别再各写一套规则。"""
+    if os.environ.get("VOICE_RELOAD_AGENT", "1") == "1":
+        _fresh_skills()
+    b = brief_dict if brief_dict is not None else build_brief(num, incoming=True)
+    return agentloop.PhoneAgent(
+        voice=VOICE_NAME,
+        brief_text=dbrief.render(b),
+        ask=lambda msgs, sys_prompt: llm_chat(msgs, sys_prompt),
+        run_skill=lambda name, arg, q: _tool_result(
+            "技能", ("%s %s" % (name, arg)).strip(), q, None, num),
+        save_task=lambda body, due=None, to=None: _agent_add_task(num, body, due, to),
+        save_callback=lambda body, due=None: add_task(
+            body, source="call", requester=num,
+            extra={"to": num, "kind": "callback",
+                   "say": "喂，我是%s，刚才您让我回个电话，现在方便说吗？" % VOICE_NAME}),
+        save_fact=lambda text: _remember(num, text, channel),
+        delegate=lambda ext, what, due: delegate_to(ext, num, what, due),
+        skill_names="、".join(n for n, _t in _skill_index()),
+        log=log,
+        channel=channel,
+        opening=str((b or {}).get("opening") or ""),
+    )
+
+
+def sms_agent_answer(num, body):
+    """短信也交给那个脑子：它自己决定回话、记事、约回电、托付别人。"""
+    if not AGENT_LOOP:
+        return None
+    try:
+        ag = kg_agent(num, channel="sms")
+        for r in (memory.recent(MEM_DB, peer=num, limit=6) or []):
+            role = "user" if str(r.get("direction")) == "in" else "assistant"
+            txt = str(r.get("body") or "").strip()
+            if txt:
+                ag.history.append({"role": role, "content": txt})
+        ag.history = ag.history[-8:]
+        return ag.handle(body)
+    except Exception as e:
+        log("短信脑子出错，走老路：", e)
+        return None
+
+
+def sms_answer_text(num, body, voice=False):
+    """一条文字短信 -> 一句人话回复。上下文从库里取，机器人重启也不丢。
+    返回 None 表示这条不回（被限流），别再拿一句话去顶。"""
+    # 判断只归模型：短信也走同一个脑子。它答不出来就如实说，不回退到关键词分支。
+    if AGENT_LOOP:
+        return sms_agent_answer(num, body) or "我这会儿没看明白，你再说一遍？"
+    hit = sms_try_reminder(num, body)
+    if hit:
+        return hit
+    fest0 = _festival_line(body)
+    if fest0:
+        return fest0
+    if _FRAG.match((body or "").strip()):
+        # 「那中秋呢」这种，没上文也能靠节日表答
+        fest = _festival_line((body or "") + "是哪天")
+        if fest:
+            return fest
+        prev = ""
+        try:
+            for r in reversed(memory.recent(MEM_DB, peer=num, limit=6) or []):
+                if r.get("direction") == "in" and (r.get("body") or "").strip() \
+                        and not _FRAG.match((r.get("body") or "").strip()):
+                    prev = (r.get("body") or "").strip()
+                    break
+        except Exception:
+            prev = ""
+        if prev:
+            body = _merge_frag(prev, body)
+            log("半句补全：%s" % body[:40])
+            # 补全出来的是一句完整问话，直接交给本事查，别再让它去联搜索引一通
+            fest = _festival_line(body)
+            if fest:
+                return fest
+            try:
+                hit_sk = skills.match(body)
+                if hit_sk:
+                    got = _tool_result("技能", hit_sk.name, body, None, num)
+                    if got:
+                        log("半句按本事答：%s" % hit_sk.name)
+                        return got
+            except Exception as e:
+                log("半句查本事失败", e)
+    hit = _time_answer(body)
+    if hit:
+        log("时间直答：%s -> %s" % (body[:20], hit))
+        return hit
+    if _RECALL_RE.search(body or ""):
+        return _recall_line(num)
+    hit = _capability_reply(body)
+    if hit:
+        return hit
+    # 短信里说"半小时后回电话给我"——这是派活，不是聊天。
+    # 用户实测：打电话时没说清时间，改发短信补一句，结果这边只回了句闲话。
+    cb = _sms_callback(num, body)
+    if cb:
+        return cb
+    if not _sms_rate_ok(num):
+        log("短信限流，跳过：", num)
+        return None
+    if _is_lookup(body):
+        got = _lookup_answer(body)
+        if got:
+            log("短信联网查：%s -> %s" % (body[:20], got[:40]))
+            return got
+        log("短信联网查不到：%s" % body[:40])
+        return _no_data_line(body)
+    pid, _why = identity.resolve(num)
+    who = identity.greeting_name(pid) if pid else ""
+    msgs = []
+    hist = memory.recent(MEM_DB, peer=num, limit=SMS_KEEP)
+    if not hist:
+        # 记忆库还空着（刚上线），退回投递台账，别一上来就失忆
+        hist = smsstore.recent(SMS_DB, EXT, num, SMS_KEEP)
+    for r in hist:
+        txt = (r.get("body") or "").strip()
+        if not txt:
+            continue
+        if r.get("direction") == "in" and who:
+            txt = "（发信人：%s）%s" % (who, txt)
+        msgs.append({"role": "user" if r.get("direction") == "in" else "assistant",
+                     "content": txt[:1500]})
+    # 历史里未必包含"刚进来的这一句"（记忆库可能还没落盘），补在最末尾。
+    # 少了这一步，模型会接着上一条旧消息聊：1005 把「大盘」答成了昨天的天气。
+    core = (body or "").strip()[:1500]
+    if not msgs:
+        msgs = [{"role": "user", "content": core}]
+    elif core and core not in (msgs[-1].get("content") or ""):
+        msgs.append({"role": "user", "content": core})
+    extra = memory.prompt_block(MEM_DB, pid) if pid else ""
+    if voice:
+        # 语音转写会有同音错字（"再见"能被听成"开拘"），先把这层不确定告诉模型，
+        # 让它按最合理的意思理解，而不是抓住一个错字反问。
+        extra += ("\n这条是对方用语音说的，文字是转写来的，可能有个别同音错字，"
+                  "按最合理的意思理解；回复照你说的风格，别复述整句。")
+    out = _agent_reply(lambda m: sms_llm(m, sys_extra=extra), msgs, who=who or num)
+    return out or "收到，我看到了。"
+
+
+_WEEK = "一二三四五六日"
+
+
+def _now_line():
+    """给模型看的"现在"，一句话。每次调用现算，不是启动时算一次。"""
+    n = store.local_now()
+    return "今天是%d年%d月%d日 星期%s，现在%d点%02d分（北京时间）。" % (
+        n.year, n.month, n.day, _WEEK[n.weekday()], n.hour, n.minute)
+
+
+def _time_answer(text):
+    """问时间/日期：直接按系统时钟答。
+
+    小模型没有"现在几号"的时钟，问它就是让它编——1005 编了"星期四"（今天星期五），
+    1004 干脆说"我不清楚"。这类问题没有推理空间，读表就是唯一正确答案。
+    命中才返回，不命中返回空串，不影响别的意图。
+    """
+    t = text or ""
+    ask_time = bool(re.search(r"几点|多少点|什么时间|现在时间|当前时间|现在是什么时", t))
+    ask_date = bool(re.search(r"几号|几日|几月|日期|星期|周几|礼拜几|哪天", t))
+    if not (ask_time or ask_date):
+        return ""
+    # “日出几点”“几点天黑”问的是别的事的时间，不是现在几点
+    if re.search(r"日出|日落|天亮|天黑|月出|月落|涨潮|退潮|开门|关门|出发|到站", t):
+        return ""
+    # 句子里带着具体日期（2027年1月1日 / 12月25号）就交给日期工具，
+    # 别拿“今天是几号”去顶——1004 曾把「2027年1月1日是星期几」答成今天星期五
+    if re.search(r"\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}|\d{1,2}\s*月\s*\d{1,2}\s*[日号]", t) \
+            and not re.search(r"今天|现在|明天|昨天", t):
+        return ""
+    # 要往后/往前推的，交给日期工具算，别拿"今天是几号"顶
+    if re.search(r"下周|下个?星期|上周|上个?星期|再过|还有\s*\d+\s*天|\d+\s*天(?:之?后)|"
+                 r"\d+\s*个?月(?:之?后)|天后|周后", t) and not re.search(r"今天几号|今天几", t):
+        return ""
+    if not re.search(r"几|什么|星期|日期|时间", t):
+        return ""
+    now = store.local_now()
+    off = 1 if "明天" in t else (-1 if "昨天" in t else 0)
+    d = now + datetime.timedelta(days=off)
+    wk = "星期" + _WEEK[d.weekday()]
+    date_s = "%d年%d月%d日，%s" % (d.year, d.month, d.day, wk)
+    lead = "明天是" if off == 1 else ("昨天是" if off == -1 else "今天是")
+    if ask_time and ask_date:
+        return "%s%s，现在是%d点%02d分。" % (lead, date_s, now.hour, now.minute)
+    if ask_date:
+        return "%s%s。" % (lead, date_s)
+    return "现在是%d点%02d分。" % (now.hour, now.minute)
+
+
+# ---- 会算：直接拿本机 python 跑，不让模型心算 ----
+_CN_OP = (("乘以", "*"), ("除以", "/"), ("加上", "+"), ("减去", "-"),
+          ("的百分之", "/100*"), ("百分之", "/100*"),
+          ("加", "+"), ("减", "-"), ("乘", "*"), ("除", "/"),
+          ("×", "*"), ("÷", "/"), ("＝", "="))
+
+
+def _expr_of(text):
+    """从一串文字里抠出"干净算式"：遇到中文、标点就停。
+    返回 (算式, 是否可疑)。可疑=数字挨着数字、没有运算符连接的。
+    """
+    s = _CN_OP_APPLY(text or "")
+    m = re.match(r"\s*([0-9\.\+\-\*/\(\)%\s]+)", s)
+    expr = (m.group(1) if m else "").strip()
+    expr = re.sub(r"\s+", " ", expr).strip("*/+.- ")
+    # 括号配平
+    while expr and expr.count("(") != expr.count(")"):
+        if expr.count("(") > expr.count(")"):
+            expr = expr[1:] if expr.startswith("(") else expr.replace("(", "", 1)
+        else:
+            expr = expr[:-1] if expr.endswith(")") else expr.replace(")", "", 1)
+        expr = expr.strip("*/+.- ")
+    if not expr or not re.search(r"[0-9]", expr) or not re.search(r"[\+\-\*/]", expr):
+        return "", True
+    if "**" in expr or "//" in expr:
+        return "", True
+    # "1200 15/100" 这种：数字和一个中间没有运算符的片段相邻 → 不可信
+    suspicious = bool(re.search(r"\d\s+\d", expr))
+    return expr, suspicious
+
+
+def _CN_OP_APPLY(t):
+    for a, b in _CN_OP:
+        t = t.replace(a, b)
+    return t
+
+
+def _eval_expr(expr):
+    """真跑一次 python，返回数值字符串；算不了返回空串。"""
+    expr = (expr or "").strip()
+    if not expr or len(expr) > 100:
+        return ""
+    r = _coder.run("print(%s)" % expr, who="算数")
+    if not r.get("ok"):
+        log("算数没算出来：%s -> %s" % (expr, r.get("blocked") or r.get("err", "")[:60]))
+        return ""
+    val = ((r.get("out") or "").strip().splitlines() or [""])[-1].strip()
+    if not val:
+        return ""
+    try:
+        f = float(val)
+        if abs(f - round(f)) < 1e-9 and abs(f) < 1e15:
+            val = str(int(round(f)))
+        else:
+            val = ("%.6f" % f).rstrip("0").rstrip(".")
+    except Exception:
+        pass
+    log("算数：%s = %s" % (expr, val))
+    return val
+
+
+def _calc_value(text):
+    """一句话里的算式 -> 数值（不需要精确时用，兜底话术那边才用得上）。"""
+    expr, bad = _expr_of(text)
+    if not expr or bad:
+        return ""
+    return _eval_expr(expr)
+
+
+# ---------- 工具：模型自己决定要不要用 ----------
+# 不靠关键词抢答：模型读懂了才写这一行；写完等结果，再组织成人话。
+_TOOL_LINE = re.compile(
+    r"^\s*(?:工具|tool|TOOL)\s*[:：]?\s*(算了|计算|算数|算一下|现在|几点|日期|几号|技能|查|技能列表"
+    r"|学|学习|用|装上|草稿|撤|下架|别用|不对|说错|答错|错了|不准|不太准|有点偏)\s*(.*)$")
+_DATE_RE = re.compile(r"(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})")
+_DELTA_RE = re.compile(r"([加减+\-])\s*(\d+)\s*(天|日|周|星期|个月|月)")
+
+TOOL_PROMPT_HEAD = (
+    "【工具】必须记住：凡是涉及算数（再简单也算）、日期前后推算、或下面这些现成的本事，"
+    "你都要先写一行工具调用，而且这一行就是你的整个回答——不许写答案、不许写解释、不许加单位、不许接着说话。\n"
+    "工具：算了 17*23\n"
+    "工具：现在\n"
+    "工具：日期 加 10 天\n"
+    "工具：日期 2026-12-04 减 3 天\n"
+    "工具：技能列表\n"
+    "工具：学 查快递（自己没有办法查、用户又想要的时候才学，一次学一样）\n"
+    "工具：草稿\n"
+    "工具：不太准 / 不对（用户说答得有点偏或答错了，记一次扣分，别急着撤）\n"
+    "工具：撤 技能名（用户明确说以后别用这个了，才撤）\n"
+)
+TOOL_PROMPT_TAIL = (
+    "算式只许用阿拉伯数字和 + - * / ( ) 这几个符号，不要空格、不要中文数字、不要单位"
+    "（百分之十五写成 *15/100）。\n"
+    "看到【工具结果】之后，再用一句人话把结果说出来，不要写工具行，也不要自己另算一遍。"
+    "学了新本事要自己复验过才用。用户说不太准/不对，就写「工具：不太准」或「工具：不对」"
+    "记一次扣分，不许自己说撤、也不许说记下了；只有用户明说以后别用，才写「工具：撤 名字」。"
+    "寒暄、记事、闲聊这类不用算也不用查的，直接回答，不要调工具。"
+)
+
+
+def _match_hint(name):
+    """技能匹配到哪些说法，写进工具表——不然 9B 会把「大盘」错派给「深证成指」。"""
+    try:
+        for s in skills.load():
+            if s.name == name:
+                m = (getattr(s, "raw", {}) or {}).get("match") or []
+                if isinstance(m, str):
+                    m = [m]
+                words = [str(w) for w in m if w][:6]
+                return "：" + "、".join(words) if words else ""
+    except Exception:
+        pass
+    return ""
+
+
+def _skill_index():
+    """技能库 -> [(名字, 说明)]。每次现读，扔个 json 进来就生效，不用重启。"""
+    out = []
+    try:
+        for s in skills.load():
+            nm = str(getattr(s, "name", "") or "").strip()
+            if not nm:
+                continue
+            out.append((nm, str(getattr(s, "title", "") or nm).strip()))
+    except Exception as e:
+        log("读技能库失败：", e)
+    return out
+
+
+def _last_user(messages):
+    """取消息里最后一条用户说的话，用来裁剪工具表。"""
+    for m in reversed(messages or []):
+        if m.get("role") == "user":
+            c = m.get("content") or ""
+            if not c.startswith("【工具结果】"):
+                return c
+    return ""
+
+
+def tool_prompt(question=""):
+    """系统提示里的工具表：技能库有什么就列什么，不写死。
+
+    「不太准 / 不对 / 撤」这三样只在用户真的在评价时才摆出来。9B 看见这几行就爱乱写，
+    把「北京空气质量怎么样」记成一次扣分（实测两次）。不摆，它就没有这个念头。
+    """
+    idx = _skill_index()
+    head = TOOL_PROMPT_HEAD
+    tail = TOOL_PROMPT_TAIL
+    if not _FB_ASK.search(str(question or "")):
+        head = "".join(l for l in head.splitlines(True)
+                       if "不太准 / 不对" not in l and not l.startswith("工具：撤"))
+        tail = "".join(x for x in tail.split("。")
+                       if "不太准" not in x and "记下了" not in x) + "。"
+    lines = [head]
+    if idx:
+        lines.append("现成的本事（要用就写「工具：技能 名字 关键词」，一次一个）：\n")
+        for nm, title in idx[:10]:
+            lines.append("工具：技能 %s …（%s%s）\n" % (nm, title, _match_hint(nm)))
+    else:
+        lines.append("现在没有装别的本事。\n")
+    lines.append(tail)
+    return "".join(lines)
+
+
+_FESTIVALS = {
+    "元旦": "01-01", "劳动节": "05-01", "国庆": "10-01", "国庆节": "10-01",
+    "清明": "04-05", "儿童节": "06-01", "教师节": "09-10",
+    # 农历的，按已公布的历法钉死，过期就删
+    "春节": {"2026": "02-17", "2027": "02-06"},
+    "除夕": {"2026": "02-16", "2027": "02-05"},
+    "端午": {"2026": "06-19", "2027": "06-09"},
+    "中秋": {"2026": "09-25", "2027": "09-15"},
+    "中秋节": {"2026": "09-25", "2027": "09-15"},
+    "端午节": {"2026": "06-19", "2027": "06-09"},
+    "中秋节快乐": {"2026": "09-25", "2027": "09-15"},
+}
+
+
+def _festival_line(text):
+    """问节日是哪天，直接给日期和星期，别让模型去翻网页（会翻成天气）。"""
+    t = str(text or "")
+    if not re.search(r"哪天|几号|几月|什么时候|是哪天|日期", t):
+        return ""
+    for name, v in _FESTIVALS.items():
+        if name not in t:
+            continue
+        y = store.local_now().year
+        m = re.search(r"(20\d\d)", t)
+        if m:
+            y = int(m.group(1))
+        if isinstance(v, dict):
+            mmdd = v.get(str(y))
+            if not mmdd:
+                return "%s是农历节日，%d年的日子我这儿没存，不敢乱报。" % (name, y)
+        else:
+            mmdd = v
+        try:
+            mm, dd = [int(x) for x in mmdd.split("-")]
+            d = datetime.date(y, mm, dd)
+        except Exception:
+            return ""
+        wk = "一二三四五六日"[d.weekday()]
+        return "%s是%d年%d月%d日，星期%s。" % (name, y, mm, dd, wk)
+    return ""
+
+
+def _date_calc(arg, question=""):
+    """「日期」工具：基于某天（默认今天）加减天数/周，回一句带星期。
+    模型经常只写"减 7 天"却不写从哪天算，这时候拿用户原话里提到的日期当基准。"""
+    fest = _festival_line("%s %s" % (arg or "", question or ""))
+    if fest:
+        return fest
+    n = store.local_now()
+    d = n.date()
+    m = _DATE_RE.search(arg or "") or _DATE_RE.search(question or "")
+    if m:
+        try:
+            d = datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except Exception:
+            pass
+    # 「再过20天」「下周三」「上周三」「下个月5号」这些没有"加/减"字样，单独认一遍
+    src = "%s %s" % (arg or "", question or "")
+    handled = False
+    m = re.search(r"(?:再过|过|还有)\s*(\d{1,3})\s*(天|日|周|个?星期|个月)", src)
+    if m:
+        k = int(m.group(1))
+        d = d + datetime.timedelta(days=k * (7 if "周" in m.group(2) or "星期" in m.group(2) else 1))
+        handled = True
+    else:
+        m = re.search(r"(\d{1,3})\s*(天|日|周|个?星期)\s*(?:之后|以后|后)", src)
+        if m:
+            k = int(m.group(1))
+            d = d + datetime.timedelta(days=k * (7 if "周" in m.group(2) or "星期" in m.group(2) else 1))
+            handled = True
+    wk = re.search(r"(下|上|本|这)(?:个)?(?:周|星期)([一二三四五六日天])", src)
+    if wk:
+        handled = True
+        idx = "一二三四五六日".index("日" if wk.group(2) == "天" else wk.group(2))
+        monday = d - datetime.timedelta(days=d.weekday())
+        shift = {"下": 7, "上": -7}.get(wk.group(1), 0)
+        d = monday + datetime.timedelta(days=shift + idx)
+    else:
+        m = re.search(r"(下|上)?(?:个)?月(\d{1,2})\s*[日号]", src)
+        if m:
+            try:
+                month = d.month + (1 if m.group(1) == "下" else (-1 if m.group(1) == "上" else 0))
+                year = d.year + (month - 1) // 12
+                month = (month - 1) % 12 + 1
+                d = datetime.date(year, month, int(m.group(2)))
+            except Exception:
+                pass
+    m = None if handled else (_DELTA_RE.search(arg or "") or _DELTA_RE.search(question or ""))
+    if m:
+        sign = -1 if m.group(1) in "减-" else 1
+        k = int(m.group(2))
+        unit = m.group(3)
+        days = k * (7 if unit in ("周", "星期") else 1)
+        if unit in ("个月", "月"):
+            days = k * 30
+        d = d + datetime.timedelta(days=sign * days)
+    return "%d年%d月%d日 星期%s" % (d.year, d.month, d.day, _WEEK[d.weekday()])
+
+
+_LAST_SKILL = {}      # who -> 刚用过/刚学成的技能名（用户反馈打到它身上）
+
+
+def _learn_bg(need, who=""):
+    """后台真去学：探测接口 → 让模型写配置 → 真跑一遍验 → 复验 3 次 → 通过就上岗。
+
+    不上等人点头：能不能用由复验结果说话（自证），用户反馈只负责"下岗"。
+    电话里等不起十几秒，所以当场只说「我去学」，学完发消息。
+    """
+    def work():
+        t0 = time.time()
+        r = {}
+        try:
+            r = learn.learn(need) or {}
+        except Exception as e:
+            r = {"ok": False, "why": str(e)}
+        say = ""
+        if r.get("ok"):
+            name = str(r.get("name") or "")
+            sample = str(r.get("say") or "")[:60]
+            pr = {}
+            try:
+                pr = learn.promote(name, min_ok=3) or {}
+            except Exception as e:
+                pr = {"ok": False, "why": str(e)}
+            if pr.get("ok"):
+                _LAST_SKILL[str(who or "")] = name
+                say = ("学会了，已经装上：以后您问这个，我就这么答——%s 不对您说一声，我撤下来。"
+                       % sample)
+            else:
+                say = ("学会了，但复验没过（%s），先搁着没装。回头我再看。"
+                       % str(pr.get("why") or "")[:30])
+        else:
+            say = "您让我学的那个没学会：%s。换个说法再让我试试？" % (str(r.get("why") or "")[:30])
+        num = identity.digits_of(str(who or "")) or ""
+        try:
+            add_task(need, source="skill",
+                     extra={"to": num, "say": say, "channel": "sms",
+                            "learn_name": r.get("name") or ""})
+        except Exception as e:
+            log("学完落待办失败：", e)
+        log("学完 %.1fs %s -> %s（草稿 %s）" % (time.time() - t0, need[:20], say[:36],
+                                              r.get("draft") or "无"))
+    threading.Thread(target=work, daemon=True).start()
+
+
+def _disable(name, why=""):
+    """把一项本事撤下来（用户说不对、或连续出错）。撤的是启用位，不是删文件。"""
+    name = (name or "").strip()
+    if not name:
+        return "没说撤哪个"
+    p = os.path.join(store.ensure("skills") or "", "%s.json" % name)
+    if not os.path.exists(p):
+        return "没有 %s 这项本事" % name
+    try:
+        cfg = json.load(open(p, encoding="utf-8"))
+        cfg["enabled"] = False
+        cfg["disabled_at"] = store.now_str()
+        cfg["disabled_why"] = str(why or "")[:80]
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        log("撤技能失败：", e)
+        return "撤不下来：%s" % e
+    log("撤下技能 %s（%s）" % (name, why))
+    return "撤下来了，以后不再拿它答"
+
+
+def _feedback(name, kind):
+    """用户反馈不是开关：不同说法扣不同的分，让分数说话，不直接判死。"""
+    name = (name or "").strip()
+    if not name:
+        return "没说哪一项"
+    cut = {"很准": 0.0, "还行": 0.0, "不太准": 0.6, "不准": 0.6, "有点偏": 0.6,
+           "不对": 0.35, "答错": 0.35, "错": 0.35}.get(kind)
+    if cut is None:
+        return "不知道这条反馈算轻还是重"
+    try:
+        store.append_jsonl("skills/_stats.jsonl", {
+            "at": store.now_str(), "skill": name, "mode": "feedback",
+            "ms": None, "score": cut, "by": "user", "words": kind,
+        })
+    except Exception as e:
+        log("记反馈失败：", e)
+    log("用户反馈 %s：%s -> %.2f" % (name, kind, cut))
+    # 分数要等下次真跑才重算；这里只回话
+    return "记下了（%s，%s），下次查的时候按这个标准重新评" % (kind, name)
+
+
+_LAST_ASK = {}       # who -> 上一句完整的问题
+# 半句话：短、以「呢」收尾、或者只有一个时间词（「那明天呢」「中秋呢」「晚上呢」）
+_FRAG = re.compile(r"^(那|那么|还有)?[^，。！？?]{0,8}呢[？?。！!]*$|"
+                   r"^(那)?(明天|后天|今天|今晚|明早|下周|上午|下午|晚上)[？?。！!]*$")
+
+
+def _carry(question, who):
+    """「那明天呢」「今天呢」这种半句，接回上一句问的事，别当成新话题。
+    小模型看不出省略了什么，只能我们替它补上。"""
+    q = (question or "").strip()
+    if not q or len(q) > 10:
+        return question
+    if not re.search(r"呢|怎么样|如何", q):
+        return question
+    last = _LAST_ASK.get(str(who or ""), "")
+    if not last:
+        return question
+    return "%s（接着问：%s）" % (last, q)
+
+
+_LAST_SKILL = {}      # who -> 上一项真跑起来的本事，用来接「那明天呢」
+
+
+def _run_skill(arg, question="", who=""):
+    """「技能」工具：模型说「技能 天气 上海」，就去技能库里真查一次。"""
+    arg = (arg or "").strip()
+    idx = _skill_index()
+    if not idx:
+        return "现在没装别的本事，能现学"
+    word = arg.split()[0] if arg.split() else ""
+    target = None
+    for nm, title in idx:
+        if word and (word == nm or word == title or word in title or title.startswith(word)):
+            target = nm
+            break
+    if target is None:
+        # 模型可能只说了要查的事，没说技能名，按关键词让技能库自己认
+        hit = None
+        try:
+            hit = skills.match(question or arg)
+        except Exception:
+            hit = None
+        if hit is None:
+            return "没有这项本事：%s（现成的有 %s）" % (word or arg, "、".join(n for n, _ in idx))
+        target = hit.name
+    sk = None
+    for s in skills.load():
+        if s.name == target:
+            sk = s
+            break
+    if sk is None:
+        return "没有这项本事：%s" % word
+    # 这项本事的数据源钉死在某个地方（aqi 只有上海的经纬度），模型却带上「北京」，
+    # 就会出现「北京空气质量」念上海的数。它不能换地方，就别把城市名喂给它。
+    _LAST_SKILL[str(who or "")] = target
+    call_arg = arg or question
+    try:
+        fixed_city = str((getattr(sk, "vars", {}) or {}).get("city") or
+                         (getattr(sk, "vars", {}) or {}).get("city_cn") or "")
+        if fixed_city and not re.search(r"\{\s*(city|城市)\s*\}", str(getattr(sk, "url", ""))):
+            cities = globals().get("_CITYS") or getattr(skills, "_CITYS", {}) or {}
+            asked = [c for c in cities if c in (question or call_arg)]
+            if asked and fixed_city not in asked:
+                log("技能 %s 只查 %s，问了 %s" % (target, fixed_city, asked[0]))
+                return "这项本事只连了%s的数据，%s的我查不到，也不拿%s的数糊弄你。" % (
+                    fixed_city, asked[0], fixed_city)
+    except Exception:
+        pass
+    try:
+        fixed = not re.search(r"\{\s*(city|城市|name)\s*\}", str(getattr(sk, "url", "")))
+        if fixed:
+            for c in ("北京", "上海", "广州", "深圳", "杭州", "成都", "南京", "武汉",
+                      "西安", "重庆", "天津", "苏州", "青岛", "长沙", "郑州", "厦门"):
+                if c not in str(getattr(sk, "vars", {}) or {}).values():
+                    call_arg = call_arg.replace(c, " ")
+            call_arg = " ".join(call_arg.split())
+    except Exception:
+        pass
+    try:
+        out = sk.run(call_arg, pid=None) or {}
+    except Exception as e:
+        log("技能执行失败 %s：%s" % (target, e))
+        return "这项本事这会儿用不了"
+    txt = (out.get("text") or "").strip()
+    mode = out.get("mode")
+    lvl = out.get("level") or ""
+    score = out.get("score")
+    log("技能 %s(%s) -> [%s] %s%s" % (target, arg[:30], mode, txt[:60],
+                                     ("（%.2f %s）" % (score, lvl)) if isinstance(score, float) else ""))
+    _LAST_SKILL[str(who or "")] = target
+    if mode == "async":
+        return txt or "这个得查一会儿，查完回电"
+    # 问后天，今明两天的不顶用
+    if re.search(r"后天", question or "") and "后天" not in txt:
+        return "我只查到今明两天，后天的没有，不敢把明天的说成后天。"
+    # 用户问明天，本事只给到今天的，就别拿今天的数冒充明天的
+    if re.search(r"明天|明日|后天", question or "") and "今天" in txt \
+            and not re.search(r"明天|明日|后天", txt):
+        txt = "我只查到今天的：%s 明天的我这儿没有。" % txt
+        log("问明天只有今天的数据，已说清")
+    return txt or "没查到"
+
+
+def _date_in(t):
+    """句子里明写的日期，统一成 2027-01-01。没写年份就按今年。"""
+    t = str(t or "")
+    m = re.search(r"(\d{4})\s*[-年/]\s*(\d{1,2})\s*[-月/]\s*(\d{1,2})", t)
+    if m:
+        return "%04d-%02d-%02d" % (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    m = re.search(r"(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})", t)
+    if m:
+        return "%04d-%02d-%02d" % (store.local_now().year, int(m.group(1)), int(m.group(2)))
+    return ""
+
+
+def _tool_result(name, arg, question="", call_llm=None, who=""):
+    """执行一次工具调用，返回给模型看的纯结果。"""
+    name = (name or "").strip()
+    arg = (arg or "").strip()
+    # 模型有时会把工具行写两遍，取第一段
+    for cut in ("工具：", "工具:", "工具", "TOOL"):
+        if cut in arg:
+            arg = arg.split(cut)[0].strip()
+    if name in ("现在", "几点"):
+        return _now_line()
+    if name in ("日期", "几号"):
+        # 用户问的是"2027年1月1日是星期几"，模型却自己折算成"加 37 天"（还折错了）。
+        # 句子里明写了日期，就直接拿那个日期算，不让它中间转一道手。
+        qd = _date_in(question)
+        if qd and qd != _date_in(arg) and re.search(r"星期|周几|礼拜", question):
+            return _date_calc(qd, question)
+        return _date_calc(arg, question)
+    if name in ("技能列表", "技能列表。"):
+        idx = _skill_index()
+        if not idx:
+            return "现在没装别的本事"
+        return "、".join("%s（%s）" % (t, n) if t != n else n for n, t in idx[:10])
+    if name in ("技能", "查"):
+        return _run_skill(arg, question, who)
+    if name in ("学", "学习"):
+        need = (arg or question or "").strip()
+        if not need:
+            return "没说要学什么"
+        idx = _skill_index()
+        for nm, title in idx:
+            if nm in need or title in need:
+                return "这个已经有现成的本事了：%s，不用再学" % title
+        _learn_bg(need, who)
+        return "只是去学了，还没学会；学完会发消息。别跟用户说已经会用"
+    if name in ("用", "装上"):
+        nm = (arg or "").split()[0] if (arg or "").split() else ""
+        if not nm:
+            return "没说装哪个"
+        try:
+            r = learn.promote(nm) or {}
+        except Exception as e:
+            log("转正失败：", e)
+            r = {"ok": False, "why": str(e)}
+        if r.get("ok"):
+            return "装上了，以后问这个直接就能答"
+        return "没装上：%s" % str(r.get("why") or "")[:40]
+    # 用户这句话里根本没有评价的意思，模型却自己去记反馈——这不是它的判断，是不许记
+    if name in ("不准", "不太准", "有点偏", "不对", "说错", "答错", "错了", "撤", "下架", "别用") \
+            and not _FB_ASK.search(question or ""):
+        log("用户没在评价，模型却写了反馈行 %s，忽略" % name)
+        return "用户这句话不是在评价本事，不要记反馈，也不要提评分。直接用一句人话回答。"
+    if name in ("不准", "不太准", "有点偏"):
+        nm = (arg or "").split()[0] if (arg or "").split() else ""
+        return _feedback(nm or _LAST_SKILL.get(str(who or ""), ""), "不太准")
+    if name in ("不对", "说错", "答错", "错了"):
+        nm = (arg or "").split()[0] if (arg or "").split() else ""
+        return _feedback(nm or _LAST_SKILL.get(str(who or ""), ""), "不对")
+    if name in ("撤", "下架", "别用"):
+        nm = (arg or "").split()[0] if (arg or "").split() else ""
+        nm = nm or _LAST_SKILL.get(str(who or ""), "")
+        return _disable(nm, "用户明确不要了")
+    if name == "草稿":
+        try:
+            ds = learn.drafts() or []
+        except Exception:
+            ds = []
+        return ("有这些还没装的本事：%s" % "、".join(ds[:8])) if ds else "手里没有待装的草稿"
+    expr, suspicious = _expr_of(arg)
+    if (not expr or suspicious) and call_llm is not None:
+        # 模型常把中文数字、答案、单位一起写进算式（"1200 15/100 …是180"），
+        # 拿原问题让它重写一遍，只给算式，不要它自己算。
+        fixed = call_llm([{"role": "user", "content": (
+            "把下面这句话要算的东西写成一行算式，只输出算式本身，用阿拉伯数字和 + - * / ( )，"
+            "不要空格、不要文字、不要答案。\n这句话：%s\n算式：" % (question[:120] or arg[:120]))}])
+        expr2, bad2 = _expr_of(fixed or "")
+        if expr2 and not bad2:
+            expr, suspicious = expr2, False
+            log("算式重写：%r -> %s" % ((fixed or "")[:40], expr))
+    if not expr or suspicious:
+        return "算不出来（模型没给出干净算式）"
+    val = _eval_expr(expr)
+    return val or "算不出来"
+
+
+def _needs_tool(question):
+    """这道题是不是必须走工具（模型偶尔会自己猜，猜错比慢更糟）。
+
+    只在"没调工具就开口"的时候用来补一刀，不是靠它抢答。
+    """
+    q = question or ""
+    if re.search(r"学一下|学学|帮我学|教你学|学会|学个本事|学.*本事|现学", q):
+        return "学"
+    if re.search(r"天后|日后|周后|星期后|个月后|前.*(天|周)|往后|往前|再过|星期几|周几|礼拜几", q):
+        return "日期"
+    if re.search(r"下周|下个?星期|上周|上个?星期|下个?月|上个?月|哪天|几号|初几", q):
+        return "日期"
+    if re.search(r"[0-9]\s*[\+\-\*/×÷%]", q):
+        return "算了"
+    if re.search(r"[0-9一二三四五六七八九十百千]{1,6}\s*(乘|除以|加|减|的百分之|百分之)", q):
+        return "算了"
+    if re.search(r"算一下|算算|计算", q):
+        return "算了"
+    try:
+        if skills.match(q):
+            return "技能"
+    except Exception:
+        pass
+    return ""
+
+
+def _force_hint(kind, question):
+    """逼它用工具时给的一行示例，照着写就行。"""
+    if kind == "日期":
+        return "日期 加 20 天"
+    if kind == "学":
+        return "学 查快递"
+    if kind == "技能":
+        try:
+            s = skills.match(question)
+            if s:
+                return "技能 %s %s" % (s.name, question[:20])
+        except Exception:
+            pass
+        return "技能 技能名 关键词"
+    return "算了 0"
+
+
+_FB_ASK = re.compile(r"不对|不准|错了|说错|答错|有点偏|别用|不要了|撤")
+_FB_HINT = ("用户是在评价刚才那项本事。要处理只能写一行（说错了/答错了用「不对」，"
+            "只是有点偏才用「不太准」）：\n"
+            "工具：不太准 %s\n或\n工具：不对 %s\n或（用户明说以后别用）\n工具：撤 %s\n"
+            "不许口头说「撤了」「记下了」，也不许说「不再提供」。")
+
+
+def _nums(t):
+    return set(re.findall(r"\d+(?:\.\d+)?", str(t or "")))
+
+
+def _num_drift(res, answer, extra=""):
+    """答话里冒出结果里没有的数字 = 它自己编的，拦一道。
+    extra 放用户原话和工具参数：这些数本来就该出现，不能算编。"""
+    have = [float(x) for x in (_nums(res) | _nums(extra)) if x]
+    for x in _nums(answer):
+        try:
+            v = float(x)
+        except Exception:
+            continue
+        if not any(abs(v - h) <= max(0.6, abs(h) * 0.05) for h in have):
+            return True
+    return False
+
+
+def _speakable(res):
+    """模型不肯改口时的兜底：工具结果本身就是一句人话，直接说。"""
+    r = str(res or "").strip()
+    if not r:
+        return "没查到。"
+    if r.startswith("记下了"):
+        return "记下了，下次我按这个标准重新评。"
+    if re.fullmatch(r"[-\d\.,]{1,16}", r):
+        return "算出来是%s。" % r
+    return r
+
+
+def _agent_reply(call_llm, messages, who=""):
+    """让模型读懂了再决定用不用工具：最多三轮（调用→结果→再说）。"""
+    msgs = list(messages)
+    question = ""
+    for m in reversed(msgs):
+        if m.get("role") != "user":
+            continue
+        c = m.get("content") or ""
+        # 循环里自己塞的提示和工具结果也算 user，别把它们当"用户这句话"（1005 就因为
+        # 抓到了历史里一条旧消息，把「大盘」派给了天气）
+        if c.startswith("【工具结果】") or "不要再写工具行" in c or "这题要用工具" in c:
+            continue
+        question = c
+        break
+    if question and not _FRAG.match(question.strip()) and len(question.strip()) > 2:
+        _LAST_ASK[str(who or "")] = question.strip()[:40]
+    _frag = bool(question and _FRAG.match(question.strip()))
+    question = _carry(question, who)
+    must = _needs_tool(question)
+    if _frag:
+        # 半句追问：接着上一项本事查；上一项没记上（走的是直答路径），就按关键词认一项
+        nm = _LAST_SKILL.get(str(who or ""))
+        if not nm:
+            try:
+                hit = skills.match(question)
+                nm = hit.name if hit else ""
+            except Exception:
+                nm = ""
+        if nm:
+            # 半句追问直接先查，别让它再自己挑工具（「那明天呢」上一句问下雨，
+            # 它却去调「日期」，答成「明天是 12 月 5 日」）
+            must = ""
+            try:
+                pre = _tool_result("技能", nm, question, None, who)
+                if pre:
+                    # 结果本身就是一句人话，直接说。半句追问让小模型再转述一次，
+                    # 它就会跑偏（「明天照常」）。数字也不会被改。
+                    log("半句追问先查了 %s：%s" % (nm, str(pre)[:30]))
+                    return str(pre)
+            except Exception:
+                must = "技能 %s" % nm
+    forced = False
+    used = False
+    fb_done = False
+    last_tool = ""
+    last_name = last_arg = last_res = ""
+    repeat = 0
+    num_done = False
+    for _ in range(3):
+        out = call_llm(msgs)
+        if not out:
+            return None
+        head = out.strip().splitlines()[0] if out.strip() else ""
+        m = _TOOL_LINE.match(head)
+        if not m:
+            if must and not forced and not used:
+                # 该用工具的题它直接开口了：按一次，逼它写工具行
+                forced = True
+                log("该用工具没用（%s），重来一次" % must)
+                msgs = msgs + [
+                    {"role": "assistant", "content": out},
+                    {"role": "user", "content":
+                        "这题要用工具，不能自己猜。只回一行，例如「工具：%s」，"
+                        "不要写答案。" % _force_hint(must, question)},
+                ]
+                continue
+            # 小模型看不见"还没学会"这几个字：学到草稿就敢说"已经会了"。
+            # 这句不许它说——不会就是不会，电话里说错收不回来。
+            if used and last_res and _num_drift(last_res, out, question + " " + last_arg):
+                # 结果里没有的数冒出来了：给它一次机会照实说，第二次还编就直接念结果
+                if not num_done:
+                    num_done = True
+                    log("答话里有结果里没有的数：%r" % out[:40])
+                    msgs = msgs + [
+                        {"role": "assistant", "content": out},
+                        {"role": "user", "content":
+                            "你刚才的结果里只有这些数：%s。只许用这些数，别的数一个都不许出现；"
+                            "结果里没有的就直接说不知道。" % "、".join(sorted(_nums(last_res)))},
+                    ]
+                    continue
+                log("还在编数，改成直接念结果")
+                return _speakable(last_res)
+            if (not fb_done and len(question) <= 30
+                    and _FB_ASK.search(question)
+                    and last_tool not in ("不太准", "不对", "撤", "别用")):
+                last = _LAST_SKILL.get(str(who or ""), "")
+                if last:
+                    fb_done = True
+                    log("反馈没走工具（%r），让它按反馈处理" % out[:30])
+                    msgs = msgs + [
+                        {"role": "assistant", "content": out},
+                        {"role": "user", "content": _FB_HINT % (last, last, last)},
+                    ]
+                    continue
+            if last_tool in ("学", "学习") and \
+                    re.search(r"学会了|已经会|会用了|可以(帮|替|给)您(查|办)|已经能", out):
+                log("学没说成：%r -> 改口" % out[:40])
+                return "我去学了，学完给您发消息。"
+            return out
+        name, arg = m.group(1), m.group(2).strip()
+        if name == "技能":
+            # 小模型会把「大盘」派给「天气」：谁匹配得最准由技能库裁决，不听它瞎猜
+            want = None
+            try:
+                want = skills.match(question)
+            except Exception:
+                want = None
+            got = (arg or "").split()[0] if (arg or "").split() else ""
+            log("技能路由：问%r want=%s got=%s" % (question[:30], getattr(want, "name", None), got))
+            if want is not None and got and got != want.name:
+                log("派错技能：问%r 给的是%r，改成%s" % (question[:16], got, want.name))
+                arg = "%s %s" % (want.name, arg)
+            elif want is not None and not got:
+                arg = "%s %s" % (want.name, arg)
+        if used and (name, arg) == (last_name, last_arg):
+            # 拿到结果还写同一条工具行：不能再跑一遍（反馈会被记三次），要么提醒它，要么直接说结果
+            repeat += 1
+            log("工具重复 %s，第%d次" % (name, repeat))
+            if repeat >= 2:
+                if last_name in ("不太准", "不对", "撤", "别用"):
+                    return "记下了，下次我按这个标准重新评。"
+                return _speakable(last_res)
+            msgs = msgs + [
+                {"role": "assistant", "content": out},
+                {"role": "user", "content": "结果已经拿到了，不要再写工具行，直接用一句人话说出来。"},
+            ]
+            continue
+        res = _tool_result(name, arg, question, call_llm, who)
+        used = True
+        last_tool = name
+        last_name, last_arg, last_res = name, arg, res
+        log("工具 %s(%s) -> %s" % (name, arg, res))
+        msgs = msgs + [
+            {"role": "assistant", "content": out},
+            {"role": "user", "content": (
+                "【工具结果】" + res + "。用户是在给反馈，只回一句「记下了，下次按这个标准」，"
+                "不要把数据再念一遍。") if name in ("不太准", "不对", "撤", "别用") else (
+                "【工具结果】" + res
+                                       + "。用这个结果直接回答，说完整一句话，别只回一个数字；"
+                                         "只说结果里真有的，结果里没有的（比如明天的预报）就说不知道，别推；"
+                                         "别把「正在学」说成「已经会了」，也别答应办了没办的事；"
+                                         "不要再写工具行，也不要自己另算一遍。")},
+        ]
+    # 三轮用完后的最后一句话也要过一遍：这里以前是漏网的（1005 编出「日出6点18分」，
+    # 还有一次把「工具：不太准」原样念给用户）
+    tail = call_llm(msgs) or ""
+    head = tail.strip().splitlines()[0] if tail.strip() else ""
+    if head and _TOOL_LINE.match(head):
+        log("末轮吐工具行，改成结果原话：%r" % head[:30])
+        return _speakable(last_res) if used else "我记下了。"
+    if used and last_res and _num_drift(last_res, tail, question + " " + last_arg):
+        log("末轮还在编数：%r -> 念结果" % tail[:40])
+        return _speakable(last_res)
+    # 模型把"只许用这些数"这类提示原样念出来了——这不是答案
+    if used and last_res and re.fullmatch(r"[\d\.,，]{1,12}", (tail or "").strip()):
+        log("末轮只吐了个数：%r -> 念结果" % tail[:20])
+        return _speakable(last_res)
+    if re.fullmatch(r"[-\d\.,]{1,16}", (tail or "").strip()):
+        return "算出来是%s。" % (tail or "").strip()
+    if re.search(r"只许用|不许出现|不要再写工具|这题要用工具", tail or ""):
+        log("末轮念了提示语，改成念结果")
+        return _speakable(last_res) if used and last_res else "这个我算不准，换个说法再问一次？"
+    return tail
+
+
+def scripted_reply(text):
+    t = text.strip()
+    # 小模型常见听错，先做一轮纠正再判断意图
+    for wrong, right in (("级点", "几点"), ("祭点", "几点"), ("姬点", "几点"),
+                         ("几碘", "几点"), ("时间了", "时间")):
+        t = t.replace(wrong, right)
+    if not t:
+        return "我没听清，请再说一遍。"
+    hit = _time_answer(t)
+    if hit:
+        return hit
+    if re.search(r"你是谁|干什么|什么用|什么系统|哪位", t):
+        return "我是%s，能记事、到点提醒、发消息传话，有事交给我就行。" % VOICE_NAME
+    if re.search(r"有什么本事|会什么|有什么技能|有没有技能|会不会学|能不能学|"
+                 r"能干什么|都能干啥|有什么能力|有没有学习|学习能力", t):
+        return "我能%s。" % _ability_line()
+    if re.search(r"分机|注册|状态|正常吗", t):
+        return "我这边一切正常，已经作为分机 %s 注册在交换机上。" % EXT
+    if re.search(r"再见|拜拜|挂了|没事了", t):
+        return "好，再见。"
+    return "你说的是：" + t + "。"
+
+
+class MediaPort(pj.AudioMediaPort):
+    """和呼叫对接的音频端口：收对方说话，发我们合成的语音。"""
+
+    def __init__(self):
+        pj.AudioMediaPort.__init__(self)
+        self.lock = threading.Lock()
+        self.rx = bytearray()
+        self.tx = bytearray()
+        self.closed = False
+        self.last_rx_ts = time.time()
+        # 原声留一份：识别一定会错，错了总得有东西能回去听
+        self.rec = bytearray()
+        self.rec_max = SR * 2 * 60 * 15      # 15 分钟封顶，防止磁盘被写爆
+        fmt = pj.MediaFormatAudio()
+        fmt.type = pj.PJMEDIA_TYPE_AUDIO
+        fmt.clockRate = SR
+        fmt.channelCount = 1
+        fmt.frameTimeUsec = 20000        # 20ms 一帧 = 320 字节
+        fmt.bitsPerSample = 16
+        self.createPort("voice-port-%d" % id(self), fmt)
+        self.created = True
+
+    def push_tx(self, pcm):
+        with self.lock:
+            self.tx += pcm
+
+    def clear_tx(self):
+        with self.lock:
+            self.tx = bytearray()
+
+    def tx_len(self):
+        with self.lock:
+            return len(self.tx)
+
+    def take_rx(self, n):
+        with self.lock:
+            chunk = bytes(self.rx[:n])
+            del self.rx[:n]
+            return chunk
+
+    def clear_rx(self):
+        with self.lock:
+            self.rx = bytearray()
+
+    def onFrameReceived(self, frame):
+        data = frame.buf
+        if data is None:
+            return
+        pcm = bytes(data)          # pjsua2 里 buf 是 ByteVector，转成 bytes 再处理
+        if not pcm:
+            return
+        self.last_rx_ts = time.time()
+        self._got = getattr(self, "_got", 0) + 1
+        with self.lock:
+            self.rx += pcm
+            if len(self.rec) < self.rec_max:
+                self.rec += pcm
+
+    def onFrameRequested(self, frame):
+        frame.type = pj.PJMEDIA_FRAME_TYPE_AUDIO
+        n = frame.size or FRAME
+        with self.lock:
+            chunk = bytes(self.tx[:n])
+            del self.tx[:n]
+        if len(chunk) < n:
+            chunk += b"\x00" * (n - len(chunk))
+        frame.buf = pj.ByteVector(list(chunk))
+        frame.size = n
+        self._pulled = getattr(self, "_pulled", 0) + 1
+
+
+class Talker(threading.Thread):
+    """一句一轮的对话线程：VAD 切句 -> 识别 -> 回复 -> 合成 -> 播放。"""
+
+    def __init__(self, port, on_idle=None, greet=None, engine=None):
+        threading.Thread.__init__(self, daemon=True)
+        self.port = port
+        self.alive = True
+        self.on_idle = on_idle
+        self.greet = greet
+        self.engine = engine
+        self.dtmf = queue.Queue()
+        # 切成一句就丢这里，识别放到别的线程做。
+        # 采集循环一堵，用户说完这半句、接着说下半句，下半句就全丢了。
+        self.jobs = queue.Queue(maxsize=2)
+        self.speaking = False
+        self.history = []
+        # 等待模型时的"我还活着"信号：1.2 秒后才起底噪，别抢答
+        self.waiting = False
+        self.wait_since = 0.0
+        self.hold_on = False
+        self.hold_frames = 0
+        self.hold_prompted = False
+        self.call = None          # 挂了要能真发 BYE，光不吭声对方听不出来
+        self.early = None         # 早转写的结果，稍纵即逝，只对得上长度才用
+        self.announce = False     # 同事打来通报：听完就挂，别你来我往
+        self.hangup_requested = False
+
+    def stop(self):
+        self.alive = False
+
+    def say(self, text):
+        # 合成靠隔壁的 TTS 服务：它挂了不许把说话线程带走，宁可这句不吭声，
+        # 也得让这通电话还能继续（挂断、收话都由别的线程兜着）。
+        try:
+            wav = vc.synthesize(text, rate=SR)
+        except Exception as e:
+            log("合成失败，这句不说了：%s" % str(e)[:60])
+            return
+        if not wav:
+            return
+        pcm, _ = vc.pcm_of_wav(wav)
+        self.port.push_tx(pcm)
+        self.speaking = True
+
+    def _hangup(self, why=""):
+        """要挂电话：这里只举手，真发 BYE 交给 watch 线程。
+
+        实测在说话线程里直接调 pjsua 挂断，会把媒体线程一起卡死——
+        日志停住、电话在对方那头一直不断。watch 线程本来就在做这件事，交给它。
+        """
+        log("请求挂断：%s" % (why or "-"))
+        self.hangup_requested = True
+        self.alive = False
+
+    def _early_asr(self, pcm):
+        """人刚停半秒先转一遍。转错了没关系，长度对不上就重转。"""
+        text = ""
+        try:
+            text = vc.transcribe(wav_bytes(pcm))
+        except Exception as e:
+            log("[early] 转写出错：", e)
+        if self.early is not None:
+            self.early["text"] = text or ""
+            self.early["done"] = True
+
+    def _take_early(self, pcm):
+        """早转的结果只在「后面一个字没再多说」时才算数。"""
+        if self.early is None:
+            return None
+        t0 = time.time()
+        while time.time() - t0 < 0.6 and self.early is not None \
+                and not self.early.get("done"):
+            time.sleep(0.02)
+        e = self.early
+        if not e or not e.get("done") or e.get("n") != len(pcm):
+            return None
+        return e.get("text") or None
+
+    def _hold_loop(self):
+        """模型在想的时候，给一点点底噪。轻到不打扰，重到能听出线没断。"""
+        while self.alive:
+            # 对面也是机器人时不要垫场话：它会把「我查一下，稍等」当成我说的话录进去，
+            # 然后回一句「没听清，您贵姓」（本轮真踩到）。人需要这点安抚，机器不需要。
+            try:
+                peer_is_bot = identity.digits_of(self.peer) in _robot_exts()
+            except Exception:
+                peer_is_bot = False
+            if peer_is_bot:
+                self.hold_on = False
+                time.sleep(0.05)
+                continue
+            try:
+                if self.waiting and not self.speaking:
+                    el = time.time() - self.wait_since
+                    if el >= hold.DELAY and self.port.tx_len() <= FRAME * 2:
+                        # 攒够 40ms 就让出，别把缓冲顶满造成延迟
+                        if hold.PROMPT_AT > 0 and el >= hold.PROMPT_AT and not self.hold_prompted \
+                                and hold.PROMPT_PCM:
+                            self.port.push_tx(hold.PROMPT_PCM)
+                            self.hold_prompted = True
+                        else:
+                            self.port.push_tx(hold.frame(self.hold_frames))
+                            self.hold_frames += 1
+                        self.hold_on = True
+                else:
+                    if self.hold_on:
+                        log("等待结束，底噪停（等了 %0.1fs）" % (time.time() - self.wait_since))
+                    self.hold_on = False
+                    self.hold_frames = 0
+                    self.hold_prompted = False
+            except Exception as e:
+                log("底噪出错：", e)
+            time.sleep(0.02)
+
+    def _work(self):
+        """识别与合成都在这里跑，跟采集分开——说话的时候不能堵着耳朵。"""
+        while self.alive:
+            try:
+                pcm = self.jobs.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            try:
+                self.handle(pcm[0], pcm[1])
+            except Exception as e:
+                log("处理出错：", e)
+
+    def run(self):
+        # 打招呼前先丢掉接通瞬间攒下的音频，免得把接通噪声当成人说话
+        self.port.clear_rx()
+        greet = self.greet
+        # 对面是机器人就不抢先开口：两边同时打招呼，声音叠在一起，
+        # 自己的话被对方捡走录进识别（实测 1005 把 1004 的招呼和自己的招呼串成一句，
+        # 然后一路「没听清，您贵姓」）。机器人之间由打的那一方先说。
+        try:
+            peer_is_bot = identity.digits_of(self.peer) in _robot_exts()
+        except Exception:
+            peer_is_bot = False
+        if peer_is_bot and not self.outbound_text:
+            greet = ""
+            log("对方是机器人，先听完再说")
+        # 机器人之间要"听完再回"：合成语音在逗号处会停一下，
+        # 按人那套 0.96 秒静音判尾会把一句话切两半，于是互相都只听到半句。
+        end_silence = 80 if peer_is_bot else END_SILENCE
+        if self.announce:
+            greet = "收到，我看看啊。"
+        elif greet and self.engine is not None:
+            try:
+                greet = self.engine.opening()
+            except Exception as e:
+                log("开场失败：", e)
+        if greet:
+            self.say(greet)
+            time.sleep(0.2)
+            self.port.clear_rx()
+        if self.announce:
+            while self.port.tx_len() > 0:
+                time.sleep(0.05)
+            time.sleep(0.6)
+            self._hangup("同事通报，听完就挂")
+            return
+        buf = bytearray()
+        speech = 0
+        silence = 0
+        started = False
+        threading.Thread(target=self._hold_loop, daemon=True).start()
+        threading.Thread(target=self._work, daemon=True).start()
+        peer_fuse = float(os.environ.get("VOICE_PEER_MAX_SEC", "300"))
+        t_conn = time.time()
+        while self.alive:
+            # 两个机器人客气起来能一直聊：只给一根时间保险丝，不是规矩，是防跑飞
+            try:
+                if time.time() - t_conn > peer_fuse and \
+                        identity.digits_of(self.peer) in _robot_exts():
+                    log("机器人通话超过 %d 秒，收线" % int(peer_fuse))
+                    self._hangup("机器人通话超时")
+                    break
+            except Exception:
+                pass
+            # 按键：pjsip 线程塞进队列，这里按顺序处理，不和其他回调抢资源
+            try:
+                while not self.dtmf.empty():
+                    d = self.dtmf.get_nowait()
+                    if self.engine is not None:
+                        r = self.engine.handle_dtmf(d)
+                        if r:
+                            self.say(r)
+            except Exception:
+                pass
+
+            chunk = self.port.take_rx(FRAME)
+            if not chunk:
+                time.sleep(0.01)
+                continue
+            buf += chunk
+            level = pcm_rms(chunk)
+            # 播报期间自己的声音会从对方扬声器跑回来（免提尤其明显），
+            # 跟真人插话在波形上分不出来，只能把门槛和时长都抬高：
+            # 真人大声插话照样能打断，回声一般够不着。
+            if self.speaking:
+                thresh = SPEECH_RMS * 2.6
+            elif self.hold_on:
+                thresh = SPEECH_RMS * 1.6
+            else:
+                thresh = SPEECH_RMS * 1.0
+            loud = level > thresh
+
+            # 播放中被打断：清掉待播语音，从这句重新开始听
+            if self.speaking and loud and not peer_is_bot:
+                speech += 1
+                # 播报时要连着 0.6 秒够响才算插话，0.3 秒太容易被回声骗
+                if speech >= BARGE_FRAMES * 2:
+                    self.port.clear_tx()
+                    self.speaking = False
+                    buf = bytearray(chunk)
+                    started = True
+                    silence = 0
+                    log("对方插话，停止播放")
+                    continue
+            elif self.speaking:
+                speech = 0
+                if peer_is_bot:
+                    # 机器人不插话：我在说的时候，对方的话一概不进缓冲，
+                    # 免得说完回头再处理一堆叠在一起的半句。
+                    self.port.clear_rx()
+                    buf = bytearray()
+                    continue
+
+            if loud:
+                speech += 1
+                silence = 0
+                if started and self.early is not None:
+                    self.early = None      # 又接着说，早转的那份不算了
+                if not started and speech >= START_FRAMES:
+                    started = True
+                    log("检测到说话")
+            else:
+                speech = 0
+                if started:
+                    silence += 1
+
+            if started and silence == EARLY_SILENCE and self.early is None \
+                    and len(buf) >= MIN_SPEECH * FRAME:
+                self.early = {"n": len(buf), "text": None, "done": False}
+                threading.Thread(target=self._early_asr, args=(bytes(buf),),
+                                 daemon=True).start()
+
+            if started and (silence >= end_silence or len(buf) >= MAX_UTTER * FRAME):
+                if len(buf) >= MIN_SPEECH * FRAME:
+                    pcm1 = bytes(buf)
+                    pre = self._take_early(pcm1)
+                    try:
+                        self.jobs.put_nowait((pcm1, pre))
+                    except queue.Full:
+                        log("上一句还没处理完，这句先丢")
+                self.early = None
+                buf = bytearray()
+                started = False
+                silence = 0
+                speech = 0
+
+    def handle(self, pcm, pre=None):
+        t0 = time.time()
+        self.waiting = True
+        self.wait_since = t0
+        text = pre if pre is not None else vc.transcribe(wav_bytes(pcm))
+        log("识别：", text, "(%0.1fs)" % (time.time() - t0))
+        if not text:
+            self.waiting = False
+            # 连着几次都听不出来，就别一直"请您再说一遍"了——对方会以为电话坏了，
+            # 而且这通会永远挂不掉。说清楚再挂，比耗着强。
+            self.miss = getattr(self, "miss", 0) + 1
+            if self.miss >= 3:
+                self.say("这边一直听不太清，我先挂了，您回头再打给我。")
+                while self.alive and self.port.tx_len() > 0:
+                    time.sleep(0.05)
+                self._hangup("连续三次没听清")
+                return
+            # 对方也是机器人时别互相"请你再说一遍"，那是刷屏不是对话；
+            # 安静等它说完，实在听不见就安静收线。
+            if identity.digits_of(self.peer) in _robot_exts():
+                return
+            self.say("我没听清，请再说一遍。")
+            return
+        self.miss = 0
+        if self.engine is not None:
+            # 记下来：外呼回执的 transcript 全靠这段，不记就等于这通没说过话
+            self.history.append({"role": "user", "content": text})
+            if len(self.history) > 16:
+                self.history = self.history[-16:]
+            _remember(getattr(self.engine, "number", ""), text, "call")
+            hard = _capability_reply(text)
+            if hard:
+                reply = hard
+            elif getattr(self.engine, "state", "") == "idle" and _is_lookup(text):
+                self.say("我查一下，稍等。")
+                reply = _lookup_answer(text) or _no_data_line(text)
+            else:
+                try:
+                    pre = self.engine.preface(text)
+                    if pre:
+                        self.say(pre)
+                    reply = self.engine.handle(text)
+                except Exception as e:
+                    log("对话出错：", e)
+                    reply = "嗯，我记下了。您接着说。"
+            self.waiting = False
+            log("回复：", reply)
+            if reply:
+                self.history.append({"role": "assistant", "content": reply})
+                _remember(getattr(self.engine, "number", ""), reply, "call", direction="out")
+                self.say(reply)
+            while self.alive and self.port.tx_len() > 0:
+                time.sleep(0.05)
+            time.sleep(0.25)
+            if getattr(self.engine, "state", "") == "ending":
+                self._hangup("说完再见")
+                return
+            if self.on_idle:
+                self.on_idle()
+            return
+        self.history.append({"role": "user", "content": text})
+        if TASK_HINT.search(text) and len(text) >= 6:
+            try:
+                t = add_task(text, source="call",
+                             requester=identity.digits_of(getattr(self, "peer", "") or "") or "")
+                log("记下任务 %s：%s" % (t["id"], text))
+            except Exception as e:
+                log("记任务失败：", e)
+        reply = (_time_answer(text) or _capability_reply(text)
+                 or _agent_reply(llm_reply, self.history, who=getattr(self, "peer", ""))
+                 or scripted_reply(text))
+        self.history.append({"role": "assistant", "content": reply})
+        if len(self.history) > 8:
+            self.history = self.history[-8:]
+        log("回复：", reply)
+        self.say(reply)
+        # 等播完再继续听，避免自己的声音被当成人声
+        while self.alive and self.port.tx_len() > 0:
+            time.sleep(0.05)
+        time.sleep(0.25)
+        if self.on_idle:
+            self.on_idle()
+
+
+
+def _due_line(text):
+    """到点提醒开口那句话：由模型按事由现说，模板只兜底。"""
+    try:
+        sys_p = ("你是%s。这通电话是你自己排的提醒，现在到点了，电话接通了。\n"
+                 "要提醒他的事：「%s」\n"
+                 "说一句开口的话：点明是你要提醒他这件事，简短自然，别念稿子，"
+                 "四十字以内，只输出这一句。"
+                 % (VOICE_NAME, str(text)[:80]))
+        got = (llm_chat([{"role": "user", "content": "到点了。"}], sys_p,
+                        timeout=6, max_tokens=60) or "").strip().replace("\n", " ")
+        got = got.strip("“”\"' ")
+        if 6 <= len(got) <= 80:
+            return got
+    except Exception as e:
+        log("到点开口出错：", e)
+    return "到点儿了，提醒您：%s" % str(text)[:40]
+
+
+def _density_verdict(to, text, n):
+    """一小时里已经打了几通，还该不该再打——这问题归模型，不归计数表。
+
+    返回 True 打 / False 先别打 / None 问不出来（那就照打，别因为模型抽风误事）。
+    """
+    try:
+        who = identity.digits_of(to) or to
+        sys_p = ("你是%s，正要打电话。现在 %s。\n这通要打给 %s，事由：%s\n"
+                 "过去一小时你已经给他打了 %d 通电话。\n"
+                 "只判断这一件事：现在这通该不该打。\n"
+                 "掂量这两头：约好几点、到点必须兑的（他说了\"半小时后回电\"、"
+                 "约了会议、误了会误事），不能拖，照样打；"
+                 "只是提醒、汇报、可早可晚的小事，而他已经连着接了你几通，"
+                 "再打就是招人烦——那就 NO，等他缓过来再说。\n"
+                 "只回一行：YES 或 NO，后面一句话理由。"
+                 % (VOICE_NAME, time.strftime("%H:%M"), who, str(text)[:60], n))
+        got = (llm_chat([{"role": "user", "content": "该不该打？"}], sys_p,
+                        timeout=6, max_tokens=60) or "").strip()
+        log("密度判断（%d 通）：%s" % (n, got[:60]))
+        up = got.upper()
+        if up.startswith("YES") or up.startswith("Y"):
+            return True
+        if up.startswith("NO") or up.startswith("N"):
+            return False
+    except Exception as e:
+        log("密度判断出错：", e)
+    return None
+
+
+class BotCall(pj.Call):
+    def __init__(self, acc, call_id=pj.PJSUA_INVALID_ID, outbound_text=None, job_id=None,
+                 brief=None):
+        pj.Call.__init__(self, acc, call_id)
+        self.talker = None
+        self.engine = None
+        self.brief = brief or {}
+        self.outbound_text = outbound_text
+        self.job_id = job_id
+        self.connected_at = None
+        self.peer = ""
+        self._media_ready = False
+        self._greeted = False
+        self.created_at = time.time()
+        self.new_tasks = []          # 这通电话里新起的待办，挂机后要发回执
+        self.port = MediaPort()
+
+    # ---- 达令：认人、记事件、留原声 ----
+
+    def _on_event(self, kind, payload):
+        log("事件 %s：%s" % (kind, json.dumps(payload, ensure_ascii=False)[:200]))
+        report(kind, payload)
+        # 电话里交代的事，光进 ticket 不够：ticket 的 done 只表示"问清楚了"，
+        # 不代表"事办了"。这里同时落一条待办，主 Agent 查 /tasks 就能接手。
+        if kind == "task_new":
+            try:
+                text = str(payload.get("summary") or payload.get("text") or "").strip()
+                if text:
+                    t = add_task(text, source="call",
+                                 extra={"ticket": payload.get("id"),
+                                        "person": payload.get("person")},
+                                 requester=identity.digits_of(self.peer) or "")
+                    self.new_tasks.append(t)
+                    log("任务已落待办：%s" % t.get("id"))
+            except Exception as e:
+                log("落待办失败：", e)
+
+    def _agent_task(self, body, due=None, to=None):
+        """脑子决定记一件事：落待办，挂机后照发回执。
+
+        to 是「这件事该打给谁」：同事让你通知第三个人时，默认值（来电号）是错的。
+        """
+        num = identity.digits_of(self.peer) or ""
+        tgt = identity.digits_of(str(to or "")) or num
+        t = add_task(body, source="call", requester=num,
+                     extra={"to": tgt, "for": tgt})
+        self.new_tasks.append(t)
+        log("脑子记事：%s" % t.get("id"))
+        return t
+
+    def _agent_callback(self, body, due=None):
+        num = identity.digits_of(self.peer) or ""
+        t = add_task(body, source="call", requester=num,
+                     extra={"to": num, "kind": "callback",
+                            "say": "喂，我是%s，刚才您让我回个电话，现在方便说吗？" % VOICE_NAME})
+        self.new_tasks.append(t)
+        log("脑子约回电：%s -> %s" % (t.get("id"), t.get("due_at")))
+        return t
+
+    def _agent_delegate(self, ext, what, due=""):
+        """把事托付给另一个机器人：打过去，用一句它听得懂的话交代。"""
+        ext = identity.digits_of(str(ext or ""))
+        if not ext or ext not in _robot_exts():
+            log("托付目标不认：%r" % ext)
+            return False
+        who = identity.digits_of(self.peer) or ""
+        line = "%s，我这边是%s。帮我记一下：%s给%s打个电话，说「%s」。" % (
+            _peer_names().get(ext, ""), who or VOICE_NAME,
+            (due or ""), who, what[:40])
+        try:
+            r = BOT.call_out(ext, line, "normal")
+            log("托付 %s：%s -> %s" % (ext, line[:60], r))
+            return not r.get("queued")
+        except Exception as e:
+            log("托付失败：", e)
+            return False
+
+    def _mk_agent(self, num):
+        return kg_agent(num, brief_dict=self.brief, channel="call")
+
+    def _mk_engine(self):
+        try:
+            self.peer = self.getInfo().remoteUri or ""
+        except Exception:
+            self.peer = ""
+        num = identity.digits_of(self.peer)
+        if not self.brief:
+            # 来电、以及没走 _call_out 的通话：临场备课，至少知道对方是谁、账上有什么事
+            try:
+                self.brief = build_brief(num, incoming=not self.outbound_text)
+            except Exception as e:
+                log("临场备课失败：", e)
+                self.brief = {}
+        self.engine = dialogue.Engine(
+            num, VOICE_NAME,
+            # 电话里不给工具表：查数据是 _try_skill 的活，它排在这里前面。
+            # 9B 一旦看见技能清单就乱点——实测「你怎么才打过来」被它派去查深证成指，
+            # 「机票买了吗」被派去查空气质量，还得把这堆当话念出来。
+            llm=lambda h: llm_reply(h, brief=getattr(self, "brief", None), tools=False),
+            on_event=self._on_event,
+            outbound={"text": self.outbound_text} if self.outbound_text else {},
+            on_async=self._on_skill_async,
+            on_learn=self._on_learn,
+            on_lookup=lambda t: _lookup_answer(t, fetch_timeout=5, llm_timeout=12, bodies=1)
+                             or _no_data_line(t),
+            on_share=share.share_by_words,
+            on_callback=self._on_callback,
+            on_status=self._on_status,
+        )
+        self.engine.number = num
+        if AGENT_LOOP:
+            try:
+                self.engine.agent = self._mk_agent(num)
+                log("这台电话交给脑子开：%s" % VOICE_NAME)
+            except Exception as e:
+                log("装脑子失败，走老路：", e)
+        # 机器人同事不是客人：别给它建档、别问「您贵姓」。
+        # 它打过来一句「我是小丽，明天九点开会」，被当成新客人就会回「没听清，您贵姓」，
+        # 两个机器人就此互相客套到挂机。
+        try:
+            if str(num) in _robot_exts():
+                p = identity.get_person(self.engine.pid) or {}
+                if not p.get("onboarded"):
+                    _nm = _peer_names().get(str(num), "")
+                    if _nm:
+                        identity.upsert_person(self.engine.pid, {**p, "name": _nm,
+                                                                 "onboarded": True,
+                                                                 "kind": "agent"})
+                        log("同事 %s 按熟人对待：%s" % (num, _nm))
+                self.engine.state = "idle"
+                self.engine.peer_agent = True
+        except Exception as e:
+            log("给同事建档失败：", e)
+        log("来电号码 %s，身份 %s（%s）" % (num, self.engine.pid, self.engine.why))
+        return self.engine
+
+    def _on_status(self, text):
+        """问"让你办的那事怎么样了"：翻账本如实说，别糊一句「我记下了」。"""
+        q = text or ""
+        tasks = []
+        try:
+            tasks = tasks_all()[-40:]
+        except Exception as e:
+            log("查待办失败：", e)
+            return ""
+        best, score = None, 0
+        for t in tasks:
+            tt = str(t.get("text") or "")
+            if not tt:
+                continue
+            s = 0
+            for i in range(len(tt) - 1):
+                bg = tt[i:i + 2]
+                if bg in q:
+                    s += 1
+            if s > score:
+                best, score = t, s
+        if not best or score < 2:
+            # 「我让你查的快递呢」和「查一下快递到哪了」只重上一个词，两字切分常常不够；
+            # 他名下只有一件没办完的，那就是这件，别硬说没翻到。
+            mine = identity.digits_of(self.peer) or ""
+            pend = [t for t in tasks if str(t.get("status")) == "pending"
+                    and str(t.get("requester") or t.get("to") or "") == mine]
+            if len(pend) == 1:
+                best, score = pend[0], 2
+        if not best or score < 2:
+            return "我这儿没翻到这件，您再说一句让我办的是什么。"
+        what = str(best.get("text") or "")[:24]
+        st = str(best.get("status") or "")
+        if st == "done":
+            res = str(best.get("result") or "").strip()
+            return ("您问的这件我办了：%s。" % (res[:60] if res else what))
+        if st == "cancelled":
+            return "这件撤了：%s。要重新办您说一声。" % what
+        due = best.get("due_at")
+        if due:
+            return "记着呢，%s 到点：%s。" % (str(due)[5:16], what)
+        return "记着呢，还没办完：%s。" % what
+
+    def _on_callback(self, text):
+        """约回电：落成一条 call 待办，到点由巡检线程打回去。
+
+        以前这儿什么都没有，模型嘴上答应「半小时后打给您」，账上一件事都没记，
+        到点自然什么也不会发生（2026-12-05 用户实测）。
+        时间读不出来就反问，不猜。
+        """
+        num = identity.digits_of(self.peer) or ""
+        if not num:
+            return ""
+        due, hint = due_or_default(text)
+        if not due:
+            log("回电没读出时间：%s" % (text or "")[:30])
+            return "行，您说几点？我到点打过来。"
+        t = add_task(text, source="call", requester=num,
+                     extra={"to": num, "say": "喂，我是小丽，刚才您让我回个电话，您现在方便说吗？",
+                            "kind": "callback"})
+        self.new_tasks.append(t)
+        log("回电已记：%s -> %s" % (t.get("id"), fmt_due(due)))
+        return "好，%s给您打过来。" % due_speak(due)
+
+    def _on_learn(self, text):
+        """电话里说要学：落一条 source=learn 的待办，巡检线程会真的去学。"""
+        try:
+            num = identity.digits_of(self.peer) or ""
+            t = add_task("学习：%s" % text, source="learn",
+                         extra={"to": num, "say": ""}, requester=num)
+            log("学习转待办：%s" % t.get("id"))
+        except Exception as e:
+            log("学习转待办失败：", e)
+
+    def _on_skill_async(self, skill, text, result):
+        """技能太慢，电话里已经说了「查完回电」。落成待办，由主 Agent 打回来。"""
+        try:
+            num = identity.digits_of(self.peer) or ""
+            body = "回电 %s：%s" % (num, text)
+            if result:
+                body += " —— %s" % result
+            t = add_task(body,
+                         source="skill",
+                         extra={"to": num, "skill": getattr(skill, "name", "") or "",
+                                "say": result or ""},
+                         requester=num)
+            log("技能转待办：%s" % t.get("id"))
+        except Exception as e:
+            log("技能转待办失败：", e)
+
+    def _save_rec(self):
+        try:
+            pcm = bytes(self.port.rec)
+            if len(pcm) < SR * 2:       # 不到 1 秒的当噪声
+                return ""
+            d = store.ensure("rec")
+            name = "%s_%s.wav" % (store.local_now().strftime("%Y%m%d-%H%M%S"),
+                                  identity.digits_of(self.peer) or "unknown")
+            fp = os.path.join(d, name)
+            with open(fp, "wb") as f:
+                f.write(wav_bytes(pcm))
+            log("原声存到", fp)
+            return fp
+        except Exception as e:
+            log("存原声失败：", e)
+            return ""
+
+    def _finish_job(self, ci, rec):
+        """通话结束就把结果写进任务台账，调用方靠这个拿回执。"""
+        if not self.job_id:
+            return
+        try:
+            BOT.last_call_at = time.time()
+            secs = int(time.time() - self.connected_at) if self.connected_at else 0
+            status = getattr(ci, "lastStatusCode", 0)
+            hist = list(getattr(self.talker, "history", []) or []) if self.talker else []
+            said = [h.get("content", "") for h in hist
+                    if h.get("role") == "user" and h.get("content")]
+            audio_url = ""
+            if rec:
+                try:
+                    dst = store.ensure("jobs")
+                    with open(rec, "rb") as fr:
+                        body = fr.read()
+                    with open(os.path.join(dst, "%s.wav" % self.job_id), "wb") as fw:
+                        fw.write(body)
+                    audio_url = "/jobs/%s/audio" % self.job_id
+                except Exception as e:
+                    log("搬录音失败：", e)
+            # 只有 200 才算真通了。480/404 是对方根本没应答，媒体从头到尾没起来
+            if status == 200 and self.connected_at:
+                jobstore.mark_done(self.job_id, transcript="\n".join(said)[-2000:],
+                                   audio_url=audio_url, duration=secs)
+            else:
+                if status in (403, 486, 603):
+                    reason = "rejected"
+                elif status in (404, 484):
+                    reason = "bad_target"
+                else:
+                    reason = "no_answer"
+                jobstore.mark_failed(self.job_id, reason)
+        except Exception as e:
+            log("任务收尾失败：", e)
+
+    def onDtmfDigit(self, prm):
+        try:
+            d = str(getattr(prm, "digit", "") or "")
+            log("按键：", d)
+            if self.talker and d:
+                self.talker.dtmf.put(d)
+        except Exception as e:
+            log("收按键失败：", e)
+
+    def onCallState(self, prm):
+        ci = self.getInfo()
+        log("呼叫状态：", ci.stateText, ci.lastStatusCode)
+        # 早期媒体那会儿没开口（见 onCallMediaState），对方接了才轮到我们说话。
+        if ci.state == pj.PJSIP_INV_STATE_CONFIRMED:
+            self._arm_start()
+        if ci.state == pj.PJSIP_INV_STATE_DISCONNECTED:
+            if self.talker:
+                self.talker.stop()
+            rec = self._save_rec()
+            ending = {}
+            try:
+                if self.engine:
+                    ending = self.engine.closing_event() or {}
+            except Exception as e:
+                log("收尾失败：", e)
+            # 回调：这通结束了，把结果推给登记过的人（没登记就什么都不发）
+            try:
+                _hist = list(getattr(self.talker, "history", []) or []) if self.talker else []
+                d_hooks.emit("call.ended", {
+                    "robot": VOICE_NAME,
+                    "to": identity.digits_of(getattr(self.engine, "peer", "") or "") or "",
+                    "call_id": self.job_id or "",
+                    "reason": "对方挂断" if ci.lastStatusCode == 200 else "未接通",
+                    "duration": int(time.time() - self.connected_at) if self.connected_at else 0,
+                    "transcript": [{"who": "对方" if h.get("role") == "user" else VOICE_NAME,
+                                    "text": str(h.get("content") or "")[:200]}
+                                   for h in _hist[-12:] if h.get("content")],
+                })
+            except Exception as e:
+                log("回调事件失败：", e)
+            # 通话结束把这一段记下来回传：谁打的、聊了什么、我自己认领了什么
+            try:
+                hist = list(getattr(self.talker, "history", []) or []) if self.talker else []
+                turns = [h.get("content", "") for h in hist if h.get("role") == "user"]
+                report("call_end", {
+                    "peer": ci.remoteUri if hasattr(ci, "remoteUri") else "",
+                    "person": getattr(self.engine, "pid", None),
+                    "status": ci.lastStatusCode,
+                    "seconds": int(time.time() - self.connected_at) if self.connected_at else 0,
+                    "user_said": turns[-6:],
+                    "audio": rec,
+                    "unfinished": ending,
+                })
+            except Exception as e:
+                log("回传通话记录失败：", e)
+            try:
+                self._finish_job(ci, rec)
+            except Exception as e:
+                log("收尾任务失败：", e)
+            # 挂了电话就把"我听成什么"发一条短信过去。发送本身在巡检线程里做，
+            # 这里只排队，别把这通电话的收尾拖住。
+            try:
+                _open_confirms(self)
+            except Exception as e:
+                log("排回执失败：", e)
+            try:
+                self.port.deletePort()
+            except Exception:
+                pass
+            # 上面哪一步出错都不能把这通留在账上，否则 /status 永远 busy
+            for k, v in list(BOT.calls.items()):
+                if v is self:
+                    BOT.calls.pop(k, None)
+
+    def _hangup_watch(self):
+        """说完了就挂，来电话也管。
+
+        外呼那条路有自己的 watch()；电话打进来的没有，于是「请求挂断」只是举手，
+        没人真发 BYE——对方那头就一直占着线，/status 也一直显示忙。
+        """
+        while True:
+            time.sleep(0.4)
+            try:
+                if self.talker and getattr(self.talker, "hangup_requested", False):
+                    log("按对话结束主动挂断（来电话兜底）")
+                    try:
+                        self.hangup(pj.CallOpParam())
+                    except Exception as e:
+                        log("挂断失败：", e)
+                    return
+                if self.getInfo().state == pj.PJSIP_INV_STATE_DISCONNECTED:
+                    return
+            except Exception:
+                return
+
+    def onCallMediaState(self, prm):
+        ci = self.getInfo()
+        for mi in ci.media:
+            if mi.type == pj.PJMEDIA_TYPE_AUDIO and mi.status == pj.PJSUA_CALL_MEDIA_ACTIVE:
+                am = self.getAudioMedia(mi.index)
+                self.port.startTransmit(am)   # 我们 -> 对方
+                am.startTransmit(self.port)   # 对方 -> 我们
+                log("音频已接通（媒体 %d）" % mi.index)
+                self._media_ready = True
+                # 外呼时 183 带早期媒体也会走到这里：那会儿对方手机还在响，
+                # 现在就开播等于对着铃音念，人一接起来只听到后半截、前面全丢。
+                # 所以外呼一律等 CONFIRMED（对方真接了）再开口。
+                if self.outbound_text and ci.state != pj.PJSIP_INV_STATE_CONFIRMED:
+                    log("媒体已就绪（%s），等对方接起来再播" % ci.stateText)
+                    break
+                self._start_talker()
+                break
+
+    def _arm_start(self):
+        """接通了就开始说话。媒体通道可能比 CONFIRMED 晚到几毫秒到几秒，
+        所以这里等一会儿再开，别因为时序错过整通电话。"""
+        def go():
+            for _ in range(50):          # 最多等 5 秒
+                if self.talker is not None:
+                    return
+                if getattr(self, "_media_ready", False):
+                    try:
+                        self._start_talker()
+                    except Exception as e:
+                        log("接通后开口失败：", e)
+                    return
+                time.sleep(0.1)
+            log("接通 5 秒还没媒体通道，这通先不说话")
+        threading.Thread(target=go, daemon=True).start()
+
+    def _start_talker(self):
+        """开口说话：建引擎、起对话线程。幂等——重复调用不会说两遍。"""
+        if self.talker is not None:
+            return
+        if self.engine is None:
+            self._mk_engine()
+        # greet 必须传：Talker.run 只在这个字段为真时才会去要开场白。
+        # 一直传 None 的后果是「接通了但一句话不说」——外呼的播报、来电的
+        # 「您好，我是小丽」全都不会出现，对方听到的是一片静音。
+        # 机器人互打的被叫方例外：run() 里判到对面是机器人会把它清空。
+        self.talker = Talker(self.port, greet=(self.outbound_text or "auto"),
+                             engine=self.engine)
+        self.talker.call = self
+        try:
+            if identity.digits_of(self.peer) in share._peers():
+                # 机器人之间正常对话：不预设「听完就挂」，也不限他们说几句。
+                # 只留一根保险丝——单向通报仍然走 announce（外部显式设置的才走）。
+                log("同事 %s 来电，正常对话（不预设挂断）" % self.peer)
+        except Exception as e:
+            log("同事判定出错：", e)
+        log("接通，开始对话（%s）" % (self.outbound_text[:20] if self.outbound_text else "来电"))
+        self.talker.start()
+        if not getattr(self, "_closer_on", False):
+            self._closer_on = True
+            threading.Thread(target=self._hangup_watch, daemon=True).start()
+        self.connected_at = time.time()
+        if self.job_id:
+            try:
+                jobstore.mark_talking(self.job_id)
+            except Exception as e:
+                log("推进任务状态失败：", e)
+
+
+def _sms_reply(to, text):
+    """回短信。走自己的账号 + digest，失败只记日志，不打扰通话。"""
+    try:
+        code, _ = sipmsg.send_text(to, text)
+        log("回短信 %s：%s -> %s" % (to, text[:30], code or "无响应"))
+    except Exception as e:
+        log("回短信失败：", e)
+
+
+class BotAccount(pj.Account):
+    def __init__(self, bot):
+        pj.Account.__init__(self)
+        self.bot = bot
+
+    def onRegState(self, prm):
+        ai = self.getInfo()
+        log("注册状态：", ai.regStatusText, ai.regStatus)
+
+    def _on_rcs(self, num, body):
+        """取回附件。取不到就说取不到，绝不假装看见了。"""
+        def tell(t):
+            try:
+                sipmsg.send_text(num, t)
+                smsstore.add(SMS_DB, EXT, "out", peer=num, ctype="text/plain", body=t)
+            except Exception as e:
+                log("回附件消息失败：", e)
+
+        info = rcs.parse(body)
+        if not info:
+            tell("这个附件我没认出来，您用文字说一句吧。")
+            return
+        kind = rcs.kind_of(info)
+        log("附件：%s %s %s 字节" % (info.get("name"), kind, info.get("size")))
+        if kind == "other":
+            tell("发来的东西我这儿打不开，您直接说内容吧。")
+            return
+
+        raw, why = rcs.fetch(info["url"])
+        if not raw:
+            tell("附件没能取下来（%s），您重发一次或者用文字说。" % why)
+            return
+
+        if kind == "audio":
+            wav, why = rcs.to_wav(raw)
+            if not wav:
+                tell("语音收到了，可解不开（%s）。" % why)
+                return
+            txt = vc.transcribe(wav)
+            if not txt:
+                tell("语音听不清，您再说一遍？")
+                return
+            # 不再回"我听到的是…对吗"这种反问：用户明确说多余。
+            # 收到就认，回一句"收到，XXX"；这条语音本身仍照常落库、进档案，
+            # 后面说的「对/是」也不会再被当成对转写的确认。
+            _SMS_PENDING.pop(num, None)
+            pid, _why = identity.resolve(num)
+            _remember(num, txt, "voice", pid=pid)
+            if pid:
+                identity.add_entry(pid, "event", "voice", txt[:200],
+                                   source="rcs:%s" % num)
+            smsstore.add(SMS_DB, EXT, "in", peer=num, ctype="audio/voice",
+                         body=txt[:4000], nbytes=len(txt.encode("utf-8")))
+            log("语音消息：", txt[:40])
+            # 怎么回不写死：交给跟文字短信同一套模型回复去发挥。
+            # 一句确认、接着办事、反问细节都行，只要不是模板。
+            self._sms_answer(num, txt, "text/plain", voice=True)
+            return
+
+        p = rcs.save(raw, info.get("name"), "inbox")
+        log("图片存到", p)
+        # 视觉模型是可插拔的：data/vision_cfg.json 里 url/model 填了才启用。
+        # 没配就走下面那句老实话——看不了就看不了，绝不假装看过。
+        if vision.available():
+            d = vision.describe(p)
+            tidy = getattr(vc, "clean_for_speech", None)
+            if d and tidy:
+                d = tidy(d)
+            if d:
+                log("看图：", d[:60])
+                pid, _why = identity.resolve(num)
+                if pid:
+                    identity.add_entry(pid, "event", "image", d[:200],
+                                       source="rcs:%s" % num)
+                tell("看了一眼：%s" % d[:160])
+                return
+            tell("图收到了，可我这会儿没看出名堂，您用一句话说说图里是什么？")
+            return
+        tell("图我收到了。看图这本事还没接上，您先说一句图里是什么，我照着办。")
+
+    def _sms_answer(self, num, body, ctype, voice=False):
+        """在独立线程里跑，别把 pjsua 的回调线程堵住。"""
+        try:
+            if not num:
+                return
+            if _sms_binary(body, ctype):
+                reply = ("图我收到了，但短信这条道只把开头几个字节送过来，看不全。"
+                         "你拿文字说一句图里是啥，或者从电脑上传给我。")
+            else:
+                reply = sms_answer_text(num, body, voice=voice)
+            if not reply:
+                return
+            code, _ = sipmsg.send_text(num, reply)
+            log("回短信 %s：%s -> %s" % (num, reply[:40], code or "无响应"))
+            smsstore.add(SMS_DB, EXT, "out", peer=num, ctype="text/plain",
+                         body=reply, status=code or "")
+            _remember(num, reply, "sms", direction="out")
+        except Exception as e:
+            log("短信回复出错：", e)
+
+    def onInstantMessage(self, prm):
+        """收短信（SIP MESSAGE）：落库、认人、留档案，再让模型回一句人话。"""
+        try:
+            frm = prm.fromUri or ""
+            num = identity.digits_of(frm)
+            body = prm.msgBody or ""
+            ctype = (prm.contentType or "").strip()
+            binary = _sms_binary(body, ctype)
+            receipt = _sms_is_receipt(ctype, body)
+            if share.is_share(body):
+                # 同事寄来的技能分片：不进闲聊、不进模型、不落普通短信表
+                log("收到技能分片", num, body[:28])
+                def _acc(num=num, body=body):
+                    try:
+                        say = share.accept(body, num)
+                        if say:
+                            code, _ = sipmsg.send_text(num, say)
+                            smsstore.add(SMS_DB, EXT, "out", peer=num,
+                                         ctype="text/plain", body=say, status=code or "")
+                            log("技能回执 %s：%s -> %s" % (num, say[:30], code or "无响应"))
+                    except Exception as e:
+                        log("收技能分片出错：", e)
+                threading.Thread(target=_acc, daemon=True).start()
+                return
+            if receipt:
+                # 送达回执 / 正在输入这类协议消息，进来就扔：不落库、不回、不进上下文
+                log("丢弃回执：", num, ctype)
+                return
+            if rcs.is_rcs(ctype, body):
+                # 语音条和图片走这条：SIP 里只有一个 XML，真文件在链接后面
+                log("收到文件传输消息", num, ctype)
+                smsstore.add(SMS_DB, EXT, "in", peer=num, from_uri=frm, ctype=ctype,
+                             body=body[:2000], nbytes=len(body.encode("utf-8")))
+                threading.Thread(target=self._on_rcs, args=(num, body),
+                                 daemon=True).start()
+                return
+            log("收到短信", num, ctype, ("<二进制 %d 字节>" % len(body)) if binary else body[:60])
+            raw = body.encode("utf-8", "surrogateescape") if binary else None
+            smsstore.add(SMS_DB, EXT, "in", peer=num, from_uri=frm, ctype=ctype,
+                         body=("" if binary else body[:4000]), media=raw,
+                         nbytes=len(raw) if binary else len(body.encode("utf-8")))
+            if body and not binary:
+                # 上一句是语音转的，等在确认。说「对」才把它当真的内容往下走
+                pend = _SMS_PENDING.pop(num, "")
+                if pend and re.match(r"^(对|是|嗯|没错|可以|确认|就这样|正确)", body.strip()):
+                    log("语音转写已确认：", pend[:30])
+                    body = pend
+            if body and not binary and _sms_dup(num, body):
+                log("同一条消息重复投递，跳过：", num, body[:30])
+                return
+            if body and not binary:
+                pid, _why = identity.resolve(num)
+                if pid:
+                    identity.add_entry(pid, "event", "sms", body[:200], source="sms:%s" % num)
+                _remember(num, body, "sms", pid=pid)
+            if num in BOT_EXTS:
+                # 机器人之间只留痕，不自动回，避免两边把"消息有点密"来回滚成死循环
+                log("机器人之间不发短信，只留痕：", num, body[:30])
+                return
+            if body and not binary:
+                try:
+                    if _confirm_reply(num, body):
+                        return
+                except Exception as e:
+                    log("回执处理出错：", e)
+            threading.Thread(target=self._sms_answer, args=(num, body, ctype),
+                             daemon=True).start()
+        except Exception as e:
+            log("短信处理出错：", e)
+
+    def onIncomingCall(self, prm):
+        log("来电：", prm.callId)
+        call = BotCall(self, prm.callId)
+        op = pj.CallOpParam()
+        op.statusCode = 200
+        op.opt.audioCount = 1
+        op.opt.videoCount = 0
+        call.answer(op)
+        self.bot.calls[prm.callId] = call
+
+
+class Bot:
+    def __init__(self):
+        self.ep = None
+        self.acc = None
+        self.calls = {}
+        self.lock = threading.Lock()
+        self.jobs = queue.Queue()
+        self.last_call_at = 0
+
+    def start(self):
+        ep = pj.Endpoint()
+        ep.libCreate()
+        cfg = pj.EpConfig()
+        lvl = int(os.environ.get("SIP_LOG_LEVEL", "3"))
+        cfg.logConfig.level = lvl
+        cfg.logConfig.consoleLevel = lvl
+        cfg.uaConfig.maxCalls = 4
+        cfg.uaConfig.threadCnt = 2
+        # RTP 端口段必须赶在 libInit 之前定，晚了就改不动了。
+        # 只写在 account 的 mediaConfig 上不生效：两个实例都会退回 pjsua 默认的
+        # 4000 段，后起的那个 bind 失败——电话能接起来，但一点声音都没有。
+        # pjsua2 各版本这层名字不一样：2.16 叫 medConfig，老绑定叫 mediaConfig。
+        # 只认一个，换个基础镜像就整台起不来——两个都试，起得来比叫得对重要。
+        for _attr in ("mediaConfig", "medConfig"):
+            _o = getattr(cfg, _attr, None)
+            _tc = getattr(_o, "transportConfig", None) if _o is not None else None
+            if _tc is not None:
+                _tc.portRange = RTP_START
+                _tc.portRangeSize = RTP_COUNT
+                break
+        cfg.medConfig.noVad = True
+        cfg.medConfig.clockRate = SR
+        cfg.medConfig.sndClockRate = SR
+        cfg.medConfig.channelCount = 1
+        # 免提时播报会从扬声器出来又被麦克风收回去，VAD 再当成人说话，
+        # 就变成它跟自己聊、还永远挂不断。200ms 尾长覆盖话机/手机的这圈回声。
+        cfg.medConfig.ecTailLen = 200
+        ep.libInit(cfg)
+
+        tcfg = pj.TransportConfig()
+        tcfg.port = SIP_PORT
+        pub = resolve_public_ip()
+        if pub:
+            # 让 Contact / SDP 里出现公网地址（pjsua2 的 TransportConfig.publicAddress）
+            try:
+                tcfg.publicAddress = pub
+                log("公网地址通告：", pub)
+            except Exception as e:
+                log("设置 publicAddress 失败（升 pjsip?）：", e)
+        ep.transportCreate(pj.PJSIP_TRANSPORT_UDP, tcfg)
+        ep.libStart()
+        ep.audDevManager().setNullDev()
+
+        # 电话场景只用 8k 的 G.711，48k 的 opus/G722 一开就白白多一层重采样
+        try:
+            for c in ep.codecEnum2():
+                keep = c.codecId.startswith("PCMU/8000") or c.codecId.startswith("PCMA/8000")
+                opus = c.codecId.startswith("opus/48000")
+                ep.codecSetPriority(c.codecId, 255 if keep else (254 if opus else 0))
+            log("编解码：", ", ".join("%s=%d" % (c.codecId, c.priority) for c in ep.codecEnum2()))
+        except Exception as e:
+            log("设置编解码优先级失败：", e)
+
+        acfg = pj.AccountConfig()
+        acfg.idUri = "sip:%s@%s" % (EXT, DOMAIN)
+        reg_host = REGISTRAR or DOMAIN
+        reg_uri = reg_host if ":" in reg_host else "%s:5060" % reg_host
+        acfg.regConfig.registrarUri = "sip:%s" % reg_uri
+        acfg.sipConfig.authCreds.append(pj.AuthCredInfo("digest", "*", EXT, 0, PASS))
+        for _attr in ("mediaTransportConfig", "mediaConfig"):
+            _o = getattr(acfg, _attr, None)
+            _tc = _o if _attr == "mediaTransportConfig" else getattr(_o, "transportConfig", None)
+            if _tc is not None:
+                try:
+                    # 关键：只写 portRange 不顶用。port=0 时 pjsua 认为"随便挑"，
+                    # 实测直接落到默认 4004/4010 那一段。起始端口也得写。
+                    _tc.port = RTP_START
+                    for _k, _v in (("portRange", RTP_COUNT), ("portRangeSize", RTP_COUNT)):
+                        try:
+                            setattr(_tc, _k, _v)
+                        except Exception:
+                            pass
+                    log("RTP 端口段：%d-%d（%s）" % (RTP_START, RTP_START + RTP_COUNT - 1, _attr))
+                    break
+                except Exception as e:
+                    log("设置 RTP 段失败（%s）：%s" % (_attr, e))
+        acfg.mediaConfig.srtpUse = pj.PJMEDIA_SRTP_DISABLED
+        acc = BotAccount(self)
+        acc.create(acfg)
+        self.ep = ep
+        self.acc = acc
+
+        # 机器人在同一台机器上互打，得有一个 Contact 写死本机地址的账号。
+        # 主账号为了穿 NAT 会把 Contact 改写成 100.x:随机端口（ob），
+        # 对方回的 ACK 就永远到不了——主叫侧 CONFIRMED，被叫侧 32 秒后 408，
+        # 一通电话两本账。这个账号只拿来互相打，不注册、不走公网。
+        self.peer_acc = None
+        try:
+            if str(os.environ.get("VOICE_PEER_LOCAL", "1")).lower() not in ("0", "off", "false", ""):
+                _local = "127.0.0.1:%s" % os.environ.get("SIP_PORT", "5070")
+                acfg2 = pj.AccountConfig()
+                acfg2.idUri = "sip:%s@%s" % (EXT, _local)
+                acfg2.regConfig.registrarUri = ""
+                acfg2.regConfig.registerOnAdd = False
+                acfg2.sipConfig.contactForced = "sip:%s@%s" % (EXT, _local)
+                acfg2.natConfig.contactRewriteUse = 0
+                acfg2.natConfig.viaRewriteUse = 0
+                try:
+                    acfg2.mediaConfig.srtpUse = pj.PJMEDIA_SRTP_DISABLED
+                except Exception:
+                    pass
+                _peer = BotAccount(self)
+                _peer.create(acfg2)
+                self.peer_acc = _peer
+                log("互打账号就绪：", acfg2.idUri)
+        except Exception as e:
+            log("建互打账号失败（不影响正常通话）：", e)
+        # 达令：把主人号码和初始码对上（可选，靠环境变量）
+        try:
+            owner = identity.seed_from_env()
+            if owner:
+                d_auth.set_from_env(owner)
+                log("档案就绪，主人 =", owner)
+        except Exception as e:
+            log("初始化档案失败：", e)
+        # 外呼由专门的线程干：pjsua 的接口不能随便在 HTTP 线程里直接调
+        threading.Thread(target=self._worker, daemon=True).start()
+        # 请示到点没批的，按最保守的默认动作处理，并明确回报
+        threading.Thread(target=self._org_loop, daemon=True).start()
+        # 等待用的口播先合成好：等真要用时再 TTS 就晚了
+        threading.Thread(target=self._prewarm_hold, daemon=True).start()
+        log("已启动，SIP 监听 %d，账号 %s@%s" % (SIP_PORT, EXT, DOMAIN))
+
+    def _prewarm_hold(self):
+        """把"我查一下，稍等"提前合成进内存，等到 6 秒也没出结果时直接播。
+
+        顺带把 ASR 也预热一遍：whisper-cli 是独立进程，每通电话第一次调用要现读模型，
+        冷启实测能吃掉十几秒，对方就听到一大段空白。拿一秒静音先跑一趟，把路踩热。
+        """
+        try:
+            if hold.PROMPT_AT <= 0 or not hold.PROMPT_TEXT:
+                return
+            hold.table()
+            wav = vc.synthesize(hold.PROMPT_TEXT, rate=SR)
+            if wav:
+                pcm, _ = vc.pcm_of_wav(wav)
+                hold.PROMPT_PCM = pcm
+                log("等待口播已预热：%s（%d 字节）" % (hold.PROMPT_TEXT, len(pcm)))
+        except Exception as e:
+            log("预热等待口播失败：", e)
+        try:
+            t0 = time.time()
+            vc.transcribe(_silence_wav(1.0))
+            log("ASR 已预热：%0.1fs" % (time.time() - t0))
+        except Exception as e:
+            log("预热 ASR 失败：", e)
+
+    def _org_loop(self):
+        while True:
+            try:
+                for r in org.sweep():
+                    report("approval_expired", {
+                        "approval": r.get("id"), "ticket": r.get("ticket_id"),
+                        "applied": r.get("applied_default"),
+                        "reason": "到点没等到上级回话，按默认动作处理"})
+                    log("请示超时，按默认处理：", r.get("id"), r.get("applied_default"))
+            except Exception as e:
+                log("审批巡检出错：", e)
+            time.sleep(60)
+
+    def _worker(self):
+        try:
+            self.ep.libRegisterThread("caller")
+        except Exception:
+            pass
+        while True:
+            to, text, job_id = self.jobs.get()
+            try:
+                self._call_out(to, text, job_id)
+            except Exception as e:
+                log("外呼失败：", e)
+                try:
+                    jobstore.mark_failed(job_id, "error")
+                except Exception:
+                    pass
+
+    def call_out(self, to, text, priority="normal", job_id=None):
+        # 拨之前先看能不能打：免打扰、日上限。不能打就排队，不硬打。
+        num = identity.digits_of(to)
+        _ = priority
+        # 机器人之间互打不受免打扰约束：那头是机器，不会吵到人。
+        # 免打扰是对人定的规矩，别套在自己人身上（用户 2026-12-04 明确指出）。
+        if str(num) in _robot_exts():
+            log("机器人互打 %s，不看免打扰" % to)
+            self.jobs.put((to, text, job_id))
+            return {"queued": False}
+        pid, _why = identity.resolve(num)
+        if pid:
+            # 免打扰不再拦任何人交代的事（主人自己定的时辰优先）。
+            # 打得多不多也不由代码定：一小时超过三通就把这件事摆给他自己掂量
+            # （2026-12-06 用户：上限也交给 AI 判断，别写死）。
+            try:
+                n = policy.count_in(pid, 3600)
+            except Exception:
+                n = 0
+            if n >= 8:                      # 保险丝，不是判断：防它自己抽风连拨
+                policy.enqueue(pid, "", time.time() + 10 * 60, "一小时八通，先停")
+                log("一小时第 %d 通，保险丝先停一下" % (n + 1))
+                return {"queued": True, "reason": "这一小时打得太多，我先停一刻钟"}
+            if n >= 3:
+                verdict = _density_verdict(to, text, n)
+                if verdict is False:
+                    policy.enqueue(pid, "", time.time() + 10 * 60, "打得太密，自己缓一缓")
+                    report("call_deferred", {"to": to, "person": pid, "reason": "density"})
+                    log("这通先不打：一小时第 %d 通，我自己觉得该等等" % (n + 1))
+                    return {"queued": True, "reason": "这一小时打得有点密，我等一会儿再打"}
+            policy.bump_attempts(pid)
+        self.jobs.put((to, text, job_id))
+        return {"queued": False}
+
+    def _call_out(self, to, text, job_id=None):
+        prm = pj.CallOpParam(True)
+        prm.opt.audioCount = 1
+        prm.opt.videoCount = 0
+        _acc = self.acc
+        try:
+            if str(identity.digits_of(to)) in _robot_exts() and getattr(self, "peer_acc", None):
+                _acc = self.peer_acc
+        except Exception:
+            _acc = self.acc
+        _b = {}
+        try:
+            _b = build_brief(to, text=text, job_id=job_id)
+            _o = str(_b.get("opening") or "")
+            if _o:
+                log("开场按备课改：%s" % _o)
+                text = _o
+        except Exception as e:
+            log("外呼备课失败：", e)
+        call = BotCall(_acc, outbound_text=text, job_id=job_id, brief=_b)
+        self.calls[id(call)] = call
+        log("外呼 %s，播报：%s" % (to, text))
+        call.makeCall(_target_uri(to), prm)
+        # 播完之后留一段时间给对方说话（对方可能要交代事情），
+        # 连续 HANGUP_SILENCE 秒完全没声音才挂断，避免"念完就掐线"
+        HANGUP_SILENCE = float(os.environ.get("SIP_HANGUP_SILENCE", "10"))
+
+        def watch():
+            t0 = time.time()
+            # 对方挂断的 BYE 可能根本收不到：NAT 换过公网地址时，PBX 还往旧地址发。
+            # 信令断了媒体必停，所以按"多久没收到 RTP 包"兜底，别等到 180 秒上限。
+            RTP_SILENCE = float(os.environ.get("SIP_RTP_TIMEOUT", "20"))
+            while time.time() - t0 < 180:
+                if call.talker and getattr(call.talker, "hangup_requested", False):
+                    log("按对话结束主动挂断")
+                    try:
+                        call.hangup(pj.CallOpParam())
+                    except Exception as e:
+                        log("挂断失败：", e)
+                    return
+                if call.talker and call.connected_at:
+                    if time.time() - call.connected_at > 6:
+                        gap = time.time() - getattr(call.port, "last_rx_ts", 0)
+                        if gap > RTP_SILENCE:
+                            log("对方 %0.0f 秒没发来一个 RTP 包，判定已挂断" % gap)
+                            try:
+                                call.hangup(pj.CallOpParam())
+                            except Exception:
+                                pass
+                            return
+                    if call.port.tx_len() == 0 and time.time() - call.connected_at > 3:
+                        quiet = time.time() - getattr(call.port, "last_rx_ts", 0)
+                        if quiet > HANGUP_SILENCE:
+                            try:
+                                call.hangup(pj.CallOpParam())
+                            except Exception:
+                                pass
+                            return
+                try:
+                    if call.getInfo().state == pj.PJSIP_INV_STATE_DISCONNECTED:
+                        return
+                except Exception:
+                    return
+                time.sleep(0.3)
+            # 到点就主动挂断：让 onCallState 走正常收尾，任务才会落成 done，
+            # 只改台账不挂电话，这通会一直悬着，最后连 done 都写不进去
+            try:
+                call.hangup(pj.CallOpParam())
+            except Exception:
+                pass
+        threading.Thread(target=watch, daemon=True).start()
+
+
+# ---------- 自己的待办自己办 ----------
+# 电话里说过「查完回电」，这句话不能挂在别人的电脑上。
+# 每轮自己扫一遍：有现成结果的直接播，有技能的就地查，都没有的标 needs_agent 留给主 Agent。
+# 不重写限流：一律打自己的 /notify，免打扰和频率全按那儿算。
+
+TASK_TICK = float(os.environ.get("TASK_TICK", "60"))
+_task_seen = set()
+
+
+def _self_post(path, payload, timeout=8):
+    try:
+        key = open(store_path("api_key"), encoding="utf-8").read().strip()
+    except Exception:
+        key = ""
+    body = json.dumps(payload, ensure_ascii=False).encode()
+    req = urllib.request.Request(
+        "http://127.0.0.1:%d%s" % (HTTP_PORT, path), data=body, method="POST",
+        headers={"Content-Type": "application/json",
+                 **({"Authorization": "Bearer " + key} if key else {})})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read().decode()[:200]
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()[:200]
+    except Exception as e:
+        return 0, str(e)[:200]
+
+
+def _do_learn(t, text, num):
+    """真去学：探测接口、让模型写配置、跑一遍验、过了才落草稿。
+
+    学不会也回电——说好「学会了跟您说」，没学会就得说没学会。
+    """
+    tid = t.get("id")
+    need = str(text).replace("学习：", "", 1).strip()
+    r = {}
+    try:
+        r = learn.learn(need) or {}
+    except Exception as e:
+        log("学习出错：", e)
+    if r.get("ok"):
+        # 学好学坏不由它说，把以后会怎么答念出来，让人自己听
+        sample = str(r.get("say") or "")[:70]
+        say = ("学会了。以后您问这个，我就这么答：%s "
+               "您觉得行我再正式用上，不行就扔。" % sample)
+        res = "学会 %s，草稿 %s，等用户定" % (r.get("name"), r.get("draft") or "（未落盘）")
+    else:
+        why = str(r.get("why") or "")[:60]
+        say = "这个我没学会，没找到能查它的地方。"
+        res = "没学会：%s" % why
+    code, body = _self_post("/notify", {"to": num, "text": say[:200],
+                                        "priority": "normal",
+                                        "ref": "task-%s" % tid})
+    if code == 202:
+        done_task(tid, res)
+        log("学习待办 %s 收工：%s" % (tid, res[:50]))
+    elif code == 409:
+        _task_seen.discard(tid)
+        log("学习待办 %s 这会儿不能打，留到下一轮" % tid)
+    else:
+        _task_seen.discard(tid)
+        log("学习待办 %s 回电失败 %s" % (tid, code))
+
+
+def _md_hm(x):
+    """2026-12-03 23:10:00 -> 12-03 23:10；认不出返回空串。"""
+    x = str(x or "")
+    for f, n in (("%Y-%m-%d %H:%M:%S", 19), ("%Y-%m-%d %H:%M", 16)):
+        try:
+            d = datetime.datetime.strptime(x[:n], f)
+            return "%02d-%02d %02d:%02d" % (d.month, d.day, d.hour, d.minute)
+        except Exception:
+            continue
+    return ""
+
+
+def _source_note(t):
+    """这条提醒是哪来的。
+    跨天、或隔了 4 小时以上才补一句；当天随手约的点了就到，不必啰嗦。
+    自己约自己写「你 X 说的」，别人代约写「张三 X 让我提醒你」。"""
+    if not isinstance(t, dict):
+        return ""
+    try:
+        made = datetime.datetime.strptime(str(t.get("created_at") or ""), "%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return ""
+    due = None
+    raw = str(t.get("due_at") or "")
+    for f, n in (("%Y-%m-%d %H:%M:%S", 19), ("%Y-%m-%d %H:%M", 16)):
+        try:
+            due = datetime.datetime.strptime(raw[:n], f)
+            break
+        except Exception:
+            continue
+    if due is not None and due.date() == made.date() and (due - made) <= datetime.timedelta(hours=4):
+        return ""
+    span = _md_hm(t.get("created_at"))
+    if not span:
+        return ""
+    who = str(t.get("requester") or "").strip()
+    me = str(t.get("to") or "").strip()
+    if not who or who == me:
+        return "你 %s 说的，" % span
+    try:
+        pid, _why = identity.resolve(who)
+        nm = identity.display_name(pid) if pid else ""
+    except Exception:
+        nm = ""
+    return "%s %s 让我提醒你，" % (nm or who, span)
+
+
+def _reminder_text(say, t=None):
+    """短语补成一句人话，完整句子原样发。
+    隔了时段的，前头挂一句来源，人一看就知道这是自己什么时候交代的事。"""
+    s = (say or "").strip()
+    note = _source_note(t)
+    if not s:
+        return (note + "到点了。") if note else "到点了。"
+    if len(s) >= 14 or "。" in s or "，" in s:
+        return (note + s) if note else s
+    if note:
+        return "%s%s，到点了。" % (note, s)
+    return "到点了，提醒你：%s。" % s
+
+
+def _deliver_sms(num, txt):
+    """给某个号发一条短信，落投递台账。
+    返回空码（UDP 没应答）就是没送到——不能把"调了发送函数"当成"送到了"。
+    失败重试一次，仍失败返回 False，由调用方决定要不要改期再试。"""
+    msg = sms_text(txt or "")[:160]
+    if not msg:
+        return False
+    for i in (1, 2):
+        try:
+            code, why = sipmsg.send_text(num, msg)
+        except Exception as e:
+            code, why = "", str(e)
+        if str(code).startswith("2"):
+            try:
+                smsstore.add(SMS_DB, EXT, "out", peer=num, ctype="text/plain",
+                             body=msg, status=str(code))
+            except Exception:
+                pass
+            log("到点短信 %s：%s" % (num, msg[:40]))
+            return True
+        log("到点短信没送到 %s（第 %d 次）：%r %r" % (num, i, code, (why or "")[:60]))
+        time.sleep(2)
+    return False
+
+
+CONFIRM_DB = store_path("confirm.jsonl")
+
+
+def _confirm_on():
+    return str(os.environ.get("VOICE_CONFIRM_SMS", "1")).lower() not in ("0", "off", "false", "")
+
+
+def _open_confirms(call):
+    """电话里记下的事，挑出没把握的、要动到别人的，排一条回执短信。"""
+    if not _confirm_on():
+        return
+    for t in getattr(call, "new_tasks", []) or []:
+        try:
+            if not str(t.get("text") or "").strip():
+                continue
+            num = identity.digits_of(str(t.get("requester") or t.get("to") or ""))
+            if not num:
+                continue
+            if num in BOT_EXTS:
+                continue                      # 同事交代的事不用回执，它自己会记
+            rec = confirm.open_rec(CONFIRM_DB, num, t.get("id"), t.get("text"),
+                                   "low", voice=VOICE_NAME)
+            if not rec:
+                continue
+            log("回执待发 %s -> %s：%s" % (rec.get("cid"), num, str(t.get("text"))[:24]))
+        except Exception as e:
+            log("开回执出错：", e)
+
+
+def _confirm_tick():
+    """发底稿（免打扰里攒着）、到期默认生效。巡检线程每轮调一次。"""
+    if not _confirm_on():
+        return
+    qend = quiet_end()
+    events = confirm.tick(CONFIRM_DB, _deliver_sms, now=time.time(),
+                          quiet=bool(qend),
+                          quiet_until=qend.timestamp() if qend else None)
+    for ev in events:
+        rec = ev.get("rec") or {}
+        if ev.get("type") == "sent":
+            log("回执已发 %s -> %s" % (rec.get("cid"), rec.get("person")))
+        elif ev.get("type") == "defaulted":
+            tid = rec.get("task_id")
+            if tid:
+                mark_task(tid, confirm="default", confirmed_at=store.now_str())
+            log("回执 %s 没回音，默认按这个办" % rec.get("cid"))
+
+
+def _confirm_reply(num, body):
+    """这条短信是不是在回某条底稿。是就处理掉，别再交给闲聊模型。"""
+    if not _confirm_on():
+        return False
+    res = confirm.handle_reply(CONFIRM_DB, num, body)
+    if not res:
+        return False
+    kind, reply, upd = res
+    if upd and upd.get("task_id"):
+        fields = dict(upd.get("fields") or {})
+        fields["await_confirm"] = False
+        mark_task(upd["task_id"], **fields)
+    if reply:
+        code, _ = sipmsg.send_text(num, reply)
+        smsstore.add(SMS_DB, EXT, "out", peer=num, ctype="text/plain",
+                     body=reply, status=code or "")
+        log("回执回信 %s（%s）：%s -> %s" % (num, kind, reply[:30], code or "无响应"))
+    return True
+
+
+def _defer(tid, minutes=None, end=None):
+    """挪到窗口外，别每 60 秒重试一次。"""
+    if end is None:
+        end = now_cn() + datetime.timedelta(minutes=minutes or 30)
+    mark_task(tid, deferred_until=fmt_due(end))
+    _task_seen.discard(tid)
+    log("待办 %s 挪到 %s" % (tid, fmt_due(end)))
+
+
+def _task_tick():
+    now = time.time()
+    cand = []
+    for t in tasks_all():
+        if t.get("status") != "pending":
+            continue
+        if str(t.get("source", "")) not in ("call", "skill", "sms", "learn"):
+            continue
+        if t.get("due_at") and ts_of(t.get("due_at")) > now:
+            continue                      # 还没到点，别提前炸
+        if t.get("deferred_until") and ts_of(t.get("deferred_until")) > now:
+            continue                      # 已经挪到窗外了，等那个点
+        cand.append(t)
+    if not cand:
+        return
+    cand.sort(key=lambda x: str(x.get("due_at") or x.get("at", "")))
+    t = cand[0]
+    tid = t.get("id")
+    if not tid or tid in _task_seen:
+        return
+    _task_seen.add(tid)
+
+    text = str(t.get("text", ""))
+    num = identity.digits_of(str(t.get("to") or "")) or "1001"
+    src = str(t.get("source", ""))
+    channel = str(t.get("channel") or ("call" if src in ("call", "skill", "learn") else "sms"))
+
+    if src == "learn":
+        _do_learn(t, text, num)
+        return
+
+    say = str(t.get("say") or "")
+    if not say and " —— " in text:
+        # 电话里已经查好、只是没来得及念完的，别重复查一遍
+        say = text.split(" —— ", 1)[1].strip()
+    if not say:
+        try:
+            s = skills.match(text)
+            if s:
+                out = s.run(text, on_async=None, pid=identity.resolve(num)[0]) or {}
+                say = (out.get("text") or "").strip()
+        except Exception as e:
+            log("待办查技能出错：", e)
+    if not say:
+        # 到点兑现时先说清这是哪一类事：约好的回电不是查询，别拿"查不了"顶它。
+        # 这句话也归模型写（2026-12-06：以前一律"这个我查不了"，两通电话听起来
+        # 一模一样，主人以为是复读机）。
+        if src in ("skill", "learn"):
+            mark_task(tid, needs_agent=True, agent_marked_at=store.now_str())
+            say = "这个我查不了，我这儿没这个本事，得您自己看一眼。"
+        else:
+            say = _due_line(text)
+
+    # 免打扰只拦「系统主动」的通知（回电、汇报、没约过的推送）。
+    # 用户自己约的点，说明他醒着，守时兑现，不挪。
+    if in_quiet() and not t.get("due_at"):
+        _defer(tid, end=quiet_end())
+        return
+
+    # 文字来的事：发短信，别打扰
+    if channel == "sms":
+        if _deliver_sms(num, _reminder_text(say, t)):
+            done_task(tid, "已发短信：%s" % say[:60])
+        else:
+            _defer(tid, minutes=10)
+        return
+
+    # 电话来的事：打；打不成就补一条短信，别让它悄悄消失
+    code, body = _self_post("/notify", {"to": num, "text": say[:200],
+                                        "priority": "normal",
+                                        "ref": "task-%s" % tid})
+    if code == 202:
+        done_task(tid, "已回电：%s" % say[:60])
+        log("待办 %s 已自办，回电 %s" % (tid, num))
+        return
+    if code == 409:
+        _defer(tid, end=quiet_end(), minutes=30)
+        return
+    log("待办 %s 回电失败 %s %s，改发短信" % (tid, code, body))
+    fb = _source_note(t) + "刚才想打电话跟你说，没通，先发这儿：%s" % say[:100]
+    if _deliver_sms(num, fb):
+        done_task(tid, "电话未通，已降级短信：%s" % say[:50])
+    else:
+        _defer(tid, minutes=10)
+
+
+def _repair_tick():
+    """停用待修的技能：每半小时自己复验一次，连着两次过就自动上岗。
+    停用不是判死，是让它自己养好再回来。"""
+    d = store.ensure("skills") or ""
+    if not d:
+        return
+    for n in sorted(os.listdir(d)):
+        if not n.endswith(".json"):
+            continue
+        p = os.path.join(d, n)
+        try:
+            cfg = json.load(open(p, encoding="utf-8"))
+        except Exception:
+            continue
+        if cfg.get("enabled", True) or not cfg.get("_repair"):
+            continue
+        okn = int((cfg.get("_repair") or {}).get("pass", 0))
+        why, rendered = [], ""
+        try:
+            why, rendered = learn.check(cfg, cfg.get("url"))
+        except Exception as e:
+            why = [str(e)]
+        if why:
+            cfg["_repair"]["pass"] = 0
+            cfg["_repair"]["last"] = "；".join(why)[:80]
+        else:
+            okn += 1
+            cfg["_repair"]["pass"] = okn
+            cfg["_repair"]["last"] = str(rendered)[:60]
+            if okn >= 2:
+                cfg["enabled"] = True
+                cfg.pop("_repair", None)
+                cfg["recovered_at"] = store.now_str()
+                log("技能 %s 复验两次通过，自动恢复上岗" % n[:-5])
+        try:
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            log("复验写回失败：", e)
+
+
+def _repair_loop():
+    time.sleep(120)
+    while True:
+        try:
+            _repair_tick()
+        except Exception as e:
+            log("复验循环出错：", e)
+        time.sleep(1800)          # 半小时一次
+
+
+def _task_watch_loop():
+    time.sleep(20)          # 等 HTTP 口起来，头一轮别打空
+    while True:
+        try:
+            _task_tick()
+        except Exception as e:
+            log("待办巡检出错：", e)
+        # 兜一层：已断开的通话不能一直占着"忙"位
+        try:
+            for k, c in list(BOT.calls.items()):
+                try:
+                    if c.getInfo().state == pj.PJSIP_INV_STATE_DISCONNECTED:
+                        BOT.calls.pop(k, None)
+                        log("清掉已断开的通话 %s" % k)
+                        continue
+                except Exception:
+                    pass
+                # 408/单边断线这类，本机可能永远收不到 DISCONNECTED，
+                # 通话对象就一直挂在 BOT.calls 上，/status 永远 busy、也拨不出去。
+                # 按创建时间兜底：超 CAP 秒还没收尾，强制挂断并清位。
+                try:
+                    CAP = float(os.environ.get("SIP_CALL_HARD_MAX", "900"))
+                    age = time.time() - getattr(c, "created_at", time.time())
+                    if age > CAP:
+                        log("通话 %0.0f 秒未收尾，强制收线清位" % age)
+                        try:
+                            c.hangup(pj.CallOpParam())
+                        except Exception:
+                            pass
+                        BOT.calls.pop(k, None)
+                except Exception as e:
+                    log("强制清位出错：", e)
+        except Exception as e:
+            log("清通话出错：", e)
+        try:
+            _confirm_tick()
+        except Exception as e:
+            log("回执巡检出错：", e)
+        try:
+            for _num, _text in share.check_stale():
+                code, _ = sipmsg.send_text(_num, _text)
+                log("补片提醒 %s：%s -> %s" % (_num, _text[:24], code or "无响应"))
+        except Exception as e:
+            log("补片提醒出错：", e)
+        time.sleep(TASK_TICK)
+
+
+BOT = Bot()
+
+_http_threads = set()
+
+
+def _selftest_sms(peer, text):
+    """自测：把 peer 当成人，给本机投一条字，走完整链路——
+    落流水 → 认提醒/事实 → 生成回复 → 真发回去。
+    只在带 api_key 的调用里触发；对方是机器人，收到只留痕不回，不会成环。"""
+    ensure_pjsua_thread()
+    try:
+        log("自测注入：%s 说「%s」" % (peer, text[:40]))
+        _remember(peer, text, "sms")
+        reply = sms_answer_text(peer, text)
+        if not reply:
+            log("自测：这条被限流，没有回复")
+            return
+        sipmsg.send_text(peer, reply)
+        smsstore.add(SMS_DB, EXT, "out", peer=peer, ctype="text/plain", body=reply)
+        _remember(peer, reply, "sms", direction="out")
+        log("自测回复 -> %s：%s" % (peer, reply[:60]))
+    except Exception as e:
+        log("自测出错：", e)
+
+
+def ensure_pjsua_thread():
+    """pjsua 只允许它认识的线程调它的接口，HTTP 线程要先登记，否则会卡死。"""
+    tid = threading.get_ident()
+    if tid in _http_threads:
+        return
+    try:
+        BOT.ep.libRegisterThread("http")
+    except Exception:
+        pass
+    _http_threads.add(tid)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _json(self, code, obj):
+        self._send(code, json.dumps(obj, ensure_ascii=False),
+                   "application/json; charset=utf-8")
+
+    def _ok(self, data, code=200):
+        self._json(code, {"ok": True, "data": data})
+
+    def _err(self, code, c, msg):
+        self._json(code, {"ok": False, "error": {"code": c, "message": msg}})
+
+    def _key_ok(self):
+        """写接口的凭据。没配 ROBOT_API_KEY 就不校验，老部署不受影响。"""
+        want = (os.environ.get("ROBOT_API_KEY", "") or "").strip()
+        if not want:
+            # 环境变量没配就看数据目录里的 api_key（一行，权限 600），
+            # 这样换 key 只要改文件重启，不必重建容器
+            try:
+                with open(store.path("api_key"), encoding="utf-8") as f:
+                    want = f.read().strip()
+            except Exception:
+                want = ""
+        if not want:
+            return True
+        h = self.headers.get("Authorization", "") or ""
+        tok = h[7:].strip() if h[:7].lower() == "bearer " else ""
+        return bool(tok) and secrets.compare_digest(tok, want)
+
+    def _send(self, code, body, ctype="text/plain; charset=utf-8"):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        ensure_pjsua_thread()
+        if self.path.startswith("/docs"):
+            # 文档跟服务一起发：谁拿到地址都能先看看这里面有什么
+            self._send(200, d_apidoc.page("%s（%s）" % (VOICE_NAME, EXT),
+                                          "http://%s" % (self.headers.get("Host") or "")),
+                       "text/html; charset=utf-8")
+        elif self.path.startswith("/openapi.json"):
+            self._send(200, json.dumps(d_apidoc.openapi(), ensure_ascii=False),
+                       "application/json; charset=utf-8")
+        elif self.path.startswith("/hooks"):
+            if not self._key_ok():
+                self._err(401, "invalid_key", "凭据无效")
+                return
+            self._ok(d_hooks.listing())
+        elif self.path.startswith("/health"):
+            self._send(200, "ok")
+        elif self.path.startswith("/status"):
+            info = BOT.acc.getInfo() if BOT.acc else None
+            self._send(200, json.dumps({
+                "voice": VOICE_NAME,
+                "ext": EXT,
+                "registered": bool(info and info.regIsActive),
+                "reg_status": info.regStatusText if info else "n/a",
+                "calls": len(BOT.calls),
+                "tasks_pending": len([t for t in tasks_all() if t.get("status") == "pending"]),
+                "state": "busy" if BOT.calls else "idle",
+                "queue": BOT.jobs.qsize(),
+                "queue_max": 3,
+                "last_call_at": int(BOT.last_call_at or 0),
+            }, ensure_ascii=False), "application/json; charset=utf-8")
+        elif self.path.startswith("/tasks"):
+            self._send(200, json.dumps(tasks_all(), ensure_ascii=False),
+                       "application/json; charset=utf-8")
+        elif self.path.startswith("/confirmations"):
+            self._send(200, json.dumps(confirm.pending_for(CONFIRM_DB),
+                                       ensure_ascii=False),
+                       "application/json; charset=utf-8")
+        elif self.path.startswith("/sms"):
+            qs = {}
+            if "?" in self.path:
+                for kv in self.path.split("?", 1)[1].split("&"):
+                    k, _, v = kv.partition("=")
+                    qs[k] = urllib.parse.unquote(v)
+            try:
+                lim = max(1, min(500, int(qs.get("limit") or 50)))
+            except Exception:
+                lim = 50
+            rows = smsstore.thread(SMS_DB, peer=qs.get("peer") or None, ext=EXT, limit=lim)
+            self._send(200, json.dumps({"ext": EXT, "count": len(rows), "messages": rows},
+                                       ensure_ascii=False), "application/json; charset=utf-8")
+        elif self.path.startswith("/persons"):
+            self._send(200, json.dumps({
+                "numbers": identity.load_numbers(),
+                "persons": identity.load_persons(),
+            }, ensure_ascii=False), "application/json; charset=utf-8")
+        elif self.path.startswith("/profile"):
+            pid = ""
+            if "?" in self.path:
+                for kv in self.path.split("?", 1)[1].split("&"):
+                    k, _, v = kv.partition("=")
+                    if k == "id":
+                        pid = urllib.parse.unquote(v)
+            if not pid:
+                self._send(400, "需要 ?id=<person_id>")
+                return
+            self._send(200, json.dumps({
+                "person": identity.get_person(pid),
+                "profile": identity.profile(pid),
+                "auth": {k: d_auth.has_code(pid, k) for k in ("query", "execute")},
+            }, ensure_ascii=False), "application/json; charset=utf-8")
+        elif self.path.startswith("/tickets"):
+            d = store.path("tickets")
+            out = []
+            try:
+                for n in sorted(os.listdir(d)):
+                    if n.endswith(".json") and n != "index.jsonl":
+                        out.append(store.read_json("tickets/%s" % n, {}))
+            except Exception:
+                pass
+            self._send(200, json.dumps(out, ensure_ascii=False),
+                       "application/json; charset=utf-8")
+        elif self.path.startswith("/receipts"):
+            self._send(200, json.dumps(store.read_jsonl("receipts.jsonl", 100), ensure_ascii=False),
+                       "application/json; charset=utf-8")
+        elif self.path.startswith("/approvals"):
+            self._send(200, json.dumps(org.pending(), ensure_ascii=False),
+                       "application/json; charset=utf-8")
+        elif self.path.startswith("/jobs"):
+            if not self._key_ok():
+                self._err(401, "invalid_key", "凭据无效")
+                return
+            qs = {}
+            if "?" in self.path:
+                for kv in self.path.split("?", 1)[1].split("&"):
+                    k, _, v = kv.partition("=")
+                    qs[k] = urllib.parse.unquote(v)
+            parts = self.path.split("?", 1)[0].strip("/").split("/")
+            if len(parts) >= 2 and parts[1]:
+                jid = parts[1]
+                j = jobstore.get(jid)
+                if not j:
+                    self._err(404, "job_not_found", "没有这个任务")
+                    return
+                if len(parts) >= 3 and parts[2] == "audio":
+                    fp = store.path("jobs", "%s.wav" % jid)
+                    try:
+                        with open(fp, "rb") as f:
+                            body = f.read()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "audio/wav")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    except Exception:
+                        self._err(404, "audio_not_found", "录音不在了")
+                    return
+                self._ok(jobstore.public(j))
+                return
+            self._ok(jobstore.list_jobs(state=qs.get("state") or None,
+                                        limit=qs.get("limit") or 20,
+                                        offset=qs.get("offset") or 0))
+        elif self.path.startswith("/inbox"):
+            rows = []
+            try:
+                with open(store_path("inbox.jsonl"), encoding="utf-8") as f:
+                    rows = [json.loads(x) for x in f if x.strip()]
+            except FileNotFoundError:
+                pass
+            self._send(200, json.dumps(rows[-100:], ensure_ascii=False),
+                       "application/json; charset=utf-8")
+        else:
+            self._send(404, "not found")
+
+    def do_POST(self):
+        ensure_pjsua_thread()
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n) if n else b""
+        if self.path.startswith("/hooks"):
+            if not self._key_ok():
+                self._err(401, "invalid_key", "凭据无效")
+                return
+            try:
+                d = json.loads(raw.decode() or "{}")
+            except Exception:
+                self._err(400, "bad_request", "JSON 解析失败")
+                return
+            if self.path.startswith("/hooks/remove"):
+                r = d_hooks.remove(str(d.get("id") or ""))
+            else:
+                r = d_hooks.add(d.get("url"), d.get("events"), d.get("note"))
+            self._send(200 if r.get("ok") else 400,
+                       json.dumps({"ok": bool(r.get("ok")), **r},
+                                  ensure_ascii=False), "application/json; charset=utf-8")
+            return
+        if self.path.startswith("/selftest/sms"):
+            if not self._key_ok():
+                self._err(401, "unauthorized", "需要 api_key")
+                return
+            try:
+                d = json.loads(raw.decode() or "{}")
+            except Exception:
+                d = {}
+            peer = str(d.get("from") or "1005").strip()
+            text = str(d.get("body") or "").strip()
+            if not text:
+                self._err(400, "bad_request", "缺少 body")
+                return
+            threading.Thread(target=_selftest_sms, args=(peer, text),
+                             daemon=True).start()
+            self._ok({"queued": True, "from": peer}, 202)
+            return
+        if self.path.startswith("/tts"):
+            try:
+                text = json.loads(raw.decode()).get("text", "").strip()
+            except Exception:
+                text = ""
+            if not text:
+                self._send(400, "缺少 text")
+                return
+            try:
+                try:
+                    wav = vc.synthesize(text[:500])
+                except Exception as e:
+                    self._send(503, ("tts 不可用：%s" % str(e)[:60]).encode("utf-8"), "text/plain")
+                    return
+                self._send(200, wav, "audio/wav")
+            except Exception as e:
+                self._send(500, "合成失败：%s" % e)
+        elif self.path.startswith("/asr"):
+            if not raw:
+                self._send(400, "缺少音频")
+                return
+            try:
+                self._send(200, vc.transcribe(raw))
+            except Exception as e:
+                self._send(500, "识别失败：%s" % e)
+        elif self.path.startswith("/tasks"):
+            try:
+                d = json.loads(raw.decode() or "{}")
+            except Exception:
+                d = {}
+            if self.path.startswith("/tasks/done"):
+                tid = str(d.get("id", "")).strip()
+                t = done_task(tid, str(d.get("result", "")).strip()) if tid else None
+                if not t:
+                    self._send(404, "没有这个任务：" + tid)
+                else:
+                    self._send(200, json.dumps(t, ensure_ascii=False),
+                               "application/json; charset=utf-8")
+                return
+            text = str(d.get("text", "")).strip()
+            if not text:
+                self._send(400, "缺少 text")
+                return
+            t = add_task(text, source=str(d.get("source", "http")),
+                         extra={"to": str(d.get("to") or "").strip()},
+                         requester=str(d.get("requester") or "").strip())
+            self._send(200, json.dumps(t, ensure_ascii=False), "application/json; charset=utf-8")
+        elif self.path.startswith("/auth/set"):
+            # 改码不走电话，只走后台。码只进哈希。
+            try:
+                d = json.loads(raw.decode() or "{}")
+            except Exception:
+                d = {}
+            pid = str(d.get("person", "")).strip()
+            kind = str(d.get("type", "")).strip()
+            code = str(d.get("code", "")).strip()
+            if not pid or kind not in ("query", "execute") or not code:
+                self._send(400, "需要 person / type(query|execute) / code")
+                return
+            try:
+                d_auth.set_code(pid, kind, code, source="http")
+                self._send(200, json.dumps({"ok": True, "person": pid, "type": kind},
+                                           ensure_ascii=False), "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(400, "设置失败：%s" % e)
+        elif self.path.startswith("/persons"):
+            try:
+                d = json.loads(raw.decode() or "{}")
+            except Exception:
+                d = {}
+            num = identity.digits_of(str(d.get("number", "")))
+            pid = str(d.get("person", "")).strip()
+            if not num or not pid:
+                self._send(400, "需要 number / person")
+                return
+            identity.bind(num, pid)
+            self._send(200, json.dumps(identity.load_numbers().get(num) or {},
+                                       ensure_ascii=False), "application/json; charset=utf-8")
+        elif self.path.startswith("/approvals/approve"):
+            try:
+                d = json.loads(raw.decode() or "{}")
+            except Exception:
+                d = {}
+            aid = str(d.get("id", "")).strip()
+            if not aid:
+                self._send(400, "需要 id")
+                return
+            by = str(d.get("by", "")).strip()
+            if str(d.get("action", "approve")) == "reject":
+                r = org.reject(aid, by, str(d.get("why", "")))
+            else:
+                r = org.approve(aid, by, bool(d.get("code_ok")))
+            self._send(200 if r else 404, json.dumps(r or {"error": "没有这个请示"},
+                                                     ensure_ascii=False),
+                       "application/json; charset=utf-8")
+        elif self.path.startswith("/skills/share"):
+            if not self._key_ok():
+                self._err(401, "invalid_key", "凭据无效")
+                return
+            try:
+                d = json.loads(raw.decode() or "{}")
+            except Exception:
+                self._err(400, "bad_request", "JSON 解析失败")
+                return
+            r = share.send(str(d.get("name", "") or ""), str(d.get("to", "") or ""))
+            self._send(200 if r.get("ok") else 400,
+                       json.dumps(r, ensure_ascii=False),
+                       "application/json; charset=utf-8")
+        elif self.path.startswith("/notify"):
+            if not self._key_ok():
+                self._err(401, "invalid_key", "凭据无效")
+                return
+            try:
+                d = json.loads(raw.decode() or "{}")
+            except Exception:
+                self._err(400, "bad_request", "JSON 解析失败")
+                return
+            if not isinstance(d, dict):
+                self._err(400, "bad_request", "要一个 JSON 对象")
+                return
+            to = identity.digits_of(str(d.get("to", "")))
+            if not to:
+                self._err(422, "bad_target", "to 缺了或者不是号码")
+                return
+            text = str(d.get("text", "")).strip()
+            if not text:
+                self._err(422, "bad_text", "text 缺了")
+                return
+            truncated = len(text) > 200
+            text = text[:200]
+            priority = str(d.get("priority", "normal"))
+            if BOT.jobs.qsize() >= 3:
+                self._err(409, "busy", "队列满了，等这一个打完再发")
+                return
+            _ref = str(d.get("ref", "")).strip()
+            if _ref:
+                # 同一个事再发一遍，原样把上次的结果还回去：不该再打一次，也不该被时机拦
+                old = jobstore.find_by_ref(_ref)
+                if old:
+                    self._ok(jobstore.public(old), 202)
+                    return
+            pid, _why = identity.resolve(to)
+            # 能不能打交给 call_out 自己掂量（免打扰不拦、密度由模型判），
+            # 这里不再用计数表一票否决——2026-12-06 用户要求上限也归 AI。
+            job = jobstore.create(to, text, bool(d.get("collect")), _ref,
+                                  priority, VOICE_NAME, truncated)
+            if job.get("state") != "queued":
+                self._ok(jobstore.public(job), 202)
+                return
+            r = BOT.call_out(to, text, priority, job_id=job["job_id"])
+            if r.get("queued"):
+                jobstore.mark_failed(job["job_id"], "quiet_hours")
+                self._err(409, "quiet_hours", r.get("reason") or "这会儿不该打扰")
+                return
+            jobstore.mark_running(job["job_id"])
+            self._ok(jobstore.public(jobstore.get(job["job_id"])), 202)
+        elif self.path.startswith("/call"):
+            try:
+                d = json.loads(raw.decode())
+                to = str(d.get("to", "")).strip()
+                text = str(d.get("text", "")).strip()
+            except Exception:
+                to, text = "", ""
+            if not to or not text:
+                self._send(400, "需要 to 和 text")
+                return
+            try:
+                r = BOT.call_out(to, text, str(d.get("priority", "normal")))
+                self._send(200, json.dumps(r or {"queued": False}, ensure_ascii=False),
+                           "application/json; charset=utf-8")
+            except Exception as e:
+                self._send(500, "外呼失败：%s" % e)
+        else:
+            self._send(404, "not found")
+
+    def log_message(self, fmt, *args):
+        print("[voice] " + fmt % args, flush=True)
+
+
+def main():
+    # 卡住时给个看现场的入口：docker exec fs-voice kill -USR1 1
+    try:
+        import faulthandler
+        import signal
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
+    except Exception:
+        pass
+    _stale = jobstore.fail_stale()
+    if _stale:
+        log("上次没跑完的任务标为失败：%d 条" % _stale)
+    BOT.start()
+    time.sleep(1)
+    log("HTTP 监听 %d" % HTTP_PORT)
+    try:
+        report("online", {"msg": "%s 上线（%s@%s）" % (VOICE_NAME, EXT, DOMAIN)})
+    except Exception:
+        pass
+    threading.Thread(target=_task_watch_loop, daemon=True).start()
+    threading.Thread(target=_repair_loop, daemon=True).start()
+    ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

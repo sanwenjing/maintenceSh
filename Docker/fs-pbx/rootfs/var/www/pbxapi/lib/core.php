@@ -6,7 +6,7 @@
  */
 declare(strict_types=1);
 
-const PBXAPI_VERSION = '1.2.0';
+const PBXAPI_VERSION = '2.0.1';
 define('PBXAPI_ROOT', dirname(__DIR__));
 define('PBXAPI_DATA', PBXAPI_ROOT . '/data');
 
@@ -38,6 +38,19 @@ function pbx_build(): array
         'fusionpbx_version'  => (string) ($arr['fusionpbx_version']  ?? 'unknown'),
     ];
     return $cache;
+}
+
+/**
+ * 取单个构建字段，缺失时给 'unknown'，不返回 null。
+ *
+ * 为什么不直接 pbx_build()['x']：PHP 8 取不存在的键只留 warning、给 null，
+ * 接口照常回 200 —— 改键名时漏改一处就静默空掉，而且不一定有人发现。
+ * 0.67 就在 /status 和 help 上各空过一次。这里把「缺失」显式化，键名也收在一处。
+ */
+function pbx_version(string $key): string
+{
+    $b = pbx_build();
+    return (isset($b[$key]) && $b[$key] !== '') ? (string) $b[$key] : 'unknown';
 }
 
 /**

@@ -19,7 +19,7 @@ return [
             'desc'    => '不查库。回答三件事：服务在不在、FreeSWITCH 在不在、这个实例是什么版本以及部署是否完整（runtime 里有 NET_ADMIN 与网络模式）。',
             'params'  => [],
             'returns' => ['api_version' => 'string', 'image_version' => 'string', 'image_commit' => 'string', 'image_built_at' => 'string', 'freeswitch_version' => 'string', 'fusionpbx_version' => 'string', 'runtime' => 'object', 'fs_up' => 'bool', 'caller_ip' => 'string'],
-            'example' => ['response' => ['ok' => true, 'caller_ip' => '203.0.113.9', 'data' => ['api_version' => '1.2.1', 'image_version' => '0.67', 'image_commit' => '6796793', 'image_built_at' => '2026-12-06T20:44:53+08:00', 'freeswitch_version' => '1.10.12', 'fusionpbx_version' => '5.6.5', 'fs_up' => true, 'runtime' => ['net' => 'host', 'net_admin' => true]]]],
+            'example' => ['response' => ['ok' => true, 'caller_ip' => '203.0.113.9', 'data' => ['api_version' => '2.0.1', 'image_version' => '0.68', 'image_commit' => '6796793', 'image_built_at' => '2026-12-06T20:44:53+08:00', 'freeswitch_version' => '1.10.12', 'fusionpbx_version' => '5.6.5', 'fs_up' => true, 'runtime' => ['net' => 'host', 'net_admin' => true]]]],
         ],
     ],
     [

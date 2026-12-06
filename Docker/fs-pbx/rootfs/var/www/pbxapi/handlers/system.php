@@ -58,7 +58,5 @@ function sys_status(array $args): void
         'calls'      => $calls,
         'extensions' => $extCount,
         'disk'       => $disk,
-        'version'    => pbx_build()['version'],
-        'build'      => pbx_build()['build'],
     ]);
 }

@@ -1,0 +1,24 @@
+services:
+  mosquittoDocker:
+    image: repo.local.com/mosquitto:0.1
+    container_name: mosquitto
+    restart: unless-stopped
+
+    ports:
+      - "${MQTT_PORT:-1883}:1883"
+      - "${WS_PORT:-9001}:9001"
+      - "${PANEL_PORT:-8080}:8080"
+
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      PANEL_USER: ${PANEL_USER:-admin}
+      # 留空则首次启动随机生成，并打印在 docker logs 里 / 写入 data/admin.secret
+      PANEL_PASS: ${PANEL_PASS:-}
+
+    volumes:
+      - ${DATA_DIR:-./data}:/mosquitto/data
+      - ${LOG_DIR:-./log}:/mosquitto/log
+      # 要上 TLS 就把证书放这里，再按 readme 第 7 节加 listener 配置
+      - ${CERT_DIR:-./certs}:/mosquitto/certs:ro
+
+    # 健康检查写在镜像里，这里不重复声明

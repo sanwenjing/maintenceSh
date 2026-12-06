@@ -10,7 +10,7 @@
 
 services:
   fs-voice:
-    image: repo.local.com/fs-voice:2.11
+    image: repo.local.com/fs-voice:2.12
     container_name: fs-voice
     restart: unless-stopped
     network_mode: host
@@ -23,6 +23,9 @@ services:
       HTTP_PORT: ${HTTP_PORT:-18090}
       # 这个实例的名字，电话里自报家门、任务回传都用它
       VOICE_NAME: ${VOICE_NAME:-小丽}
+      # 机器人自己的分机号：互打不受免打扰限制（那边是机器，不是人）
+      VOICE_ROBOT_EXTS: ${VOICE_ROBOT_EXTS:-1004,1005}
+      VOICE_PEER_URI: ${VOICE_PEER_URI:-1005=sip:1005@127.0.0.1:5076}
       VOICE_DATA_DIR: /opt/voice/data
       # 可选的 webhook：任务/通话事件 POST 过去；留空只落本地文件
       VOICE_REPORT_URL: ${VOICE_REPORT_URL:-}

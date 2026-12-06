@@ -8,7 +8,7 @@
 
 services:
   fs-voice2:
-    image: repo.local.com/fs-voice:2.11
+    image: repo.local.com/fs-voice:2.12
     container_name: fs-voice2
     restart: unless-stopped
     network_mode: host
@@ -19,6 +19,8 @@ services:
     environment:
       HTTP_PORT: ${HTTP_PORT:-18096}
       VOICE_NAME: ${VOICE_NAME:-小明}
+      VOICE_ROBOT_EXTS: ${VOICE_ROBOT_EXTS:-1004,1005}
+      VOICE_PEER_URI: ${VOICE_PEER_URI:-1004=sip:1004@127.0.0.1:5070}
       VOICE_OWNER_NUMBER: ${VOICE_OWNER_NUMBER:-}
       VOICE_OWNER_NAME: ${VOICE_OWNER_NAME:-}
       VOICE_QUERY_CODE: ${VOICE_QUERY_CODE:-}

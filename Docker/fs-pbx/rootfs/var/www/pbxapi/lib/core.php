@@ -28,12 +28,14 @@ function pbx_build(): array
     if (!is_array($arr)) {
         $arr = [];
     }
+    // 键名就是对外字段名，读什么就给什么，中间不再换名。
     $cache = [
-        'version' => (string) ($arr['version'] ?? PBXAPI_VERSION),
-        'build'   => (string) ($arr['build']   ?? 'dev'),
-        'commit'  => (string) ($arr['commit']  ?? 'unknown'),
-        'time'    => (string) ($arr['time']    ?? 'unknown'),
-        'tag'     => (string) ($arr['tag']     ?? 'dev'),
+        'api_version'        => (string) ($arr['api_version']        ?? PBXAPI_VERSION),
+        'image_version'      => (string) ($arr['image_version']      ?? 'dev'),
+        'image_commit'       => (string) ($arr['image_commit']       ?? 'unknown'),
+        'image_built_at'     => (string) ($arr['image_built_at']     ?? 'unknown'),
+        'freeswitch_version' => (string) ($arr['freeswitch_version'] ?? 'unknown'),
+        'fusionpbx_version'  => (string) ($arr['fusionpbx_version']  ?? 'unknown'),
     ];
     return $cache;
 }

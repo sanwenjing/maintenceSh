@@ -175,8 +175,16 @@ COPY rootfs/ /
 # ---- 版本自述文件 ----
 # API 从 /etc/pbx-build.json 读版本，而不是把常量写死在 core.php：
 # 这样镜像里的代码永远等于仓库里的代码，排查时不会出现「这行是谁改的」对不上。
-RUN printf '{"version":"%s","build":"%s","commit":"%s","time":"%s","tag":"%s"}\n' \
-      "$API_VERSION" "$BUILD_ID" "$BUILD_COMMIT" "$BUILD_TIME" "$BUILD_TAG" \
+# 四个版本各归各的，全平铺、都以 _version 结尾：
+#   api_version        接口契约版本，变了调用方要跟着改
+#   image_version      这块代码打出来的镜像号，用来核对线上跑的是哪版
+#   freeswitch_version 底下交换机的版本
+#   fusionpbx_version  面板的版本
+# API 和页面都读这一个文件，不各自算，避免「页面说 0.67、接口说 0.66」。
+ARG FUSIONPBX_VERSION=5.6.5
+RUN FS_VER=$(/usr/bin/freeswitch -version 2>&1 | head -1 | sed -n 's/.*version: \([0-9][0-9.]*\).*/\1/p') \
+ && printf '{"api_version":"%s","image_version":"%s","image_commit":"%s","image_built_at":"%s","freeswitch_version":"%s","fusionpbx_version":"%s"}\n' \
+      "$API_VERSION" "$BUILD_ID" "$BUILD_COMMIT" "$BUILD_TIME" "${FS_VER:-unknown}" "$FUSIONPBX_VERSION" \
       > /etc/pbx-build.json \
  && chmod 644 /etc/pbx-build.json \
  && echo "--- 版本自述 ---" && cat /etc/pbx-build.json

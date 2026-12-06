@@ -310,6 +310,17 @@ $api_base = 'http://' . $host . '/api/v1';
 $st_labels = ['active' => '有效', 'revoked' => '已吊销', 'expired' => '已过期', 'all' => '全部'];
 
 $document['title'] = 'API 令牌';
+
+// 版本和接口同一个来源：/etc/pbx-build.json。页面自己算一套，迟早和 ping 对不上。
+$__build = json_decode((string) @file_get_contents('/etc/pbx-build.json'), true);
+if (!is_array($__build)) {
+	$__build = [];
+}
+$__v_api   = htmlspecialchars((string) ($__build['api_version'] ?? '?'));
+$__v_image = htmlspecialchars((string) ($__build['image_version'] ?? '?'));
+$__v_commit = htmlspecialchars((string) ($__build['image_commit'] ?? ''));
+$__v_fs    = htmlspecialchars((string) ($__build['freeswitch_version'] ?? '?'));
+$__v_fpbx  = htmlspecialchars((string) ($__build['fusionpbx_version'] ?? '?'));
 require_once "resources/header.php";
 ?>
 
@@ -381,7 +392,9 @@ require_once "resources/header.php";
 
 <div class="card tok-card">
 	<div class="card-header">
-		<h3>API 令牌</h3>
+		<h3>API 令牌
+			<span class="hint" style="font-weight:400; font-size:12px; margin-left:8px;">API <?php echo $__v_api; ?> · 镜像 <?php echo $__v_image; ?><?php echo $__v_commit !== '' ? ' (' . $__v_commit . ')' : ''; ?> · FreeSWITCH <?php echo $__v_fs; ?> / FusionPBX <?php echo $__v_fpbx; ?></span>
+		</h3>
 		<span class="hint" style="margin-left:10px;">管外部系统访问本机的钥匙：每个接入方一把，可单独吊销</span>
 	</div>
 	<div class="card-body">

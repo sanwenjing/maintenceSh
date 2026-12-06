@@ -8,12 +8,14 @@ function sys_ping(array $args): void
 {
     $b = pbx_build();
     respond_ok([
-        'version' => $b['version'],   // 契约版本：变了就意味着调用方要改
-        'build'   => $b['build'],     // 这一版构建：用来核对线上跑的是哪个镜像
-        'commit'  => $b['commit'],
-        'time'    => $b['time'],
-        'runtime' => pbx_runtime(),   // 部署自证：有没有 NET_ADMIN、是不是 host 网络
-        'fs_up'   => fs_up(),
+        'api_version'        => $b['api_version'],        // 接口契约版本：变了调用方要改
+        'image_version'      => $b['image_version'],      // 镜像号：核对线上跑的是哪一版
+        'image_commit'       => $b['image_commit'],       // 这块代码的提交
+        'image_built_at'     => $b['image_built_at'],     // 镜像构建时间，不是当前时间
+        'freeswitch_version' => $b['freeswitch_version'], // 交换机
+        'fusionpbx_version'  => $b['fusionpbx_version'],  // 面板
+        'runtime'            => pbx_runtime(),            // 部署自证：NET_ADMIN、host 网络
+        'fs_up'              => fs_up(),
     ]);
 }
 

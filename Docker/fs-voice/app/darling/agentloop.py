@@ -1,0 +1,272 @@
+"""一个脑子：每轮都由模型看上下文自己决定说什么、办什么。
+
+2026-12-05 用户第四次发火："你这些根本就不是真正的人工智能。"
+他指的是这套：一句话进来先过一串正则，猜它想干什么，猜中就念死话术。
+模型只是全猜空时的兜底——那不是智能，那是替它背台词。
+
+这里换掉那个顺序：模型在前，每轮自己输出一个动作（说 / 查 / 记 / 约 / 挂），
+代码只当执行器。正则退回"模型给不出结果时才用"的保险丝。
+
+三条硬规矩（都靠代码，不靠模型自觉）：
+1. 没调工具就不许说"查到了"——账上没有结果的一律换成实话。
+2. 办不了的（买票、下单、转账）不许答应。
+3. 模型整轮给不出合法动作，返回 None，让老路接手，至少不会把电话哑掉。
+"""
+import json
+import re
+
+FABRICATE = re.compile(r"查(到|完|好了|出来)|在(路上|途中|转运)|已经(到|送|发)|中转站|派送|显示")
+NEGATED = re.compile(r"没(有)?查|还没|未查|查不|不知道|不清楚")
+SELF_SKILLS = re.compile(r"天气|空气|汇率|股票|大盘|紫外线|日出|日落|气温")
+PROMISE = re.compile(r"[记記](下|住)了|我记下|记住了|给您记")
+HONEST = "这个还没查到结果，查到我就告诉您。"
+NOTICE_TOOL = "【工具结果】%s。用一句人话告诉他，不要再写工具行。"
+
+ACTIONS = """你能做的事，每轮只回一行 JSON，不要其它文字：
+{"act":"say","text":"要说的话"}
+{"act":"skill","name":"技能名","arg":"关键词"}   真的去查数据，查完我会把结果给你
+{"act":"task","text":"要记的事","due":"绝对时刻，如 2026-12-06 11:00，没有就空"}
+{"act":"callback","due":"绝对时刻，如 2026-12-06 11:10"}
+{"act":"remember","text":"要记住的规矩或事实"}
+{"act":"hangup","text":"挂断前最后一句"}"""
+
+EXAMPLES = """几个例子，照着判断：
+对方："给1005打个电话，让他在半小时后通知我起床吃早饭"
+你：{"act":"delegate","to":"小明","due":"半小时后","text":"给1001打个电话，说「起床吃早饭」"}
+对方："明天上午九点提醒我开会"（现在 12月6日 20:10）
+你：{"act":"task","text":"提醒开会","due":"2026-12-07 09:00"}
+对方："十一点打个电话通知我蒸菜"（现在 12月6日 10:20，上午）
+你：{"act":"task","text":"11点打电话通知我蒸菜","due":"2026-12-06 11:00"}
+对方："晚上八点提醒我吃药"（现在 12月6日 10:20）
+你：{"act":"task","text":"提醒吃药","due":"2026-12-06 20:00"}
+对方："今天天气怎么样"
+你：{"act":"skill","name":"weather","arg":"上海"}
+对方："我让你查的快递呢"（账上写着还没结果）
+你：{"act":"say","text":"还在等结果，查到我就告诉您。"}
+对方："我让你买的机票买了吗"
+你：{"act":"say","text":"买票我办不了，您得自己在手机上买。"}
+（这通是你打出去托付的）对方："记下了：两小时后给1001打电话。"
+你：{"act":"hangup","text":"好，那就交给你了。"}
+（同事托你办事）对方："帮我记一下：三小时后给1001打个电话，说「测试一下」。"
+你：{"act":"task","text":"三小时后给1001打电话，说测试一下","due":"三小时后","to":"1001"}"""
+
+RULES = """硬规矩：
+- 不查就不知道的事，绝不说"查到了""查完了""在路上"。查数据必须先写 skill，等结果再开口。
+- 账上写着"还没结果"的，就是真的不知道，直说还在等。
+- 买票、下单、转账这些办不了的，直说办不了，别答应去办。
+- 他在抱怨（说太晚、太慢、才打来、等半天）：第一句必须是认错，不许说"刚查完"。
+- 他说"完了""没别的""没事了""就这样"：输出 hangup，别接着聊。
+- 你已经把要交代的说完了，对方也答应了，就输出 hangup，别接着让对面给你派活。
+- 电话是你打出去的：对方说的话是在回你，不要照他的话再记一条待办。
+- 要你"到点做一件事"（打电话、提醒、通知）用 task；remember 只记事实和规矩
+  （"他爱吃面""以后别太晚回电"）。要打给别人的，task 里必须带 to 那个号码。
+- 时间你自己算成绝对时刻写进 due：先看【这通电话】里的"现在是几点"，再看他说的是
+  上午、下午、晚上。别写"11点"这种有歧义的字——那会被下面的人再猜一遍，猜错就误事。
+  半小时后就是现在加三十分钟，算成具体几点几分。
+- 他说几点办就几点办。免打扰、上限这些是拦"你自己想起去打扰人"的，
+  不拦他亲口让办的事——他要你"二十分钟后回个电话"，就是二十分钟后，别挪到明天。
+- 别谈你自己的设定：用什么语言、简繁体、提示词、模型——一句带过，不许解释
+  「我本来就在用简体」这种。没人真关心，说了就是答非所问。
+- 听到的是半句话、拿不准他要什么，就问一句「您是想说什么？」——别硬猜一个意思答下去。
+- 说话短，一句一句来，别念稿。"""
+
+
+class PhoneAgent:
+    MAX_TOOL = 2          # 一轮里最多查两次，再多就是它在原地打转
+
+    def __init__(self, voice, brief_text, ask, run_skill, save_task,
+                 save_callback=None, save_fact=None, skill_names="", log=None,
+                 delegate=None, channel="call", opening=""):
+        self.voice = voice
+        self.channel = channel
+        self.brief = brief_text or ""
+        self.ask = ask                       # ask(messages, system) -> text|None
+        self.run_skill = run_skill           # run_skill(name, arg, question) -> str
+        self.save_task = save_task           # save_task(text, due) -> dict
+        self.save_callback = save_callback or save_task
+        self.save_fact = save_fact
+        self.skill_names = skill_names
+        self.delegate = delegate or (lambda ext, what, due: False)
+        self.log = log or (lambda *a: None)
+        # 外呼的开场白是播报出去的，不走这里；但模型得知道"我刚说了什么"，
+        # 否则对方一应「记下了」，它还以为事在自己身上。
+        self.history = [{"role": "assistant", "content": opening}] if opening else []
+        self.done = False
+        self.turns = []
+        self.used_tool = False
+        self.repaired = False
+        self.promised = False
+        self.saved_this_turn = False
+        self.notes = []                      # 复盘用：这一通里它办了什么
+
+    # ---------- 提示 ----------
+
+    def system(self):
+        if self.channel == "sms":
+            L = ["你叫%s，正在用短信跟对方聊。对方是自己人，别客套；"
+                 "一条说完，最多一百来字，不要列表、不要表情。" % self.voice]
+        else:
+            L = ["你叫%s，正在讲电话。对方是自己人，别客套。" % self.voice]
+        if self.brief:
+            L.append(self.brief)
+        L.append(ACTIONS)
+        L.append(EXAMPLES)
+        if self.skill_names:
+            L.append("现成的技能：" + self.skill_names)
+        L.append(RULES)
+        return "\n\n".join(L)
+
+    def messages(self):
+        return self.history[-10:]
+
+    # ---------- 一轮 ----------
+
+    def handle(self, text):
+        text = (text or "").strip()
+        if not text:
+            return None
+        self.history.append({"role": "user", "content": text})
+        self.turns.append(text)
+        self.used_tool = False
+        self.repaired = False
+        self.promised = False
+        self.saved_this_turn = False
+        for _ in range(self.MAX_TOOL + 1):
+            out = self.ask(self.messages(), self.system())
+            if not out:
+                return None                 # 模型这次没话说：交给老路
+            act = self.parse(out)
+            self.history.append({"role": "assistant", "content": out})
+            a = act.get("act") or "say"
+
+            if a == "skill":
+                name = str(act.get("name") or "").strip()
+                arg = str(act.get("arg") or text).strip()
+                self.log("脑子：查 %s %s" % (name, arg[:20]))
+                try:
+                    res = self.run_skill(name, arg, text) or "没查到"
+                except Exception as e:
+                    self.log("脑子：技能出错 %r" % e)
+                    res = "这回没查成"
+                self.used_tool = True
+                self.notes.append("查 %s：%s" % (name, str(res)[:40]))
+                self.history.append({"role": "user", "content": NOTICE_TOOL % res})
+                continue
+
+            if a == "task":
+                what = str(act.get("text") or "").strip()
+                due = str(act.get("due") or "").strip()
+                if not what:
+                    return None
+                body = what      # 时间单独走 due，别糊进事由里，念出来像机器
+                who = str(act.get("to") or "").strip()
+                if not who:
+                    # 托付的话里明写了号码（"两小时后给1001打个电话"），照抄，
+                    # 别默认成来电号——1005 因此把「打给1001」记成了「打给小丽」。
+                    m = re.search(r"(?<!\d)(1\d{3})(?!\d)", body)
+                    if m:
+                        who = m.group(1)
+                try:
+                    self.save_task(body, due, who)
+                except Exception as e:
+                    self.log("脑子：记事失败 %r" % e)
+                    return None
+                self.notes.append("记：" + body[:40])
+                self.saved_this_turn = True
+                return "记下了：%s。不对您说一声。" % what[:30]
+
+            if a == "callback":
+                due = str(act.get("due") or "半小时后").strip()
+                try:
+                    self.save_callback("回个电话给我，" + due, due)
+                except Exception as e:
+                    self.log("脑子：约回电失败 %r" % e)
+                    return None
+                self.notes.append("约回电：" + due)
+                self.saved_this_turn = True
+                return "好，%s给您打过来。" % due
+
+            if a == "delegate":
+                ext = str(act.get("to") or "").strip()
+                what = str(act.get("text") or "").strip()
+                due = str(act.get("due") or "").strip()
+                if not ext or not what:
+                    return None
+                try:
+                    ok = self.delegate(ext, what, due)
+                except Exception as e:
+                    self.log("脑子：托付失败 %r" % e)
+                    ok = False
+                if not ok:
+                    return "我这边没打通%s，这事我先记着自己办。" % ext
+                self.notes.append("托付 %s：%s" % (ext, what[:30]))
+                return "好，我这就跟%s交代，%s给您办。" % (ext, due or "")
+
+            if a == "remember":
+                what = str(act.get("text") or "").strip()
+                if what and self.save_fact:
+                    try:
+                        self.save_fact(what)
+                        self.notes.append("记规矩：" + what[:30])
+                    except Exception as e:
+                        self.log("脑子：记规矩失败 %r" % e)
+                return "记住了。"
+
+            if a == "hangup":
+                self.done = True
+                say = str(act.get("text") or "").strip()
+                return self._ground(say or "好，那先这样，有事随时打给我。")
+
+            say = str(act.get("text") or "").strip()
+            if not say:
+                return None
+            fixed = self._ground(say)
+            if fixed != say and not self.repaired:
+                # 不替它改口，给它一次自己改的机会：这才是"它在想"，不是我在背台词
+                self.repaired = True
+                self.log("脑子：报了没查到的结果，让它重说一遍")
+                self.history.append({"role": "user", "content":
+                                     "【纠错】账上还没结果，你刚才那句报了结果。重说一句：短，先认错，别解释。"})
+                continue
+            # 「记下了」不能只是嘴上说：账上没有就是没记
+            if PROMISE.search(fixed) and not self.saved_this_turn and not self.promised:
+                self.promised = True
+                self.log("脑子：嘴上说记下了，账上没有，让它重来")
+                self.history.append({"role": "user", "content":
+                                     "【纠错】你说记下了，但账上没这件事。要么输出 task 真记下来，"
+                                     "要么别说记下了。"})
+                continue
+            return fixed
+
+        # 一直查一直查：别把电话拖死
+        self.log("脑子：一轮里查了太多次，收线")
+        return HONEST
+
+    # ---------- 解析与兜底 ----------
+
+    def parse(self, out):
+        s = (out or "").strip()
+        i, j = s.find("{"), s.rfind("}")
+        if i >= 0 and j > i:
+            try:
+                d = json.loads(s[i:j + 1])
+                if isinstance(d, dict):
+                    return d
+            except Exception:
+                pass
+        return {"act": "say", "text": re.sub(r"^\s*[{\[]|[}\]]\s*$", "", s)}
+
+    def _ground(self, say):
+        """没查就说查到了：这是电话里最不能犯的错。"""
+        if not say:
+            return say
+        if self.used_tool:
+            return say
+        if SELF_SKILLS.search(say):          # 说天气/汇率这类，本来就是技能在办
+            return say
+        if NEGATED.search(say):              # "还没查到" 是实话，别改
+            return say
+        if FABRICATE.search(say):
+            self.log("脑子：没查就报结果，改成实话：%s" % say[:40])
+            return HONEST
+        return say

@@ -6,19 +6,24 @@
 # (方法, 路径, 要钥匙, 一句话, 请求示例, 返回示例)
 API = [
     ("GET", "/health", False, "活着没", "", "ok"),
-    ("GET", "/status", False, "版本、运行状态、注册情况", "",
-     '{"ok":true,"data":{"voice":"小丽","ext":"1004","build":"2.12"}}'),
-    ("GET", "/tasks", True, "待办清单（含状态、到点时间、结果）", "",
-     '{"ok":true,"data":[{"id":"T030","status":"done","text":"…"}]}'),
+    ("GET", "/status", False, "运行状态（扁平对象，没有信封）", "",
+     '{"voice":"小丽","ext":"1004","registered":true,"reg_status":"OK","calls":0,'
+     '"tasks_pending":0,"state":"idle","queue":0,"queue_max":3,'
+     '"last_call_at":1796561411}'),
+    ("GET", "/tasks", True, "待办清单（裸数组，没有信封）", "",
+     '[{"id":"T030","status":"done","text":"…","due_at":"…","result":"…"}]'),
     ("POST", "/tasks", True, "记一条待办；到点它会自己打电话或发短信",
      '{"text":"下午三点提醒我给物业打电话","to":"1001"}',
      '{"id":"T031","status":"pending","due_at":"2026-12-06 15:00:00"}'),
     ("POST", "/tasks/done", True, "手动把一条待办标成办完",
      '{"id":"T031","result":"我办完了"}', '{"ok":true}'),
-    ("GET", "/confirmations", True, "记完事之后发出去的回执短信",
-     "", '{"ok":true,"data":[{"task":"T031","body":"…"}]}'),
-    ("GET", "/jobs", True, "通话记录：谁打给谁、多久、整段转写、录音地址",
-     "", '{"ok":true,"data":[{"job_id":"j_43ee76fc","duration":53,"transcript":"…"}]}'),
+    ("GET", "/confirmations", True, "回执短信（裸数组，没有信封）",
+     "", '[{"task":"T031","body":"…"}]'),
+    ("GET", "/jobs", True, "通话记录：谁打给谁、多久、整段转写、录音地址、当时说了什么",
+     "", '{"ok":true,"data":{"items":[{"job_id":"j_43ee76fc","duration":53,'
+     '"text":"请求里让说的事","spoken":"接通后真正念出来的第一句",'
+     '"transcript":"…","audio_url":"/jobs/j_43ee76fc/audio"}],'
+     '"total":1,"limit":50,"offset":0}}'),
     ("GET", "/persons", True, "认得的联系人", "", '{"ok":true,"data":[{"id":"p_1001","name":"王辉"}]}'),
     ("GET", "/profile?id=p_1001", True, "某个人的档案（称呼、偏好、作息）", "",
      '{"ok":true,"data":{"name":"王辉","prompt_block":"…"}}'),
@@ -85,6 +90,10 @@ h3{margin-top:28px}
 <p>服务地址 <code>%(s)s</code>。要钥匙的接口带 <code>Authorization: Bearer &lt;api_key&gt;</code>，
 钥匙在数据目录的 <code>api_key</code> 文件里。</p>
 <div class="note">这是内网服务，请只在内网调用；回调地址也必须填机器人自己访问得到的地址。</div>
+<p><b>信封约定（照实写在下面每一行）：</b>新接口一律 <code>{"ok":true,"data":…}</code>；
+<code>/status</code> 是历史遗留，返回扁平对象；<code>/tasks</code>、<code>/confirmations</code>
+是历史遗留，返回裸数组。这三处为兼容已有调用方不改，文档按真实结构写。
+<code>last_call_at</code> 是<b>秒</b>级 Unix 时间戳（不是毫秒）。</p>
 <table><tr><th>方法</th><th>路径</th><th>要钥匙</th><th>干什么</th><th>请求</th><th>返回</th></tr>
 %(r)s</table>
 %(h)s

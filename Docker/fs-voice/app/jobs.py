@@ -91,6 +91,11 @@ def mark_running(job_id):
     return _patch(job_id, state="running", detail="dialing", started_at=now())
 
 
+def mark_spoken(job_id, spoken):
+    """记住接通后真正念出来的第一句。"""
+    return _patch(job_id, spoken=str(spoken or "")[:400])
+
+
 def mark_talking(job_id):
     return _patch(job_id, state="running", detail="talking")
 
@@ -161,7 +166,11 @@ def fail_stale():
 
 PUBLIC_FIELDS = ("job_id", "state", "detail", "to", "ref", "robot", "collect",
                  "priority", "truncated", "created_at", "started_at", "ended_at",
-                 "duration", "transcript", "audio_url", "reason")
+                 "duration", "transcript", "audio_url", "reason",
+                 # 2026-12-06 调用方要"当时播了什么"：
+                 # text 是请求里让说的事，spoken 是接通后真正念出来的第一句
+                 # （外呼开场由模型现写，两者常常不一样）。
+                 "text", "spoken")
 
 
 def public(j):

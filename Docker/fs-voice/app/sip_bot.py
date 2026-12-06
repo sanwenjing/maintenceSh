@@ -3730,6 +3730,11 @@ class Bot:
                 text = _o
         except Exception as e:
             log("外呼备课失败：", e)
+        try:
+            if job_id:
+                jobstore.mark_spoken(job_id, text)
+        except Exception as e:
+            log("记播报原文失败：", e)
         call = BotCall(_acc, outbound_text=text, job_id=job_id, brief=_b)
         self.calls[id(call)] = call
         log("外呼 %s，播报：%s" % (to, text))

@@ -15,6 +15,13 @@ mkdir -p /run/postgresql /var/lib/postgresql/data /var/cache/fusionpbx \
 chown -R postgres:postgres /run/postgresql /var/lib/postgresql
 chown -R freeswitch:freeswitch /var/log/freeswitch /var/run/freeswitch
 
+# pbxapi 的运行期状态（令牌表、审计、封禁台账）都在 /var/www/pbxapi/data。
+# 这个目录在 compose 里挂成卷：宿主机上的目录可能是 root 建的、属主不对，
+# nginx（uid 101）就写不进令牌，签发直接 502。每次启动校正一次，幂等。
+mkdir -p /var/www/pbxapi/data
+chown -R nginx:nginx /var/www/pbxapi/data
+chmod 0750 /var/www/pbxapi/data
+
 # 管理面板端口：nginx 的 listen 是静态配置，启动时按 FPBX_WEB_PORT 改写。
 # 非法值（空、非数字、超出 1-65535）一律回落到 8060，避免 nginx 起不来。
 WEB_PORT=${FPBX_WEB_PORT:-8060}

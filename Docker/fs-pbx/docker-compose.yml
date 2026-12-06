@@ -7,12 +7,12 @@
 #
 # 说明：
 #   * 用 host 网络：FreeSWITCH 要直接占用 5060 和整段 RTP 端口，做 NAT 又平白加一层。
-#   * 三个挂载点是语音系统的全部身家（数据库、录音、留言），换镜像不换目录。
+#   * 四个挂载点是语音系统的全部身家（数据库、录音、留言、pbxapi 状态），换镜像不换目录。
 #   * 环境变量都有默认值，要改就在同目录放一个 .env，或者直接改下面。
 
 services:
   fs-pbx:
-    image: repo.local.com/fs-pbx:0.62
+    image: repo.local.com/fs-pbx:0.69
     container_name: fs-pbx
     restart: unless-stopped
     network_mode: host
@@ -70,6 +70,9 @@ services:
       - ${FPBX_DATA_DIR:-/srv/fs-pbx}/pg:/var/lib/postgresql
       - ${FPBX_DATA_DIR:-/srv/fs-pbx}/recordings:/var/lib/freeswitch/recordings
       - ${FPBX_DATA_DIR:-/srv/fs-pbx}/storage:/var/lib/freeswitch/storage
+      # pbxapi 的运行期状态：令牌表、审计日志、封禁台账。
+      # 不挂这里，换镜像就等于把已签发的令牌全清空（每版都要重签一次）。
+      - ${FPBX_DATA_DIR:-/srv/fs-pbx}/pbxapi:/var/www/pbxapi/data
 
     # 健康检查镜像里自带（fs_cli status + 面板探活），不用在这里重复写
 

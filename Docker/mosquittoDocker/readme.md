@@ -19,6 +19,7 @@
 | 项 | 值 |
 |---|---|
 | 镜像 | `repo.local.com/mosquitto:0.1`（附 `0.1-4b0c3e4-dirty`） |
+| 阿里云 | `registry.cn-hangzhou.aliyuncs.com/sanwenjing/mosquitto:0.1`（同 digest `sha256:1ced1a40…`） |
 | 容器名 | `mosquitto` |
 | 目录 | `/root/git/maintenceSh/Docker/mosquittoDocker/` |
 | 容器内端口 | 1883 MQTT / 9001 WebSocket / 8080 面板 |

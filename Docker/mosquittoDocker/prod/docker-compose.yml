@@ -1,0 +1,24 @@
+version: '3.2'
+
+# 生产 MQTT，替代原 emqttd 2.3.6（容器 emqttd，镜像 repo.local.com/emqttd:2.3.6）
+# 端口对齐老 broker，客户端不用改：
+#   1883  MQTT
+#   8083  MQTT over WebSocket（容器内 9001，原 EMQ 也开在 8083）
+#   18083 管理面板（容器内 8080，沿用原 EMQ Dashboard 的端口）
+services:
+  mosquitto:
+    image: repo.local.com/mosquitto:0.1
+    container_name: mosquitto
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      PANEL_USER: ${PANEL_USER:-admin}
+      PANEL_PASS: ${PANEL_PASS}
+    ports:
+      - "${MQTT_PORT}:1883"
+      - "${WS_PORT}:9001"
+      - "${PANEL_PORT}:8080"
+    volumes:
+      - ./data:/mosquitto/data
+      - ./log:/mosquitto/log
+      - ./certs:/mosquitto/certs:ro

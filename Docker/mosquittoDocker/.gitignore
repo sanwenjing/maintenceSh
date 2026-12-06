@@ -1,0 +1,14 @@
+# 运行数据，绝不入库
+data/
+log/
+certs/*
+!certs/.gitkeep
+
+# 生产部署的本机配置（含 PANEL_PASS）
+prod/.env
+prod/*.local
+
+# 兜底
+*.db
+*.secret
+*.sqlite3

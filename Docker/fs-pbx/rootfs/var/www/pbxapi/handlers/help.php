@@ -23,8 +23,9 @@ function doc_type_to_openapi(string $t): string
 function doc_capabilities(): array
 {
     return [
-        'version'     => pbx_build()['version'],
-        'api_version' => 'v1',
+        'api_version'   => pbx_version('api_version'),
+        'path_version'  => 'v1',
+        'image_version' => pbx_version('image_version'),
         'features'    => [
             'recording'       => true,
             'extensions'      => true,
@@ -117,7 +118,7 @@ function doc_openapi(array $args): void
         'info'       => [
             'title'       => 'PBX 管理接口',
             'description' => 'FreeSWITCH 管理接口。PBX 只执行，判断与界面在 Host 侧。',
-            'version'     => pbx_build()['version'],
+            'version'     => pbx_version('api_version'),
         ],
         'servers'    => [['url' => '/']],
         'components' => [
@@ -178,7 +179,7 @@ function doc_help(array $args): void
 
     $html = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
         . '<meta name="viewport" content="width=device-width,initial-scale=1">'
-        . '<title>PBX 接口 ' . $e(pbx_build()['version']) . '</title><style>'
+        . '<title>PBX 接口 ' . $e(pbx_version('api_version')) . '</title><style>'
         . 'body{font:14px/1.6 -apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,"PingFang SC","Microsoft YaHei",sans-serif;'
         . 'margin:0;padding:28px;color:#1f2937;background:#f8fafc}'
         . 'h1{font-size:20px;margin:0 0 6px}h2{font-size:15px;margin:26px 0 10px}'
@@ -197,8 +198,8 @@ function doc_help(array $args): void
         . '</style></head><body>';
 
     $html .= '<h1>PBX 管理接口</h1>';
-    $html .= '<div class="sub">版本 ' . $e(pbx_build()['version'])
-                . ' · 构建 ' . $e(pbx_build()['build']) . ' · 接口 ' . count($routes) . ' 个'
+    $html .= '<div class="sub">版本 ' . $e(pbx_version('api_version'))
+                . ' · 镜像 ' . $e(pbx_version('image_version')) . ' · 端点 ' . count($routes) . ' 个'
         . ($detailed ? '' : ' · 未认证，仅显示概览') . '</div>';
 
     $html .= '<h2>接口</h2><table><thead><tr><th style="width:70px">方法</th>'

@@ -5,15 +5,24 @@ services:
     image: repo.local.com/alpine-frp-server:0.69.1
     container_name: frps
     restart: unless-stopped
-    ports:
-      - "7000:7000"
-      # dashboard 只绑回环，故意不发布。要本机看，临时加这一行：
-      # - "127.0.0.1:7500:7500"
+    # 用 host 网络：端口池是 16000-16019 这种区间，一段一段映射太脆；
+    # 绑 0.0.0.0 的只有 bindPort 与端口池，dashboard 另绑回环。
+    network_mode: host
     environment:
-      FRP_BIND_PORT: "7000"
-      FRP_DASHBOARD_PORT: "7500"
-      FRP_LOG_LEVEL: "info"
-      FRP_TLS_FORCE: "false"
+      # 中心（不填就是纯服务端）
+      FRPS_API_URL: "${FRPS_API_URL:-}"
+      FRPS_API_KEY: "${FRPS_API_KEY:-}"
+      FRPS_NAME: "${FRPS_NAME:-主站}"
+      FRPS_HEARTBEAT: "${FRPS_HEARTBEAT:-60}"
+      # 客户端鉴权与端口池（仅首份配置；之后以中心下发为准）
+      FRP_TOKEN: "${FRP_TOKEN:-}"
+      FRP_BIND_PORT: "${FRP_BIND_PORT:-7000}"
+      FRP_DASHBOARD_PORT: "${FRP_DASHBOARD_PORT:-7500}"
+      FRP_DASH_USER: "${FRP_DASH_USER:-}"
+      FRP_DASH_PASS: "${FRP_DASH_PASS:-}"
+      FRP_ALLOW_PORTS: "${FRP_ALLOW_PORTS:-}"
+      FRP_TLS_FORCE: "${FRP_TLS_FORCE:-false}"
+      FRP_LOG_LEVEL: "${FRP_LOG_LEVEL:-info}"
       TZ: "Asia/Shanghai"
     volumes:
       - ${DATA_DIR:-/srv/frps}:/data

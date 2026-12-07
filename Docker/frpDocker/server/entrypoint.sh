@@ -1,5 +1,6 @@
 #!/bin/sh
-# frps 启动器：env 只覆盖最常变的几个值，其余以 /data/frps.toml 为准
+# frps 启动器：把 token 与首份配置准备好，然后把 stage 交给 frps-agent。
+# 看住 frps、心跳、按中心下发改配置，都由 agent 负责。
 set -eu
 
 # 交互调试用：docker run --rm -it <image> sh
@@ -11,38 +12,44 @@ BIND_PORT="${FRP_BIND_PORT:-7000}"
 DASH_PORT="${FRP_DASHBOARD_PORT:-7500}"
 LOG_LEVEL="${FRP_LOG_LEVEL:-info}"
 TLS_FORCE="${FRP_TLS_FORCE:-false}"
+DASH_USER="${FRP_DASH_USER:-}"
+DASH_PASS="${FRP_DASH_PASS:-}"
+ALLOW_PORTS="${FRP_ALLOW_PORTS:-}"
 CONF=/data/frps.toml
 
 mkdir -p /data/logs
 
-# token 落在文件里，配置中不出现明文（auth.tokenSource = file）
 if [ -n "${FRP_TOKEN:-}" ] && [ ! -s /data/token ]; then
   printf '%s' "$FRP_TOKEN" > /data/token
   chmod 600 /data/token
   echo "[i] 已把 FRP_TOKEN 写入 /data/token"
 fi
-if [ ! -s /data/token ]; then
-  echo "[x] 没有 token：给环境变量 FRP_TOKEN，或在 /data/token 放一份" >&2
-  exit 1
-fi
 
-# 首次启动生成配置；之后 /data/frps.toml 存在就一律以它为准（中心下发的）
 if [ ! -f "$CONF" ]; then
   sed -e "s|__BIND_PORT__|${BIND_PORT}|g" \
       -e "s|__DASH_PORT__|${DASH_PORT}|g" \
+      -e "s|__DASH_USER__|${DASH_USER}|g" \
+      -e "s|__DASH_PASS__|${DASH_PASS}|g" \
       -e "s|__LOG_LEVEL__|${LOG_LEVEL}|g" \
       -e "s|__TLS_FORCE__|${TLS_FORCE}|g" \
       /etc/frp/frps.toml > "${CONF}.tmp"
+  if [ -n "$ALLOW_PORTS" ]; then
+    START="${ALLOW_PORTS%%-*}"
+    END="${ALLOW_PORTS##*-}"
+    printf '\nallowPorts = [{ start = %s, end = %s }]\n' "$START" "$END" >> "${CONF}.tmp"
+  fi
   mv "${CONF}.tmp" "$CONF"
   echo "[i] 首次启动，已生成 $CONF"
 else
   echo "[i] 使用已有 $CONF"
 fi
 
+# token 要么在文件里，要么内联在配置里；两处都没有才算错
+if [ ! -s /data/token ] && ! grep -qE '^auth\.token[[:space:]]*=' "$CONF"; then
+  echo "[x] 没有 token：给 FRP_TOKEN、放 /data/token，或在配置里写 auth.token" >&2
+  exit 1
+fi
+
 echo "[i] $(frps --version 2>&1 | head -1) bind=${BIND_PORT} dashboard=127.0.0.1:${DASH_PORT} tls_force=${TLS_FORCE}"
 
-# frp 只能择一输出，这里落文件；再用 tail -F 镜像一份到 stdout，
-# 让 docker logs 照常可用（轮转后 -F 会按文件名重新跟）
-touch /data/logs/frps.log
-tail -F /data/logs/frps.log 2>/dev/null &
-exec frps -c "$CONF"
+exec /usr/local/bin/frps-agent

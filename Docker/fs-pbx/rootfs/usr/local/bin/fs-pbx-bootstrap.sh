@@ -26,6 +26,21 @@ MARKER=/var/lib/postgresql/data/.fs-pbx-initialized
 
 say() { echo "[bootstrap] $*"; }
 
+# 挂载目录属主修正：compose 里的 fsdb / logs 目录由 docker 在宿主机上新建，
+# 属主是 root:root；而 FreeSWITCH 以 freeswitch 用户运行，写不进去。
+# 不修的症状是：注册数恒 0（sofia 存不了 sqlite）、日志文件 0 字节、
+# 于是「分机能拨出去、却谁也打不进来」。必须在 postgres 和 FS 起来之前修。
+FS_UID=$(id -u freeswitch 2>/dev/null || echo "")
+FS_GID=$(id -g freeswitch 2>/dev/null || echo "")
+if [ -n "$FS_UID" ]; then
+  for d in /var/lib/freeswitch/db /var/log/freeswitch; do
+    [ -d "$d" ] && chown -R "$FS_UID:$FS_GID" "$d" 2>/dev/null || true
+  done
+  for d in /var/lib/freeswitch /var/lib/freeswitch/recordings /var/lib/freeswitch/storage; do
+    [ -d "$d" ] && chown "$FS_UID:$FS_GID" "$d" 2>/dev/null || true
+  done
+fi
+
 say "等待 postgres ..."
 i=0
 until pg_isready -h "$DB_HOST" -q; do

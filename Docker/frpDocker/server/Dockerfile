@@ -1,7 +1,26 @@
-# frps —— 只有转发和观测，不带业务逻辑
+# frps —— 转发 + 上报 agent，不带业务逻辑
 #
-# 体积策略：底座 8.4MB + frps 静态二进制 ~15MB + tzdata ~3.3MB，目标 25MB 以内。
-# 不装 curl / vim / tcpdump，busybox 的 wget 就够做健康检查。
+# 结构：alpine:v3.23 + frps 二进制 + frps-agent（Go 静态，零第三方依赖）
+# 体积：8.4MB + 20.8MB + ~2MB + tzdata，目标 35MB 以内。
+# 一个入站端口：只有 bindPort；端口池靠 allowPorts 放行，dashboard 绑回环。
+FROM repo.local.com/alpine:v3.23 AS builder
+
+RUN sed -i "s|https://dl-cdn.alpinelinux.org|http://repo.local.com:8080|g" /etc/apk/repositories \
+ && apk add --no-cache go \
+ && rm -rf /var/cache/apk/* /tmp/*
+
+WORKDIR /src
+COPY agent/ /src/
+
+ARG AGENT_VERSION=dev
+# 只用标准库：构建机不通 proxy.golang.org。测试不过就不出镜像。
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet ./... \
+ && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go test ./... \
+ && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
+      -ldflags "-s -w -X main.agentVersion=${AGENT_VERSION}" \
+      -o /out/frps-agent .
+
+
 FROM repo.local.com/alpine:v3.23
 
 ARG FRP_VERSION=0.69.1
@@ -10,7 +29,7 @@ ARG BUILD_COMMIT=unknown
 ARG BUILD_TIME=unknown
 
 LABEL org.opencontainers.image.title="frps" \
-      org.opencontainers.image.description="frp 服务端，配置由环境变量/挂载文件提供，不做业务逻辑" \
+      org.opencontainers.image.description="frp 服务端 + 上报 agent；端口池由 allowPorts 放行，dashboard 只绑回环" \
       org.opencontainers.image.version="${BUILD_ID}" \
       org.opencontainers.image.revision="${BUILD_COMMIT}" \
       org.opencontainers.image.created="${BUILD_TIME}" \
@@ -24,19 +43,21 @@ RUN sed -i "s|https://dl-cdn.alpinelinux.org|http://repo.local.com:8080|g" /etc/
 # --chmod 直接写在 COPY 上：先 COPY 再 RUN chmod 会让 20MB 的二进制
 # 在下一层被整份复制一遍（实测白胖 20.8MB）
 COPY --chmod=0755 frps /usr/local/bin/frps
+COPY --from=builder --chmod=0755 /out/frps-agent /usr/local/bin/frps-agent
 COPY frps.toml /etc/frp/frps.toml
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY --chmod=0755 healthcheck.sh /usr/local/bin/healthcheck.sh
 
 RUN mkdir -p /data/logs \
  && frps --version > /etc/frp-build.txt \
- && printf 'build_id=%s commit=%s time=%s\n' "${BUILD_ID}" "${BUILD_COMMIT}" "${BUILD_TIME}" >> /etc/frp-build.txt
+ && printf 'agent=%s\nbuild_id=%s commit=%s time=%s\n' "${AGENT_VERSION}" "${BUILD_ID}" "${BUILD_COMMIT}" "${BUILD_TIME}" >> /etc/frp-build.txt
 
 ENV TZ=Asia/Shanghai \
     FRP_BIND_PORT=7000 \
     FRP_DASHBOARD_PORT=7500 \
     FRP_LOG_LEVEL=info \
-    FRP_TLS_FORCE=false
+    FRP_TLS_FORCE=false \
+    FRPS_HEARTBEAT=60
 
 # 只开转发端口。7500（dashboard）刻意不 EXPOSE：它只绑回环，出不了容器。
 EXPOSE 7000

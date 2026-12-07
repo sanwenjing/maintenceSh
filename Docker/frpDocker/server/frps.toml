@@ -1,35 +1,26 @@
-# frps 配置模板 —— 启动时由 entrypoint.sh 把 __XXX__ 换成实际值，落 /data/frps.toml
-# 生成之后这个模板就不再参与：改配置请改 /data/frps.toml
+# frps 配置模板 —— 只在"没有 /data/frps.toml"时用一次
+# 之后以 /data/frps.toml 为准：agent 只改 token / allowPorts / tls 三项，其余行原样保留
 
 bindAddr = "0.0.0.0"
 bindPort = __BIND_PORT__
 
 # ---- 认证 ----
-# token 不放这里：从 /data/token 读，配置可以外发、可以给管理端看
+# 默认从 /data/token 读；如果打包端在配置里内联了 auth.token，agent 会把它统一成这种形式
 auth.tokenSource.type = "file"
 auth.tokenSource.file.path = "/data/token"
 
 # ---- 观测面 ----
-# 只绑回环：容器外拿不到 7500，所有对外访问必须另开一层自己的 API
+# 只绑回环：容器外拿不到 7500，dashboard 在公网上不存在
 webServer.addr = "127.0.0.1"
 webServer.port = __DASH_PORT__
-webServer.user = ""
-webServer.password = ""
+webServer.user = "__DASH_USER__"
+webServer.password = "__DASH_PASS__"
 
 # ---- 传输 ----
-# force = true 时只接受走 TLS 的客户端（0.50 起客户端默认就开 TLS）
 transport.tls.force = __TLS_FORCE__
 
 # ---- 日志 ----
-# frp 0.69 只能选一个输出（没有 toConsole 这个字段，写了会启动失败）。
-# 这里写文件：给"按需取日志"的接口读；stdout 由 entrypoint 用 tail -F 镜像出去，
-# 这样 docker logs 也照样看得见。
+# 0.69 只能择一输出（没有 toConsole 字段，写了会启动失败）；agent 负责 tail 到 stdout
 log.to = "/data/logs/frps.log"
 log.level = "__LOG_LEVEL__"
 log.maxDays = 7
-
-# ---- 端口白名单（建议开启，防止客户端乱占端口）----
-# allowPorts = [
-#   { start = 16000, end = 16019 },
-#   { start = 17000, end = 17019 }
-# ]

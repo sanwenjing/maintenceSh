@@ -99,6 +99,7 @@ ins sip_message 885 '<include>
   <extension name="sip_message" continue="false">
     <condition field="destination_number" expression="^(\d{3,10})$">
       <condition field="${sip_req_method}" expression="^MESSAGE$">
+        <action application="lua" data="/usr/local/lua/pbx_sms_log.lua"/>
         <action application="set" data="hangup_after_bridge=true"/>
         <action application="set" data="continue_on_fail=false"/>
         <action application="bridge" data="user/${destination_number}@${domain_name}"/>

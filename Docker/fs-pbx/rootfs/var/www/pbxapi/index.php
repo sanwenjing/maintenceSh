@@ -20,6 +20,7 @@ require __DIR__ . '/lib/util.php';
 require __DIR__ . '/handlers/system.php';
 require __DIR__ . '/handlers/extensions.php';
 require __DIR__ . '/handlers/cdr.php';
+require __DIR__ . '/handlers/sms.php';
 require __DIR__ . '/handlers/security.php';
 require __DIR__ . '/handlers/blocklist.php';
 require __DIR__ . '/handlers/token.php';

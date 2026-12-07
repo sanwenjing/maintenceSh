@@ -63,6 +63,19 @@ def add(path, ext, direction, peer="", from_uri="", ctype="", body="",
         raise
 
 
+def get(path, mid):
+    """按 id 取一条。转发要用：原件在库里，地址在它身上。"""
+    try:
+        c = connect(path)
+        r = c.execute("select * from sms where id=?", (int(mid),)).fetchone()
+        if not r:
+            return None
+        keys = [d["name"] for d in c.execute("pragma table_info(sms)")]
+        return dict(zip(keys, r))
+    except Exception:
+        return None
+
+
 def recent(path, ext, peer, limit=8, before_ts=None):
     """最近 N 条，按时间正序返回（直接喂给模型）。"""
     sql = ("SELECT * FROM sms WHERE ext=? AND peer=? "

@@ -29,6 +29,7 @@ import urllib.error
 import urllib.parse
 import ipaddress
 import mimetypes
+import calendar
 import urllib.request
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -3877,6 +3878,19 @@ def _file_url_ok(url):
     return False, "只收 http/https"
 
 
+def _until_left(until):
+    """离过期还有几秒。解析不了返回 None（不知道就别说它过期）。"""
+    u = str(until or "").strip()
+    if not u:
+        return None
+    for f in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return calendar.timegm(time.strptime(u[:19], f)) - time.time()
+        except Exception:
+            continue
+    return None
+
+
 def _file_url_peek(url):
     """验活：HEAD 一次，5 秒超时，不跟随跳转。只有调用方显式要求才做。"""
     class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -4512,11 +4526,14 @@ class Handler(BaseHTTPRequestHandler):
         threading.Thread(target=_bye, daemon=True).start()
 
     def _post_message(self, raw):
-        """发一条消息：文字，或者「文件在这儿，你自己取」。
+        """发一条消息：文字、文件地址，或者把库里收到的一条原件转出去。
 
-        为什么文件只收地址、不收字节：RCS 的语音条/附件在 SIP 里就是一条几百字节的
-        XML，真文件由收件终端自己去下。所以这里不存文件、不搬字节，只把地址写进去。
-        默认不去请求调用方给的地址（机器人不当探针）；要验活请显式 verify:true。
+        为什么不收字节：RCS 的语音条/附件在 SIP 里就是一条几百字节的 XML，
+        真文件由收件终端自己去下。所以这里不存、不搬，只把地址写进去。
+
+        不按人限流：发多少是调用方的决定，代码不替它数。只守两条机械护栏——
+        同一段内容 60 秒内重复第 3 次（机械循环，不是判断），
+        以及整个实例每小时 300 条（防失控，正常碰不到）。
         """
         if not self._key_ok():
             self._err(401, "invalid_key", "凭据无效")
@@ -4542,8 +4559,8 @@ class Handler(BaseHTTPRequestHandler):
             self._err(422, "landline", "%s 是座机，没有消息功能，发不了" % to)
             return
         kind = str(d.get("type") or "text").strip().lower()
-        if kind not in ("text", "file"):
-            self._err(422, "bad_type", "type 只认 text 或 file")
+        if kind not in ("text", "file", "forward"):
+            self._err(422, "bad_type", "type 只认 text / file / forward")
             return
         ref = str(d.get("ref") or "").strip()
         if ref:
@@ -4551,10 +4568,8 @@ class Handler(BaseHTTPRequestHandler):
             if old:
                 self._ok(old, 202)
                 return
-        n = d_outbox.count_recent(peer=to, within=3600)
-        if n >= 10:
-            self._err(429, "too_many",
-                      "这一小时已经给 %s 发了 %d 条，先停一下" % (to, n))
+        if d_outbox.count_total(3600) >= 300:
+            self._err(429, "too_many", "这台机器人这一小时已经发了 300 条，先停一下")
             return
 
         mid = d_outbox.new_id()
@@ -4566,8 +4581,12 @@ class Handler(BaseHTTPRequestHandler):
             if not text:
                 self._err(422, "bad_text", "text 缺了")
                 return
+            if d_outbox.count_same(to, text, 60) >= 2:
+                self._err(409, "loop_detected",
+                          "同一句话一分钟里已经给 %s 发过两次了，像是循环，先不发" % to)
+                return
             rec["truncated"] = len(text) > 200
-            text = text[:200]          # 一条 MESSAGE 的实际上限
+            text = text[:200]
             rec["text"] = text
             rec["chars"] = len(text)
             try:
@@ -4583,30 +4602,65 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:
                     log("记短信台账失败：", e)
         else:
-            url = str(d.get("url") or "").strip()
-            ok, why = _file_url_ok(url)
-            if not ok:
-                self._err(422, "bad_url", why)
-                return
-            name = str(d.get("name") or "").strip() or url.rsplit("/", 1)[-1][:60] or "file"
-            ctype = str(d.get("ctype") or "").strip() or \
-                (mimetypes.guess_type(name)[0] or "application/octet-stream")
-            try:
-                size = int(d.get("size") or 0)
-            except Exception:
-                size = 0
-            until = str(d.get("until") or "").strip() or \
-                time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 86400))
-            if d.get("verify") is True:
-                ok2, why2 = _file_url_peek(url)
-                if not ok2:
-                    self._err(422, "url_unreachable",
-                              "先验了一下，这个地址打不开：%s" % why2)
+            url, name, ctype, size, until, playing = "", "", "", 0, "", 0
+            if kind == "file":
+                url = str(d.get("url") or "").strip()
+                ok, why = _file_url_ok(url)
+                if not ok:
+                    self._err(422, "bad_url", why)
                     return
-            try:
-                playing = int(d.get("playing") or 0)
-            except Exception:
-                playing = 0
+                name = str(d.get("name") or "").strip() or url.rsplit("/", 1)[-1][:60] or "file"
+                ctype = str(d.get("ctype") or "").strip() or \
+                    (mimetypes.guess_type(name)[0] or "application/octet-stream")
+                try:
+                    size = int(d.get("size") or 0)
+                except Exception:
+                    size = 0
+                until = str(d.get("until") or "").strip() or \
+                    time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 86400))
+                try:
+                    playing = int(d.get("playing") or 0)
+                except Exception:
+                    playing = 0
+                if d.get("verify") is True:
+                    ok2, why2 = _file_url_peek(url)
+                    if not ok2:
+                        self._err(422, "url_unreachable",
+                                  "先验了一下，这个地址打不开：%s" % why2)
+                        return
+            else:
+                # 转发原件：库里那条收到的消息长什么样，就照它再来一条
+                src = str(d.get("from") or "").strip()
+                row_src = smsstore.get(SMS_DB, src) if src else None
+                if not row_src:
+                    self._err(404, "no_source", "库里没这条消息：%s" % src)
+                    return
+                info = rcs.parse(str(row_src.get("body") or ""))
+                if not info:
+                    self._err(422, "not_a_file", "那条不是文件消息，没地址可转")
+                    return
+                url = info.get("url") or ""
+                name = info.get("name") or "file"
+                ctype = info.get("ctype") or "application/octet-stream"
+                try:
+                    size = int(info.get("size") or 0)
+                except Exception:
+                    size = 0
+                try:
+                    playing = int(info.get("playing") or 0)
+                except Exception:
+                    playing = 0
+                until = str(info.get("until") or "").strip()
+                left = _until_left(until)
+                if left is not None and left < 3600:
+                    self._err(422, "expired_soon",
+                              "原件地址%s，转过去对方也打不开，让他重发一次吧"
+                              % ("已经过期" if left <= 0 else "只剩 %d 分钟" % int(left // 60)))
+                    return
+                if d_outbox.count_same(to, url, 60) >= 2:
+                    self._err(409, "loop_detected", "同一个原件一分钟里已经转过两次了，先停一下")
+                    return
+
             xml = rcs.build(name=name, ctype=ctype, url=url, size=size,
                             until=until, playing=playing)
             code, why = "", ""

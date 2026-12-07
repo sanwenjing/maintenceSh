@@ -12,7 +12,7 @@
 
 services:
   fs-pbx:
-    image: repo.local.com/fs-pbx:0.76
+    image: repo.local.com/fs-pbx:0.78
     container_name: fs-pbx
     restart: unless-stopped
     network_mode: host
@@ -73,6 +73,9 @@ services:
       # pbxapi 的运行期状态：令牌表、审计日志、封禁台账。
       # 不挂这里，换镜像就等于把已签发的令牌全清空（每版都要重签一次）。
       - ${FPBX_DATA_DIR:-/srv/fs-pbx}/pbxapi:/var/www/pbxapi/data
+      # FreeSWITCH 的注册库（sofia_reg_*.db）落在这个目录。
+      # 不挂这里，每次换镜像/重启容器注册全部清空，手机要等自己的刷新周期才回来。
+      - ${FPBX_DATA_DIR:-/srv/fs-pbx}/fsdb:/var/lib/freeswitch/db
 
     # 健康检查镜像里自带（fs_cli status + 面板探活），不用在这里重复写
 

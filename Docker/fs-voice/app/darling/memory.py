@@ -158,6 +158,32 @@ def set_fact(path, person, kind, key, value, source, confidence="stated"):
         return False
 
 
+def set_confidence(path, person, kind, key, level):
+    """把一条的置信度改了。level: stated | inferred | low。"""
+    try:
+        with connect(path) as c:
+            cur = c.execute(
+                "UPDATE fact SET confidence=?, updated_at=?"
+                " WHERE person=? AND kind=? AND key=? AND status='active'",
+                (level, now_str(), person, kind, key))
+            return cur.rowcount > 0
+    except Exception:
+        return False
+
+
+def discard(path, person, kind, key, why=""):
+    """标成废弃。不删行：它自己或人随时能翻回来看为什么丢的。"""
+    try:
+        with connect(path) as c:
+            cur = c.execute(
+                "UPDATE fact SET status='discarded', updated_at=?"
+                " WHERE person=? AND kind=? AND key=? AND status='active'",
+                (now_str(), person, kind, key))
+            return cur.rowcount > 0
+    except Exception:
+        return False
+
+
 def facts(path, person, kind=None):
     sql = "SELECT kind,key,value,source,confidence,updated_at FROM fact WHERE person=? AND status='active'"
     args = [person]
@@ -184,7 +210,11 @@ def prompt_block(path, person, limit=600):
     if buckets.get("rule"):
         lines.append("规则：" + "；".join(buckets["rule"]))
     if buckets.get("fact"):
-        lines.append("事实：" + "；".join(buckets["fact"]))
+        low = {r["value"] for r in rows
+               if r["kind"] == "fact" and r.get("confidence") == "low"}
+        lines.append("事实：" + "；".join(
+            v + ("（这句没听准，别当准的用）" if v in low else "")
+            for v in buckets["fact"]))
     if buckets.get("preference"):
         dated = []
         for r in rows:

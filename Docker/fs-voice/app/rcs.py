@@ -70,28 +70,39 @@ def parse(body):
     }
 
 
-def build(name="file", ctype="application/octet-stream", url="", size=0, until=""):
+def build(name="file", ctype="application/octet-stream", url="", size=0,
+          until="", playing=0):
     """拼一条 RCS 文件消息：只写「文件叫什么、多大、在哪」。
 
     字节不在这条消息里——收件终端拿着 url 自己去取。
-    until 是建议的有效期；过了这段时间对方可能就取不到了，
-    所以这个地址得活够久（我们的规矩：至少 24 小时）。
+
+    格式是照 linphone 真正发出来的那份抄的（2026-12-07 从库里捞的原件）：
+    根元素是 <file>、file-info 带 type="file"、语音还要 am:playing-length。
+    早先写成 <file-transfer> 时终端根本不认，直接当未知类型丢了。
     """
     def esc(x):
         return (str(x or "").replace("&", "&amp;").replace("<", "&lt;")
                 .replace(">", "&gt;").replace('"', "&quot;"))
-    return (
-        '<?xml version="1.0" encoding="UTF-8"?>\n'
-        '<file-transfer xmlns="urn:gsma:params:xml:ns:rcs:rcs:fthttp">\n'
-        '  <file-info>\n'
-        '    <file-name>%s</file-name>\n'
-        '    <file-size>%d</file-size>\n'
-        '    <content-type>%s</content-type>\n'
-        '    <data url="%s" until="%s"/>\n'
-        '  </file-info>\n'
-        '</file-transfer>\n'
-        % (esc(name), int(size or 0), esc(ctype), esc(url), esc(until))
-    )
+
+    c = str(ctype or "application/octet-stream")
+    voice = c.lower().startswith("audio/")
+    if voice and "voice-recording" not in c:
+        c = c + ";voice-recording=yes"
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<file xmlns="urn:gsma:params:xml:ns:rcs:rcs:fthttp"'
+        ' xmlns:am="urn:gsma:params:xml:ns:rcs:rcs:rram">',
+        '<file-info type="file">',
+        "<file-size>%d</file-size>" % int(size or 0),
+        "<file-name>%s</file-name>" % esc(name),
+        "<content-type>%s</content-type>" % esc(c),
+    ]
+    if voice and int(playing or 0) > 0:
+        lines.append("<am:playing-length>%d</am:playing-length>" % int(playing))
+    lines.append('<data url="%s" until="%s"/>' % (esc(url), esc(until)))
+    lines.append("</file-info>")
+    lines.append("</file>")
+    return "\n".join(lines) + "\n"
 
 
 def _public_url(url):

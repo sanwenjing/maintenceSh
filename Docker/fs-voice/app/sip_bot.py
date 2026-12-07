@@ -4603,7 +4603,12 @@ class Handler(BaseHTTPRequestHandler):
                     self._err(422, "url_unreachable",
                               "先验了一下，这个地址打不开：%s" % why2)
                     return
-            xml = rcs.build(name=name, ctype=ctype, url=url, size=size, until=until)
+            try:
+                playing = int(d.get("playing") or 0)
+            except Exception:
+                playing = 0
+            xml = rcs.build(name=name, ctype=ctype, url=url, size=size,
+                            until=until, playing=playing)
             code, why = "", ""
             try:
                 code, why = sipmsg.from_env().send(to, xml, ctype=rcs.RCS_CTYPE)
@@ -4612,7 +4617,8 @@ class Handler(BaseHTTPRequestHandler):
                 why = str(e)[:80]
             rec.update({"ok": str(code or "").startswith("2"),
                         "status": str(code or ""), "url": url,
-                        "name": name, "ctype": ctype, "size": size, "until": until})
+                        "name": name, "ctype": ctype, "size": size,
+                        "until": until, "playing": playing})
             if not rec["ok"]:
                 _why1 = " ".join(str(why or "").split())[:60]
                 d_outbox.save(rec)

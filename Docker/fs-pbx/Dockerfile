@@ -29,6 +29,34 @@ RUN mkdir -p /out \
  && rm -f /tmp/fusionpbx.tar.gz \
  && mkdir -p /out/resources/cache /out/resources/tmp
 
+# ============ 阶段一之二：G.729 真编解码（bcg729）============
+# Alpine 自带的 mod_g729 是纯透传：so 只有 14KB，里面写着
+#   "This codec is only usable in passthrough mode!"
+# 两端都用 G729 时能直穿，但只要服务器要参与媒体（放音、会议、语音信箱、
+# 语音机器人），就转不了码 —— 现象是 SIP 显示接通、实际没声音。
+# 这里编 bcg729 + mod_bcg729，让 G729 具备真编解码能力，才敢把它放进列表。
+FROM repo.local.com/alpine:v3.23 AS codec-build
+
+RUN sed -i 's#https://dl-cdn.alpinelinux.org#http://repo.local.com:8080#g' /etc/apk/repositories \
+ && apk add --no-cache build-base cmake wget freeswitch-dev apr-dev openssl-dev zlib-dev \
+ && rm -rf /var/cache/apk/*
+
+# bcg729：LGPL 的 G.729 实现（官方源码站，构建机可达）
+RUN cd /tmp \
+ && wget -qO bcg729.tar.gz https://gitlab.linphone.org/BC/public/bcg729/-/archive/1.1.1/bcg729-1.1.1.tar.gz \
+ && tar xzf bcg729.tar.gz && cd bcg729-1.1.1 \
+ && cmake -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_BUILD_TYPE=Release -DENABLE_STATIC=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5 . >/dev/null \
+ && make -j"$(nproc)" >/dev/null && make install >/dev/null \
+ && mkdir -p /out/lib && cp -a /usr/lib/libbcg729.so* /out/lib/ && ls -l /out/lib
+
+# mod_bcg729：上游 release 与 master 都只有透传的 mod_g729，没有 bcg729 封装。
+# 这里按 mod_g729.c 的骨架自写一个薄封装（codec/mod_bcg729.c），编解码交给 bcg729。
+COPY codec/mod_bcg729.c /tmp/mod_bcg729.c
+RUN cd /tmp \
+ && mkdir -p /out \
+ && gcc -shared -fPIC -O2 -Wall -o /out/mod_bcg729.so mod_bcg729.c -I/usr/include/freeswitch -lbcg729 \
+ && ls -l /out/mod_bcg729.so
+
 # ============ 阶段二：运行镜像 ============
 FROM repo.local.com/alpine:v3.23
 
@@ -171,6 +199,11 @@ RUN apk add --no-cache iptables libcap \
 
 # ---- 运行时文件（s6 服务定义、nginx 站点、PHP 配置、初始化脚本）----
 COPY rootfs/ /
+
+# ---- G.729 真编解码产物（阶段一之二）----
+# libbcg729 只有 ~200KB；mod_bcg729.so 替掉原来的透传 mod_g729。
+COPY --from=codec-build /out/lib/ /usr/lib/
+COPY --from=codec-build /out/mod_bcg729.so /usr/lib/freeswitch/mod/mod_bcg729.so
 
 # ---- 版本自述文件 ----
 # API 从 /etc/pbx-build.json 读版本，而不是把常量写死在 core.php：

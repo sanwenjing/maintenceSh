@@ -12,7 +12,7 @@
 
 services:
   fs-pbx:
-    image: repo.local.com/fs-pbx:0.69
+    image: repo.local.com/fs-pbx:0.76
     container_name: fs-pbx
     restart: unless-stopped
     network_mode: host

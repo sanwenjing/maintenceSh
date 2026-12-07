@@ -19,7 +19,7 @@ DB_USER=${FPBX_DB_USER:-fusionpbx}
 DB_PASS=${FPBX_DB_PASS:-fpbx_local_only}
 ADMIN_USER=${FPBX_ADMIN_USER:-admin}
 ADMIN_PASS=${FPBX_ADMIN_PASS:-FusionPBX2026!}
-DEFAULT_EXTS=${FPBX_DEFAULT_EXTENSIONS:-1001,1002}
+DEFAULT_EXTS=${FPBX_DEFAULT_EXTENSIONS:-1001,1002,1003,1004,1005,1006,1007,1008,1009,1010,1011,1012,1013,1014,1015,1016,1017,1018,1019,1020}
 DEFAULT_EXT_PASS=${FPBX_DEFAULT_EXT_PASS:-}
 DOMAIN=${FPBX_DOMAIN:-$(hostname)}
 MARKER=/var/lib/postgresql/data/.fs-pbx-initialized
@@ -127,9 +127,11 @@ else
       psqld -c "INSERT INTO v_extensions (extension_uuid, domain_uuid, extension, password, accountcode,
                   effective_caller_id_name, effective_caller_id_number,
                   outbound_caller_id_name, outbound_caller_id_number,
-                  user_context, call_timeout, call_group, enabled, description, insert_date)
+                  user_context, call_timeout, call_group, enabled, description, insert_date,
+                  directory_visible, directory_exten_visible)
                 VALUES ('$EXT_UUID', '$DOM_UUID', '$EXT', '$PW', '$DOMAIN',
-                  '$EXT', '$EXT', '$EXT', '$EXT', '$DOMAIN', 30, 'sales', 'true', '默认分机', now());" >/dev/null
+                  '$EXT', '$EXT', '$EXT', '$EXT', '$DOMAIN', 30, 'sales', 'true', '默认分机', now(),
+                  'true', 'true');" >/dev/null
       psqld -c "INSERT INTO v_voicemails (voicemail_uuid, domain_uuid, voicemail_id, voicemail_password,
                   voicemail_enabled, voicemail_file, voicemail_local_after_email, voicemail_description, insert_date)
                 VALUES ('$VM_UUID', '$DOM_UUID', '$EXT', '$EXT', 'true', 'attach', 'true', '默认分机留言', now());" >/dev/null
@@ -190,6 +192,15 @@ say "重新适配容器配置（IPv6 / 模块 / 域）"
 # 少了这一步，容器换了镜像/换了机器就会出现「分机注册得上、一拨号 NO_ROUTE」。
 say "同步分机目录与拨号方案"
 php /usr/local/bin/fs-pbx-sync-conf.php || say "同步失败（不阻塞启动，面板保存时会自行重建）"
+
+# 默认值兜底：分机目录可见、拨错号/未注册提示。必须在 sync-conf 之后，
+# 它写的是数据库（v_dialplans），重新同步一次把新规则落成文件。
+say "补齐默认值（目录可见 / 拨号保护）"
+if php /usr/local/bin/fs-pbx-defaults.php; then
+  php /usr/local/bin/fs-pbx-sync-conf.php --reload >/dev/null 2>&1 || true
+else
+  say "默认值补齐失败（不阻塞启动）"
+fi
 
 # 公网部署：入站 ACL 与公网地址通告。必须在 fix-conf 之后（它会重写 vars.xml），
 # 也必须在 FS 启动之前（profile 启动时读 acl.conf.xml 和 vars.xml）。

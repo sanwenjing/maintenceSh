@@ -191,6 +191,27 @@ for _p in "$CONF/sip_profiles/internal.xml" "$CONF/sip_profiles/external.xml"; d
   fi
 done
 
+# 3.11) rport 兜底：让 401/200 "从哪来就回哪去"。
+#      背景（0.97）：华为 HG8321R 这类 ONU/语音网关的 REGISTER 里，Via 只写私网地址
+#      和 5060，不带 rport 参数。按 RFC，FreeSWITCH 照 Via 的端口回 401 质询，而这类
+#      设备穿 NAT 后的源端口是随机的（现场抓包是 2357），回包到不了设备。现象：
+#      设备一直重发 CSeq:1 的同一个 REGISTER，永远升不到带 Authorization 的那一次，
+#      最后报 408 注册超时；PBX 日志里只有反复的 "SIP auth challenge (REGISTER)"，
+#      注册表里始终看不到这台设备。网络、密码、账号全是好的，只有回包端口不对。
+#      打开 NDLB-force-rport=true 后 FS 一律回到请求的源端口；对本来就带 rport 的
+#      正常终端（软电话、IP 话机）行为不变，它们一直就是这么工作的。
+#      注意：面板「高级→SIP Profile」保存会从数据库重生成该文件，所以每次启动都钉一遍。
+if [ -f "$INTP" ]; then
+  if grep -q '<!--<param name="NDLB-force-rport"' "$INTP"; then
+    sed -i 's#<!--<param name="NDLB-force-rport" value="[^"]*"/>-->#<param name="NDLB-force-rport" value="true"/>#' "$INTP"
+  elif grep -q '^[[:space:]]*<param name="NDLB-force-rport"' "$INTP"; then
+    sed -i 's#^[[:space:]]*<param name="NDLB-force-rport" value="[^"]*"/>#    <param name="NDLB-force-rport" value="true"/>#' "$INTP"
+  else
+    awk '{print} index($0,"apply-nat-acl")>0 && !done {print "    <param name=\"NDLB-force-rport\" value=\"true\"/>"; done=1}' \
+        "$INTP" > "$INTP.tmp" && mv "$INTP.tmp" "$INTP"
+  fi
+fi
+
 # 3.9) 注册有效期 + OPTIONS 探活。
 #      背景：终端 App 被系统挂起后不会发 unregister，注册记录按 60 分钟有效期
 #      一直挂着（僵尸注册）。打过去时 FreeSWITCH 往已经没人听的 NAT 端口发 INVITE，

@@ -55,6 +55,19 @@ q "update v_extensions set call_timeout = 25
      where domain_uuid = '$D' and (call_timeout is null or call_timeout = '' or call_timeout::text = '0');" >/dev/null
 log "分机：录音=all，振铃=25 秒"
 
+# ---- 拨号计划：按名字幂等重建（先删同名再插，重复启动不增生）----
+q "delete from v_dialplans where dialplan_name in ('darling_message','darling_conference','darling_ivr','darling_fax','darling_voicemail');" >/dev/null
+
+ins() { # $1=name $2=order $3=xml（不含外层 include，sync 会自己包）
+  xml=$(printf '%s\n' "$3" | sed '/^<include>[[:space:]]*$/d; /^<\/include>[[:space:]]*$/d' )
+  q "delete from v_dialplans where dialplan_name = '$1';" >/dev/null
+  q "insert into v_dialplans (dialplan_uuid, domain_uuid, app_uuid, dialplan_context,
+        dialplan_name, dialplan_number, dialplan_continue, dialplan_order,
+        dialplan_enabled, dialplan_xml, dialplan_description, insert_date)
+      values (gen_random_uuid(), '$D', null, '\${domain_name}',
+        '$1', '', false, $2, true, \$xml\$$xml\$xml\$, 'fs-pbx 基础拨号规则', now());" >/dev/null
+}
+
 # 2.0 拒绝未认证的外部呼叫 —— 排在所有规则最前（order=1）
 #
 # 为什么加：撞库没成功不代表没风险。未认证的 INVITE 一旦进了 dialplan，
@@ -77,23 +90,14 @@ ins pbx_reject_unauth 1 '<include>
   </extension>
 </include>'
 
-# ---- 2) 拨号计划：先清同名，再整条插入 ----
-q "delete from v_dialplans where dialplan_name like 'darling_%';" >/dev/null
-
-ins() { # $1=name $2=order $3=xml（不含外层 include，sync 会自己包）
-  xml=$(printf '%s\n' "$3" | sed '/^<include>[[:space:]]*$/d; /^<\/include>[[:space:]]*$/d' )
-  q "insert into v_dialplans (dialplan_uuid, domain_uuid, app_uuid, dialplan_context,
-        dialplan_name, dialplan_number, dialplan_continue, dialplan_order,
-        dialplan_enabled, dialplan_xml, dialplan_description, insert_date)
-      values (gen_random_uuid(), '$D', null, '\${domain_name}',
-        '$1', '', false, $2, true, \$xml\$$xml\$xml\$, '达令底座', now());" >/dev/null
-}
+#
 
 
-# 2.2 SIP 短信：MESSAGE 直接投到分机的注册联系地址
-ins darling_message 885 '<include>
-  <extension name="darling_message" continue="false">
-    <condition field="destination_number" expression="^(100[45])$">
+# 2.2 SIP 短信：任意两个分机之间互发，文字 / 图片 / 语音 / 文件都原样透传。
+#     走 MESSAGE，bridge 到目标分机的注册联系地址；对方没注册就回临时失败。
+ins sip_message 885 '<include>
+  <extension name="sip_message" continue="false">
+    <condition field="destination_number" expression="^(\d{3,10})$">
       <condition field="${sip_req_method}" expression="^MESSAGE$">
         <action application="set" data="hangup_after_bridge=true"/>
         <action application="set" data="continue_on_fail=false"/>
@@ -104,54 +108,24 @@ ins darling_message 885 '<include>
   </extension>
 </include>'
 
-# 2.3 会议室 8000
-ins darling_conference 700 '<include>
-  <extension name="darling_conference" continue="false">
-    <condition field="destination_number" expression="^8000$">
-      <action application="answer"/>
-      <action application="sleep" data="300"/>
-      <action application="conference" data="8000@default+flags{mintwo|moderator}"/>
-    </condition>
-  </extension>
-</include>'
-
-# 2.4 语音菜单 3000：按 1 找阿哨(1004)、按 2 找阿簿(1005)、按 0 进自己的留言
-ins darling_ivr 710 '<include>
-  <extension name="darling_ivr" continue="false">
-    <condition field="destination_number" expression="^3000$">
-      <action application="answer"/>
-      <action application="sleep" data="300"/>
-      <action application="read" data="1 1 $${sounds_dir}/zh/darling/menu.wav darling_dtmf 5000 # 1"/>
-      <condition field="${darling_dtmf}" expression="^1$">
-        <action application="transfer" data="1004 XML ${domain_name}"/>
-      </condition>
-      <condition field="${darling_dtmf}" expression="^2$">
-        <action application="transfer" data="1005 XML ${domain_name}"/>
-      </condition>
-      <condition field="${darling_dtmf}" expression="^0$">
-        <action application="voicemail" data="default ${domain_name} ${caller_id_number}"/>
-      </condition>
-      <action application="playback" data="$${sounds_dir}/zh/darling/bye.wav"/>
-      <action application="hangup"/>
-    </condition>
-  </extension>
-</include>'
-
-# 2.5 收传真 9000（T.38 优先，退回音频传真）
-ins darling_fax 720 '<include>
-  <extension name="darling_fax" continue="false">
-    <condition field="destination_number" expression="^9000$">
+# 2.3 外线：拨 9 + 号码，去掉前缀 9 后整串原样送下一级交换机（网关名固定 trunk）。
+#     号码格式、是否加 0、归属地一律不在这里判断，交给对端。
+#     没配网关时 bridge 直接 INVALID_GATEWAY，播一句"暂时无法接通"就挂断；
+#     哪天把运营商账号填进 trunk 并注册成功，这条规则一个字都不用改就自动生效。
+ins outbound_9 200 '<include>
+  <extension name="outbound_9" continue="false">
+    <condition field="destination_number" expression="^9(\d{3,18})$">
+      <action application="set" data="hangup_after_bridge=true"/>
+      <action application="set" data="continue_on_fail=true"/>
+      <action application="set" data="sip_h_Max-Forwards=69"/>
+      <action application="bridge" data="sofia/gateway/trunk/$1"/>
       <action application="answer"/>
       <action application="sleep" data="500"/>
-      <action application="set" data="fax_enable_t38=true"/>
-      <action application="set" data="fax_enable_t38_request=true"/>
-      <action application="rxfax" data="/var/lib/freeswitch/storage/fax/${strftime(%Y%m%d-%H%M%S)}-${uuid}.tif"/>
-      <action application="hangup"/>
+      <action application="playback" data="/usr/share/freeswitch/sounds/zh/pbx-voice/vm-unavailable.wav"/>
+      <action application="hangup" data="NO_ROUTE_DESTINATION"/>
     </condition>
   </extension>
 </include>'
-
-log "拨号计划：留言/短信/会议/菜单/传真 已写入"
 
 # ---- 3) 目录与权限 ----
 mkdir -p /var/lib/freeswitch/storage/fax /var/lib/freeswitch/storage/voicemail
@@ -160,7 +134,7 @@ chown -R freeswitch:freeswitch /var/lib/freeswitch/storage 2>/dev/null || true
 # ---- 4) 汇总，方便在启动日志里一眼确认 ----
 log "分机：$(q "select string_agg(extension, ',') from v_extensions where domain_uuid = '$D'")"
 log "留言箱：$(q "select string_agg(voicemail_id::text, ',') from v_voicemails")"
-log "拨号计划：$(q "select string_agg(dialplan_name, ',') from v_dialplans where dialplan_name like 'darling_%'")"
+log "拨号计划：$(q "select string_agg(dialplan_name, ',') from v_dialplans where dialplan_name in ('pbx_reject_unauth','sip_message','outbound_9')")"
 # 提前生成拨号计划文件：FS 紧接着就启动，能直接读到，不用等每分钟的同步
 php /usr/local/bin/fs-pbx-sync-conf.php >/dev/null 2>&1 || log "sync-conf 预生成失败（不致命，一分钟后会自动补）"
 

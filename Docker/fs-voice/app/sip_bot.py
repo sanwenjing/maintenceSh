@@ -27,6 +27,8 @@ import threading
 import time
 import urllib.error
 import urllib.parse
+import ipaddress
+import mimetypes
 import urllib.request
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -3841,6 +3843,59 @@ class Bot:
         threading.Thread(target=watch, daemon=True).start()
 
 
+def _file_url_ok(url):
+    """只做格式判断，不发请求。
+
+    https 随便；http 只放行内网（局域网里没有证书，不给人添麻烦）；
+    带账号口令的、超长的，一律不收。
+    """
+    u = str(url or "").strip()
+    if not u:
+        return False, "url 缺了"
+    if len(u) > 1000:
+        return False, "地址太长"
+    try:
+        p = urllib.parse.urlsplit(u)
+    except Exception:
+        return False, "地址解析不了"
+    if not p.hostname:
+        return False, "没有主机名"
+    if p.username or p.password:
+        return False, "地址里带账号口令，不收"
+    if p.scheme == "https":
+        return True, ""
+    if p.scheme == "http":
+        h = (p.hostname or "").lower()
+        if h == "localhost" or h.endswith(".local"):
+            return True, ""
+        try:
+            if ipaddress.ip_address(h).is_private:
+                return True, ""
+        except Exception:
+            pass
+        return False, "http 只许内网地址；对外的请用 https"
+    return False, "只收 http/https"
+
+
+def _file_url_peek(url):
+    """验活：HEAD 一次，5 秒超时，不跟随跳转。只有调用方显式要求才做。"""
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **kw):
+            return None
+
+    op = urllib.request.build_opener(_NoRedirect)
+    req = urllib.request.Request(url, method="HEAD",
+                                 headers={"User-Agent": "darling/1.0"})
+    try:
+        with op.open(req, timeout=5) as r:
+            code = int(getattr(r, "status", 0) or 0)
+        if 200 <= code < 400:
+            return True, str(code)
+        return False, "HTTP %d" % code
+    except Exception as e:
+        return False, str(e)[:60]
+
+
 def _judge_answered(job_id, to, turns, seconds=0, spoken=""):
     """这通是谁接的、话有没有真的通知到人——由模型看材料判。
 
@@ -4457,11 +4512,11 @@ class Handler(BaseHTTPRequestHandler):
         threading.Thread(target=_bye, daemon=True).start()
 
     def _post_message(self, raw):
-        """发一条短信。只管文字：一条 SIP MESSAGE 装得下的量。
+        """发一条消息：文字，或者「文件在这儿，你自己取」。
 
-        为什么只做文字：语音条、附件在 RCS 里是「一条几百字节的 XML + 一个 URL」，
-        字节本身得有个接收方够得着的地址才发得出去。现在没有那样的地址，
-        所以宁可这条接口只吃文字，也不做一个"看着能用、实际发不出去"的半截货。
+        为什么文件只收地址、不收字节：RCS 的语音条/附件在 SIP 里就是一条几百字节的
+        XML，真文件由收件终端自己去下。所以这里不存文件、不搬字节，只把地址写进去。
+        默认不去请求调用方给的地址（机器人不当探针）；要验活请显式 verify:true。
         """
         if not self._key_ok():
             self._err(401, "invalid_key", "凭据无效")
@@ -4486,54 +4541,95 @@ class Handler(BaseHTTPRequestHandler):
         if str(row.get("type")) == "landline":
             self._err(422, "landline", "%s 是座机，没有消息功能，发不了" % to)
             return
-        text = str(d.get("text") or "").strip()
-        if not text:
-            self._err(422, "bad_text", "text 缺了")
+        kind = str(d.get("type") or "text").strip().lower()
+        if kind not in ("text", "file"):
+            self._err(422, "bad_type", "type 只认 text 或 file")
             return
-        truncated = len(text) > 200
-        text = text[:200]          # 一条 MESSAGE 的实际上限，不是随手定的数
         ref = str(d.get("ref") or "").strip()
         if ref:
             old = d_outbox.by_ref(ref)
-            if old:                # 同一件事已经发过，原样把结果还回去
+            if old:
                 self._ok(old, 202)
                 return
         n = d_outbox.count_recent(peer=to, within=3600)
-        if n >= 10:                # 保险丝，不是判断：防调用方循环打炮
+        if n >= 10:
             self._err(429, "too_many",
                       "这一小时已经给 %s 发了 %d 条，先停一下" % (to, n))
             return
+
         mid = d_outbox.new_id()
-        code, why = "", ""
-        try:
-            code, why = sipmsg.send_text(to, text)
-        except Exception as e:
-            log("发短信失败：", e)
-            why = str(e)[:80]
-        ok = str(code or "").startswith("2")   # FreeSWITCH 回的是 202 Accepted，不是 200
-        rec = {"message_id": mid, "to": to, "text": text, "chars": len(text),
-               "truncated": truncated, "ref": ref, "ok": ok,
-               "status": str(code or ""), "parts": 1,
-               "at": store.now_str(), "ts": time.time()}
+        rec = {"message_id": mid, "to": to, "type": kind, "ref": ref,
+               "at": store.now_str(), "ts": time.time(), "parts": 1}
+
+        if kind == "text":
+            text = str(d.get("text") or "").strip()
+            if not text:
+                self._err(422, "bad_text", "text 缺了")
+                return
+            rec["truncated"] = len(text) > 200
+            text = text[:200]          # 一条 MESSAGE 的实际上限
+            rec["text"] = text
+            rec["chars"] = len(text)
+            try:
+                code, why = sipmsg.send_text(to, text)
+            except Exception as e:
+                code, why = "", str(e)
+            rec["status"] = str(code or "")
+            rec["ok"] = str(code or "").startswith("2")
+            if rec["ok"]:
+                try:
+                    smsstore.add(SMS_DB, EXT, "out", peer=to, ctype="text/plain",
+                                 body=text, status=str(code or ""))
+                except Exception as e:
+                    log("记短信台账失败：", e)
+        else:
+            url = str(d.get("url") or "").strip()
+            ok, why = _file_url_ok(url)
+            if not ok:
+                self._err(422, "bad_url", why)
+                return
+            name = str(d.get("name") or "").strip() or url.rsplit("/", 1)[-1][:60] or "file"
+            ctype = str(d.get("ctype") or "").strip() or \
+                (mimetypes.guess_type(name)[0] or "application/octet-stream")
+            try:
+                size = int(d.get("size") or 0)
+            except Exception:
+                size = 0
+            until = str(d.get("until") or "").strip() or \
+                time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 86400))
+            if d.get("verify") is True:
+                ok2, why2 = _file_url_peek(url)
+                if not ok2:
+                    self._err(422, "url_unreachable",
+                              "先验了一下，这个地址打不开：%s" % why2)
+                    return
+            xml = rcs.build(name=name, ctype=ctype, url=url, size=size, until=until)
+            code, why = "", ""
+            try:
+                code, why = sipmsg.from_env().send(to, xml, ctype=rcs.RCS_CTYPE)
+            except Exception as e:
+                log("发文件消息失败：", e)
+                why = str(e)[:80]
+            rec.update({"ok": str(code or "").startswith("2"),
+                        "status": str(code or ""), "url": url,
+                        "name": name, "ctype": ctype, "size": size, "until": until})
+            if not rec["ok"]:
+                _why1 = " ".join(str(why or "").split())[:60]
+                d_outbox.save(rec)
+                self._err(502, "send_failed",
+                          "文件消息没发出去（状态码 %s%s）"
+                          % (code or "无响应", ("，" + _why1) if _why1 else ""))
+                return
+
         d_outbox.save(rec)
-        try:
-            smsstore.add(SMS_DB, EXT, "out", peer=to, ctype="text/plain",
-                         body=text, status=str(code or ""))
-        except Exception as e:
-            log("记短信台账失败：", e)
         try:
             d_hooks.emit("message.sent", {
                 "robot": VOICE_NAME, "to": to, "message_id": mid,
-                "ok": ok, "status": str(code or ""), "text": text,
+                "type": kind, "ok": rec["ok"], "status": rec["status"],
+                "text": rec.get("text", ""), "url": rec.get("url", ""),
             })
         except Exception as e:
             log("回调事件失败：", e)
-        if not ok:
-            _why1 = " ".join(str(why or "").split())[:60]
-            self._err(502, "send_failed",
-                      "短信没发出去（状态码 %s%s）" % (code or "无响应",
-                                                    ("，" + _why1) if _why1 else ""))
-            return
         self._ok(rec, 202)
 
     def _ok(self, data, code=200):

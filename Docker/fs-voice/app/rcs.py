@@ -70,6 +70,30 @@ def parse(body):
     }
 
 
+def build(name="file", ctype="application/octet-stream", url="", size=0, until=""):
+    """拼一条 RCS 文件消息：只写「文件叫什么、多大、在哪」。
+
+    字节不在这条消息里——收件终端拿着 url 自己去取。
+    until 是建议的有效期；过了这段时间对方可能就取不到了，
+    所以这个地址得活够久（我们的规矩：至少 24 小时）。
+    """
+    def esc(x):
+        return (str(x or "").replace("&", "&amp;").replace("<", "&lt;")
+                .replace(">", "&gt;").replace('"', "&quot;"))
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<file-transfer xmlns="urn:gsma:params:xml:ns:rcs:rcs:fthttp">\n'
+        '  <file-info>\n'
+        '    <file-name>%s</file-name>\n'
+        '    <file-size>%d</file-size>\n'
+        '    <content-type>%s</content-type>\n'
+        '    <data url="%s" until="%s"/>\n'
+        '  </file-info>\n'
+        '</file-transfer>\n'
+        % (esc(name), int(size or 0), esc(ctype), esc(url), esc(until))
+    )
+
+
 def _public_url(url):
     """只放行 https + 公网地址。内网、回环、链路本地一律拒。
 

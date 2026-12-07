@@ -12,7 +12,7 @@
 
 services:
   fs-pbx:
-    image: repo.local.com/fs-pbx:0.78
+    image: repo.local.com/fs-pbx:0.79
     container_name: fs-pbx
     restart: unless-stopped
     network_mode: host
@@ -76,6 +76,7 @@ services:
       # FreeSWITCH 的注册库（sofia_reg_*.db）落在这个目录。
       # 不挂这里，每次换镜像/重启容器注册全部清空，手机要等自己的刷新周期才回来。
       - ${FPBX_DATA_DIR:-/srv/fs-pbx}/fsdb:/var/lib/freeswitch/db
+      - ${FPBX_DATA_DIR:-/srv/fs-pbx}/logs:/var/log/freeswitch
 
     # 健康检查镜像里自带（fs_cli status + 面板探活），不用在这里重复写
 

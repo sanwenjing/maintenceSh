@@ -138,28 +138,58 @@ if [ -f "$INTP" ]; then
   fi
 fi
 
-# 3.6) 编码协商。上游 0.5x 把 global_codec_prefs 从 OPUS,G722,PCMU,PCMA 换成了
-#      G7221@32000h,G7221@16000h,G722,PCMU,PCMA —— 32k 宽带编码，8k 话机和
-#      只开 G711 的语音机器人都不认。实测（2026-12-03）：主叫只发 opus（Linphone
-#      很常见的默认行为）时，FS 的编码表里没有 opus，就把主叫的 opus 原样转给被叫，
-#      被叫只支持 G711 → 1 毫秒回 488 Not Acceptable Here，用户听到的是
-#      「拨了直接进语音信箱」。钉回 0.32 那套：OPUS 在首位才认得主叫的 opus，
-#      G711 兜底，G729 放最后（开源版只能透传，放前面会抢走 G711）。
+# 3.6) 编码协商。策略：PCMA,PCMU 打头（G711 是 SIP 强制标准，任何手机/软电话/
+#      运营商网关都必支持，先保接通），G729 第三（0.76 起用 bcg729 做真编解码，
+#      不再是透传，放前面也不会抢 G711 的通路），G722 收尾（不少客户端默认没开）。
+#      OPUS 不进列表：开源版无 opus 编码能力，主叫只发 opus 时会被原样转发，
+#      对端不支持就 488 —— 这是「拨了直接进语音信箱」的历史原因之一。
 #      media_mix_inbound_outbound_codecs 关掉：它把 in/out 列表混在一起，
-#      会让 offer 里出现终端看不懂的组合，0.32 时代是关的。
+#      会让 offer 里出现终端看不懂的组合。
 if [ -f "$VARS" ]; then
   if grep -q 'data="global_codec_prefs=' "$VARS"; then
-    sed -i 's#data="global_codec_prefs=[^"]*"#data="global_codec_prefs=OPUS,G722,PCMU,PCMA,G729"#' "$VARS"
+    sed -i 's#data="global_codec_prefs=[^"]*"#data="global_codec_prefs=PCMA,PCMU,G729,G722"#' "$VARS"
   else
-    echo '<X-PRE-PROCESS cmd="set" data="global_codec_prefs=OPUS,G722,PCMU,PCMA,G729" />' >> "$VARS"
+    echo '<X-PRE-PROCESS cmd="set" data="global_codec_prefs=PCMA,PCMU,G729,G722" />' >> "$VARS"
   fi
   if grep -q 'data="outbound_codec_prefs=' "$VARS"; then
-    sed -i 's#data="outbound_codec_prefs=[^"]*"#data="outbound_codec_prefs=OPUS,G722,PCMU,PCMA,G729"#' "$VARS"
+    sed -i 's#data="outbound_codec_prefs=[^"]*"#data="outbound_codec_prefs=PCMA,PCMU,G729,G722"#' "$VARS"
   else
-    echo '<X-PRE-PROCESS cmd="set" data="outbound_codec_prefs=OPUS,G722,PCMU,PCMA,G729" />' >> "$VARS"
+    echo '<X-PRE-PROCESS cmd="set" data="outbound_codec_prefs=PCMA,PCMU,G729,G722" />' >> "$VARS"
   fi
   sed -i 's#data="media_mix_inbound_outbound_codecs=true"#data="media_mix_inbound_outbound_codecs=false"#' "$VARS"
 fi
+
+# 3.7) 等待音与传真。
+#      hold_music 默认指向 local_stream://default，但镜像里没有 default 目录，
+#      转接/保持/排队全是静音。镜像已在 sounds/moh 放了循环等待音，这里钉到 moh。
+#      T.38 关掉：没有传真业务，开着只会让某些网关在 INVITE 里谈 T.38 把语音通道拿走。
+if [ -f "$VARS" ]; then
+  if grep -q 'data="hold_music=' "$VARS"; then
+    sed -i 's#data="hold_music=[^"]*"#data="hold_music=local_stream://moh"#' "$VARS"
+  else
+    echo '<X-PRE-PROCESS cmd="set" data="hold_music=local_stream://moh" />' >> "$VARS"
+  fi
+  grep -q 'data="fax_enable_t38=' "$VARS" || \
+    echo '<X-PRE-PROCESS cmd="set" data="fax_enable_t38=false" />' >> "$VARS"
+  grep -q 'data="fax_enable_t38_request=' "$VARS" || \
+    echo '<X-PRE-PROCESS cmd="set" data="fax_enable_t38_request=false" />' >> "$VARS"
+fi
+
+# 3.8) DTMF 明确 rfc2833。样例里是注释状态（等于 auto），国内手机和运营商网关
+#      最容易在这里丢按键（IVR 按 1 没反应）。面板保存 profile 会从数据库重生成
+#      该文件，所以每次启动都钉一遍。
+for _p in "$CONF/sip_profiles/internal.xml" "$CONF/sip_profiles/external.xml"; do
+  [ -f "$_p" ] || continue
+  if grep -q '<!--<param name="dtmf-type"' "$_p"; then
+    # 样例里 internal.xml 是注释掉的形式，先解注释再定值
+    sed -i 's#<!--<param name="dtmf-type" value="[^"]*"/>-->#<param name="dtmf-type" value="rfc2833"/>#' "$_p"
+  elif grep -q '<param name="dtmf-type"' "$_p"; then
+    sed -i 's#<param name="dtmf-type" value="[^"]*"/>#<param name="dtmf-type" value="rfc2833"/>#' "$_p"
+  else
+    awk '{print} index($0,"inbound-codec-negotiation")>0 && !done {print "    <param name=\"dtmf-type\" value=\"rfc2833\"/>"; done=1}' \
+        "$_p" > "$_p.tmp" && mv "$_p.tmp" "$_p"
+  fi
+done
 
 # 4) internal profile 带 wss 绑定（7443），没有证书会整个 profile 创建失败：
 #    "[ERR] Error Creating SIP UA for profile: internal ... Bad WSS.PEM certificate"

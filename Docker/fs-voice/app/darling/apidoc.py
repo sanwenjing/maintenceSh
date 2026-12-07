@@ -17,6 +17,12 @@ API = [
      '{"id":"T031","status":"pending","due_at":"2026-12-06 15:00:00"}'),
     ("POST", "/tasks/done", True, "手动把一条待办标成办完",
      '{"id":"T031","result":"我办完了"}', '{"ok":true}'),
+    ("POST", "/message", True, "发一条短信（只有文字；座机发不了）",
+     '{"to":"1001","text":"快递到了，放门口柜子","ref":"express-1207"}',
+     '{"ok":true,"data":{"message_id":"m_1a2b3c4d","to":"1001","text":"…",'
+     '"chars":11,"truncated":false,"ok":true,"status":"200","parts":1}}'),
+    ("GET", "/message/m_1a2b3c4d", True, "查一条短信发出去没有", "",
+     '{"ok":true,"data":{"message_id":"m_1a2b3c4d","ok":true,"status":"200"}}'),
     ("GET", "/confirmations", True, "回执短信（裸数组，没有信封）",
      "", '[{"task":"T031","body":"…"}]'),
     ("GET", "/jobs", True, "通话记录：谁打给谁、多久、整段转写、录音地址、当时说了什么",

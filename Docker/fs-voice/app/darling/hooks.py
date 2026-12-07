@@ -22,7 +22,7 @@ import urllib.request
 from . import store
 
 HOOKS = "hooks.json"
-EVENTS = ("call.ended", "message.left", "task.done")
+EVENTS = ("call.ended", "message.left", "task.done", "message.sent")
 RETRY = (0, 60, 300)          # 秒；三次都失败就记一笔，不拖住打电话
 TIMEOUT = 5
 

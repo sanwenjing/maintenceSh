@@ -46,6 +46,7 @@ import jobs as jobstore
 from darling import auth as d_auth, intent
 from darling import apidoc as d_apidoc, groom as d_groom, hooks as d_hooks
 from darling import reach as d_reach
+from darling import outbox as d_outbox
 from darling import (agentloop, brief as dbrief, confirm, dialogue, hold, identity,
                      learn, memory, org, policy, receipts, share, skills, smsstore,
                      store, websearch)
@@ -4346,6 +4347,85 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._ok(res)
 
+    def _post_message(self, raw):
+        """发一条短信。只管文字：一条 SIP MESSAGE 装得下的量。
+
+        为什么只做文字：语音条、附件在 RCS 里是「一条几百字节的 XML + 一个 URL」，
+        字节本身得有个接收方够得着的地址才发得出去。现在没有那样的地址，
+        所以宁可这条接口只吃文字，也不做一个"看着能用、实际发不出去"的半截货。
+        """
+        if not self._key_ok():
+            self._err(401, "invalid_key", "凭据无效")
+            return
+        try:
+            d = json.loads(raw.decode() or "{}")
+        except Exception:
+            self._err(400, "bad_request", "JSON 解析失败")
+            return
+        if not isinstance(d, dict):
+            self._err(400, "bad_request", "要一个 JSON 对象")
+            return
+        to = identity.digits_of(str(d.get("to", "")))
+        if not to:
+            self._err(422, "bad_target", "to 缺了或者不是号码")
+            return
+        row = (identity.load_numbers() or {}).get(to) or {}
+        if not row:
+            self._err(422, "not_an_extension",
+                      "%s 不是这台机器人认得的分机号，发不了" % to)
+            return
+        if str(row.get("type")) == "landline":
+            self._err(422, "landline", "%s 是座机，没有消息功能，发不了" % to)
+            return
+        text = str(d.get("text") or "").strip()
+        if not text:
+            self._err(422, "bad_text", "text 缺了")
+            return
+        truncated = len(text) > 200
+        text = text[:200]          # 一条 MESSAGE 的实际上限，不是随手定的数
+        ref = str(d.get("ref") or "").strip()
+        if ref:
+            old = d_outbox.by_ref(ref)
+            if old:                # 同一件事已经发过，原样把结果还回去
+                self._ok(old, 202)
+                return
+        n = d_outbox.count_recent(peer=to, within=3600)
+        if n >= 10:                # 保险丝，不是判断：防调用方循环打炮
+            self._err(429, "too_many",
+                      "这一小时已经给 %s 发了 %d 条，先停一下" % (to, n))
+            return
+        mid = d_outbox.new_id()
+        code, why = "", ""
+        try:
+            code, why = sipmsg.send_text(to, text)
+        except Exception as e:
+            log("发短信失败：", e)
+            why = str(e)[:80]
+        ok = str(code or "") == "200"
+        rec = {"message_id": mid, "to": to, "text": text, "chars": len(text),
+               "truncated": truncated, "ref": ref, "ok": ok,
+               "status": str(code or ""), "parts": 1,
+               "at": store.now_str(), "ts": time.time()}
+        d_outbox.save(rec)
+        try:
+            smsstore.add(SMS_DB, EXT, "out", peer=to, ctype="text/plain",
+                         body=text, status=str(code or ""))
+        except Exception as e:
+            log("记短信台账失败：", e)
+        try:
+            d_hooks.emit("message.sent", {
+                "robot": VOICE_NAME, "to": to, "message_id": mid,
+                "ok": ok, "status": str(code or ""), "text": text,
+            })
+        except Exception as e:
+            log("回调事件失败：", e)
+        if not ok:
+            self._err(502, "send_failed",
+                      "短信没发出去（状态码 %s%s）" % (code or "无响应",
+                                                    ("，" + why) if why else ""))
+            return
+        self._ok(rec, 202)
+
     def _ok(self, data, code=200):
         self._json(code, {"ok": True, "data": data})
 
@@ -4431,6 +4511,13 @@ class Handler(BaseHTTPRequestHandler):
             rows = smsstore.thread(SMS_DB, peer=qs.get("peer") or None, ext=EXT, limit=lim)
             self._send(200, json.dumps({"ext": EXT, "count": len(rows), "messages": rows},
                                        ensure_ascii=False), "application/json; charset=utf-8")
+        elif self.path.startswith("/message/"):
+            mid = self.path.split("/message/", 1)[1].split("?", 1)[0]
+            row = d_outbox.get(mid)
+            if not row:
+                self._err(404, "not_found", "没这条消息：%s" % mid)
+                return
+            self._ok(row)
         elif self.path.startswith("/persons"):
             self._send(200, json.dumps({
                 "numbers": identity.load_numbers(),
@@ -4537,6 +4624,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200 if r.get("ok") else 400,
                        json.dumps({"ok": bool(r.get("ok")), **r},
                                   ensure_ascii=False), "application/json; charset=utf-8")
+            return
+        if self.path.startswith("/message"):
+            self._post_message(raw)
             return
         if self.path.startswith("/selftest/sms"):
             if not self._key_ok():

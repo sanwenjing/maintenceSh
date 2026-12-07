@@ -4423,6 +4423,39 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._ok(res)
 
+    def _reload(self):
+        """让这台自己退一下，docker 的 restart: unless-stopped 会把它拉回来。
+
+        为什么要有它：改 sip_bot.py / jobs.py 这种结构代码必须换进程，
+        以前每次都等人手工 docker restart，一天喊好几遍。
+        改 darling 下的提示词不用走这儿（那边本来就热重载）。
+        正在通电话时不退——不许把人家的话掐掉，除非显式 ?force=1。
+        """
+        if not self._key_ok():
+            self._err(401, "invalid_key", "凭据无效")
+            return
+        force = "force=1" in self.path
+        try:
+            busy = len(getattr(BOT, "calls", {}) or {})
+        except Exception:
+            busy = 0
+        if busy and not force:
+            self._err(409, "in_call",
+                      "正在通话（%d 路），挂了再来，或者加 ?force=1" % busy)
+            return
+        self._ok({"restarting": True,
+                  "note": "1 秒后退出，restart: unless-stopped 会把它拉起来"}, 202)
+
+        def _bye():
+            time.sleep(1.0)
+            log("按 /reload 自己退出，等 docker 拉起来")
+            try:
+                os._exit(0)
+            except Exception:
+                pass
+
+        threading.Thread(target=_bye, daemon=True).start()
+
     def _post_message(self, raw):
         """发一条短信。只管文字：一条 SIP MESSAGE 装得下的量。
 
@@ -4701,6 +4734,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200 if r.get("ok") else 400,
                        json.dumps({"ok": bool(r.get("ok")), **r},
                                   ensure_ascii=False), "application/json; charset=utf-8")
+            return
+        if self.path.startswith("/reload"):
+            self._reload()
             return
         if self.path.startswith("/message"):
             self._post_message(raw)

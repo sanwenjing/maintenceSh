@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<include>
+
+  <!--
+    入站 SIP 短信的处理入口。加载 mod_sms 后，MESSAGE 不再由 sofia 内部直接转发，
+    而是先走 chatplan：记一笔进数据库，再用 chat API 原样发出去。
+    public 与 default 两个 context 都写，因为来自 external profile 的消息走 public，
+    内部 5060 的走 default（实测 context 头就是这两个值）。
+  -->
+  <context name="public">
+    <extension name="pbx_sms_public">
+      <condition field="to" expression="^(.*)$">
+        <action application="lua" data="/usr/local/lua/pbx_sms_log.lua"/>
+      </condition>
+    </extension>
+  </context>
+
+  <context name="default">
+    <extension name="pbx_sms_default">
+      <condition field="to" expression="^(.*)$">
+        <action application="lua" data="/usr/local/lua/pbx_sms_log.lua"/>
+      </condition>
+    </extension>
+  </context>
+
+</include>

@@ -127,6 +127,7 @@ function ext_index(array $args): void
             'reg_ip'     => $regd['ip'] ?? '',
             'reg_at'     => $regd['expires'] ?? 0,
             'has_password' => trim((string) $r['password']) !== '',
+            'password'     => (string) $r['password'],
         ];
     }
 

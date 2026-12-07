@@ -191,6 +191,52 @@ for _p in "$CONF/sip_profiles/internal.xml" "$CONF/sip_profiles/external.xml"; d
   fi
 done
 
+# 3.9) 注册有效期 + OPTIONS 探活。
+#      背景：终端 App 被系统挂起后不会发 unregister，注册记录按 60 分钟有效期
+#      一直挂着（僵尸注册）。打过去时 FreeSWITCH 往已经没人听的 NAT 端口发 INVITE，
+#      UDP 重传 5 次（0.5/1.5/3.5/7.5 秒）后放弃，主叫只听到 7 秒本地回铃就被挂，
+#      表现为"响两声就断"，但 CDR 里 answer_stamp 是 1970、billsec=0。
+#      两条一起用：有效期压到 3 分钟，僵尸最多赖 3 分钟；同时每 30 秒 OPTIONS 探活，
+#      探不到就标记 down，bridge 直接快速失败，不会空响 7 秒。
+#      sip-expires-min 保持 60，避免部分客户端请求过短的有效期。
+#      注意：这两类参数属于 SIP profile，改完必须重启 profile（容器重启即可），
+#      不能靠 reloadxml 热更。
+if [ -f "$INTP" ]; then
+  if ! grep -q 'sip-expires-max' "$INTP"; then
+    awk 'index($0,"</settings>")>0 && !done {
+      print "    <param name=\"sip-expires-max\" value=\"180\"/>"
+      print "    <param name=\"sip-expires-default\" value=\"120\"/>"
+      print "    <param name=\"all-reg-options-ping\" value=\"true\"/>"
+      print "    <param name=\"ping\" value=\"30\"/>"
+      done=1
+    } {print}' "$INTP" > "$INTP.tmp" && mv "$INTP.tmp" "$INTP"
+    echo "fix-conf: internal.xml 已钉注册有效期(180s)与 OPTIONS 探活(30s)"
+  fi
+fi
+
+# 3.10) FusionPBX 的 app.lua 软链 + lua 搜索路径 + mod_shout（录音 mp3）
+#      mod_lua 默认只找 /etc/freeswitch/scripts/，FusionPBX 的 app.lua 在
+#      /var/www/fusionpbx/app/switch/resources/scripts/，不软链的话
+#      lua app.lua failure_handler 直接报 cannot open，bridge 失败后掉到 voicemail。
+#      mod_shout 未加载时 record_ext=mp3 录音全部失败（Invalid file format [mp3]）。
+if [ -d /var/www/fusionpbx ]; then
+  mkdir -p "$CONF/scripts"
+  ln -sf /var/www/fusionpbx/app/switch/resources/scripts/app.lua "$CONF/scripts/app.lua"
+  LC="$CONF/autoload_configs/lua.conf.xml"
+  if [ -f "$LC" ] && ! grep -q 'switch/resources/scripts/?' "$LC"; then
+    awk 'index($0,"</settings>")>0 && !done {
+      print "    <param name=\"script-directory\" value=\"/var/www/fusionpbx/app/switch/resources/scripts/?.lua\"/>"
+      done=1
+    } {print}' "$LC" > "$LC.tmp" && mv "$LC.tmp" "$LC"
+    echo "fix-conf: lua.conf.xml 已加 /var/www/fusionpbx 搜索路径"
+  fi
+fi
+MS="$CONF/autoload_configs/modules.conf.xml"
+if [ -f "$MS" ] && grep -q '<!--<load module="mod_shout"/>-->' "$MS"; then
+  sed -i 's|<!--<load module="mod_shout"/>-->|<load module="mod_shout"/>|' "$MS"
+  echo "fix-conf: 已启用 mod_shout"
+fi
+
 # 4) internal profile 带 wss 绑定（7443），没有证书会整个 profile 创建失败：
 #    "[ERR] Error Creating SIP UA for profile: internal ... Bad WSS.PEM certificate"
 #    生成一张自签证书，wss.pem = 证书 + 私钥拼接（FS 要求）。

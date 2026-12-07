@@ -17,7 +17,9 @@
 # fs-pbx：每分钟把面板里改过的分机/拨号方案同步成 FreeSWITCH 配置。
 # 脚本自带变更检测，没改动时一个文件都不碰、也不重载，所以跑得再勤也没开销。
 # 日志用 > 覆盖写，只留最近一次的结果，不会越长越大。
-*	*	*	*	*	php /usr/local/bin/fs-pbx-sync-conf.php --reload > /var/log/fs-pbx-sync.log 2>&1; /usr/local/bin/fs-pbx-net-conf.sh >> /var/log/fs-pbx-net.log 2>&1
+# fs-pbx：配置同步不再轮询 —— 由常驻进程 fs-pbx-cfgwatch 监听 PG 通知，改动即同步。
+# 这里只保留"公网 IP / ACL 巡检"，它管的是环境变化（机器换了弹性 IP），不是配置。
+*	*	*	*	*	/usr/local/bin/fs-pbx-net-conf.sh >> /var/log/fs-pbx-net.log 2>&1
 
 # 封禁名单：每分钟清一次过期项（mod_blacklist 不认 TTL）
 * * * * * php /var/www/pbxapi/bin/blocklist-gc.php >/dev/null 2>&1

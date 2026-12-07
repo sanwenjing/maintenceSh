@@ -1,0 +1,6 @@
+#!/bin/sh
+# s6 会把容器环境变量放在这里，普通 sh 不会自动继承，手动搬一遍
+for f in /var/run/s6/container_environment/FPBX_*; do
+  [ -f "$f" ] && export "$(basename "$f")=$(cat "$f")"
+done
+exec php /usr/local/bin/fs-pbx-cfgwatch.php

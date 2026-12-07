@@ -20,6 +20,7 @@ RD=${FPBX_KEEP_RECORDINGS_DAYS:-30}
 CD=${FPBX_KEEP_CDR_DAYS:-30}
 VD=${FPBX_KEEP_VOICEMAIL_DAYS:-30}
 MD=${FPBX_KEEP_MISC_DAYS:-30}
+SD=${FPBX_KEEP_SMS_DAYS:-30}
 
 DB_HOST=${FPBX_DB_HOST:-127.0.0.1}
 DB_NAME=${FPBX_DB_NAME:-fusionpbx}
@@ -34,7 +35,7 @@ log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
 export PGPASSWORD="$DB_PASS"
 q() { psql -h "$DB_HOST" -U "$DB_USER" -d "$DB_NAME" -qtAX -c "$1" 2>/dev/null; }
 
-log "开始清理（录音 ${RD} 天 / CDR ${CD} 天 / 留言 ${VD} 天）"
+log "开始清理（录音 ${RD} 天 / CDR ${CD} 天 / 留言 ${VD} 天 / 短信 ${SD} 天）"
 
 # ---- 1) 通话录音：先删文件，再删记录 ----
 if [ -d "$REC_DIR" ]; then
@@ -88,7 +89,8 @@ log "缓存与 /tmp 已清"
 
 # 几个自写脚本的小日志，超过 2MB 直接清空（内容只有最近一次结果，没有追溯价值）
 for f in /var/log/fs-pbx-cleanup.log /var/log/fs-pbx-sync.log \
-         /var/log/fs-pbx-net.log /var/log/fs-pbx-logrotate.log; do
+         /var/log/fs-pbx-net.log /var/log/fs-pbx-logrotate.log \
+         /var/log/freeswitch/pbx-sms.log; do
   [ -f "$f" ] || continue
   sz=$(wc -c < "$f" 2>/dev/null || echo 0)
   if [ "$sz" -gt 2097152 ]; then
@@ -96,6 +98,10 @@ for f in /var/log/fs-pbx-cleanup.log /var/log/fs-pbx-sync.log \
     log "已清空 $f"
   fi
 done
+
+# ---- 6.5) SIP 短信记录（只记文字，其他类型只有元数据）----
+r=$(q "DELETE FROM v_pbx_sms WHERE created_at < now() - interval '$SD days'; SELECT 'ok';")
+log "短信记录：$([ -n "$r" ] && echo 已清理 || echo 跳过（表不存在）)"
 
 # ---- 8) 汇总 ----
 log "磁盘：$(df -h /var/lib/freeswitch 2>/dev/null | tail -1 | awk '{print $3" used / "$4" avail"}')  数据库：$(q "SELECT pg_size_pretty(pg_database_size('$DB_NAME'));")"

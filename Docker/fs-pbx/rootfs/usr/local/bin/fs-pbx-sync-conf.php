@@ -164,7 +164,7 @@ foreach ($domains as $d) {
     }
 
     foreach (glob("$dir/v_*.xml") ?: [] as $old) {
-        if (!isset($expectExt[basename($old)])) { @unlink($old); }
+        if (!isset($expectExt[basename($old)])) { @unlink($old); $GLOBALS['changed']++; }
     }
     foreach ($expectExt as $fn => $content) {
         put_file("$dir/$fn", $content);
@@ -217,7 +217,7 @@ foreach ($domains as $d) {
     if ($current !== $expect) {
         if (!is_dir($dpDir)) { mkdir($dpDir, 0750, true); }
         foreach (array_keys($current) as $oldName) {
-            if (!isset($expect[$oldName])) { @unlink("$dpDir/$oldName"); }
+            if (!isset($expect[$oldName])) { @unlink("$dpDir/$oldName"); $GLOBALS['changed']++; }
         }
         foreach ($expect as $fname => $content) {
             put_file("$dpDir/$fname", $content);
@@ -232,9 +232,80 @@ foreach ($domains as $d) {
     say("域 {$name}：分机 " . count($exts) . " 个，拨号方案 " . count($dps) . " 条");
 }
 
+// ---- 外线网关 ----
+// external profile 的 XML 里本来就有 <X-PRE-PROCESS cmd="include" data="external/*.xml"/>，
+// 所以只要往 sip_profiles/<profile>/ 写文件，reloadxml + rescan 就能把它注册上去。
+// 不需要碰 profile 本身，也不需要重启服务。
+$gwByProfile = [];
+try {
+    $gws = $pdo->query("SELECT * FROM v_gateways WHERE enabled = 'true' ORDER BY gateway")->fetchAll(PDO::FETCH_ASSOC);
+} catch (Throwable $e) {
+    $gws = [];
+}
+foreach ($gws as $g) {
+    $name = trim((string)($g['gateway'] ?? ''));
+    if ($name === '') { continue; }
+    $prof = preg_replace('/[^A-Za-z0-9_-]/', '', (string)($g['profile'] ?? '')) ?: 'external';
+    $gwByProfile[$prof][$name] = $g;
+}
+
+// 要清理的 profile 目录 = 数据里有的 ∪ 磁盘上已经存在的（否则删掉最后一个网关就没人清）
+$profDirs = [];
+foreach (glob("$conf/sip_profiles/*", GLOB_ONLYDIR) ?: [] as $d) { $profDirs[basename($d)] = true; }
+foreach (array_keys($gwByProfile) as $p) { $profDirs[$p] = true; }
+
+$expectGwFiles = [];
+foreach (array_keys($profDirs) as $prof) {
+    $list = $gwByProfile[$prof] ?? [];
+    $dir = "$conf/sip_profiles/$prof";
+    if (!is_dir($dir)) { mkdir($dir, 0770, true); }
+    $expect = [];
+    foreach ($list as $name => $g) {
+        $p = ['  <param name="register" value="' . (is_true($g['register'] ?? 'true') ? 'true' : 'false') . '"/>'];
+        foreach ([
+            'username'        => 'username',
+            'password'        => 'password',
+            'realm'           => 'realm',
+            'from-user'       => 'from_user',
+            'from-domain'     => 'from_domain',
+            'proxy'           => 'proxy',
+            'outbound-proxy'  => 'outbound_proxy',
+            'extension'       => 'extension',
+            'context'         => 'context',
+            'register-transport' => 'register_transport',
+            'contact-params'  => 'contact_params',
+        ] as $k => $col) {
+            $v = $g[$col] ?? '';
+            if ($v !== '' && $v !== null) {
+                $p[] = '  <param name="' . $k . '" value="' . xmlv($v) . '"/>';
+            }
+        }
+        if (!empty($g['register_expires'])) {
+            $p[] = '  <param name="expire-seconds" value="' . xmlv($g['register_expires']) . '"/>';
+        }
+        if (!empty($g['caller_id_in_from'])) {
+            $p[] = '  <param name="caller-id-in-from" value="' . (is_true($g['caller_id_in_from']) ? 'true' : 'false') . '"/>';
+        }
+        if (!empty($g['distinct_to'])) {
+            $p[] = '  <param name="distinct-to" value="' . (is_true($g['distinct_to']) ? 'true' : 'false') . '"/>';
+        }
+        $expect["{$name}.xml"] = '<gateway name="' . xmlv($name) . "\">\n" . implode("\n", $p) . "\n</gateway>\n";
+    }
+    foreach (glob("$dir/*.xml") ?: [] as $old) {
+        // 只清我们自己生成的，别碰 profile 自带的文件
+        if ($old === "$conf/sip_profiles/{$prof}.xml") { continue; }
+        if (!isset($expect[basename($old)])) { @unlink($old); $GLOBALS['changed']++; }
+    }
+    foreach ($expect as $fn => $content) {
+        put_file("$dir/$fn", $content);
+    }
+    $expectGwFiles[$prof] = count($expect);
+}
+say('网关：' . ($expectGwFiles ? json_encode($expectGwFiles, JSON_UNESCAPED_UNICODE) : '0 条'));
+
 // 权限：面板(nginx)要能写，FS(freeswitch)要能读
-@system("chown -R nginx:freeswitch '$conf/directory' '$conf/dialplan' 2>/dev/null");
-@system("chmod -R u+rwX,g+rX,o-rwx '$conf/directory' '$conf/dialplan' 2>/dev/null");
+@system("chown -R nginx:freeswitch '$conf/directory' '$conf/dialplan' '$conf/sip_profiles' 2>/dev/null");
+@system("chmod -R u+rwX,g+rX,o-rwx '$conf/directory' '$conf/dialplan' '$conf/sip_profiles' 2>/dev/null");
 
 if ($reload && $GLOBALS['changed'] > 0) {
     @system('fs_cli -x reloadxml >/dev/null 2>&1');

@@ -4270,6 +4270,26 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(obj, ensure_ascii=False),
                    "application/json; charset=utf-8")
 
+    def _groom(self):
+        """手动让它清一遍记忆。dry=1 只看不动。GET / POST 都能调。"""
+        if not self._key_ok():
+            self._err(401, "invalid_key", "凭据无效")
+            return
+        qs = {}
+        if "?" in self.path:
+            for kv in self.path.split("?", 1)[1].split("&"):
+                _k, _, _v = kv.partition("=")
+                qs[_k] = urllib.parse.unquote(_v)
+        who = qs.get("id") or "p_1001"
+        try:
+            res = d_groom.run(MEM_DB, who,
+                              ask=lambda m, sy: llm_chat(m, sy, timeout=20, max_tokens=400),
+                              dry=(qs.get("dry") == "1"))
+        except Exception as e:
+            self._err(500, "groom_failed", str(e)[:120])
+            return
+        self._ok(res)
+
     def _ok(self, data, code=200):
         self._json(code, {"ok": True, "data": data})
 
@@ -4312,6 +4332,8 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.startswith("/openapi.json"):
             self._send(200, json.dumps(d_apidoc.openapi(), ensure_ascii=False),
                        "application/json; charset=utf-8")
+        elif self.path.startswith("/groom"):
+            self._groom()
         elif self.path.startswith("/hooks"):
             if not self._key_ok():
                 self._err(401, "invalid_key", "凭据无效")
@@ -4441,23 +4463,7 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n) if n else b""
         if self.path.startswith("/groom"):
-            if not self._key_ok():
-                self._err(401, "invalid_key", "凭据无效")
-                return
-            qs = {}
-            if "?" in self.path:
-                for kv in self.path.split("?", 1)[1].split("&"):
-                    _k, _, _v = kv.partition("=")
-                    qs[_k] = urllib.parse.unquote(_v)
-            who = qs.get("id") or "p_1001"
-            try:
-                res = d_groom.run(MEM_DB, who,
-                                  ask=lambda m, sy: llm_chat(m, sy, timeout=20, max_tokens=400),
-                                  dry=(qs.get("dry") == "1"))
-            except Exception as e:
-                self._err(500, "groom_failed", str(e)[:120])
-                return
-            self._ok(res)
+            self._groom()
             return
         if self.path.startswith("/hooks"):
             if not self._key_ok():

@@ -1,0 +1,10 @@
+# fs-voice 2.13 —— 只在 2.12 底座上换业务代码
+#
+# 为什么这么打：2.13 相对 2.12 只有 app/ 变了（agentloop/brief/groom/hooks/apidoc 等）。
+# 而 Dockerfile 里 whisper.cpp 与 pjproject 的源码都要从 ghproxy 外网拉，
+# 2026-12-07 构建机访问不通（HTTP 500），完整重编必然失败；且此时 WITH_LOCAL_ASR=0、
+# whisper-cli 本来就在最终阶段被删掉，pjproject 的产物与 2.12 完全一致。
+# 所以直接以 2.12 为底、只重铺 app/，产物与「完整重编成功」应无差别。
+# 等外网恢复、或确实要开本地 ASR 时，再用 Dockerfile 完整重编一版。
+FROM repo.local.com/fs-voice:2.12
+COPY app/ /opt/voice/app/

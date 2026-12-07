@@ -136,6 +136,19 @@ def hint_for(num=""):
     return ""
 
 
+def bad_streak(num="", kinds=("no_answer", "rejected", "announcement")):
+    """这个号最近连着几通没接到人。号码本身的问题，再拨也不会有别的结果。"""
+    n = 0
+    for ev in reversed(all_events()):
+        if str(ev.get("to")) != str(num):
+            continue
+        if str(ev.get("reason")) in kinds:
+            n += 1
+        else:
+            break
+    return n
+
+
 def verdict(ask, to="", reason="", text="", tried=None, who="", facts="", now_text=""):
     """问它：这个号没接，要不要换一个、换哪个。
 
@@ -178,7 +191,8 @@ def verdict(ask, to="", reason="", text="", tried=None, who="", facts="", now_te
 
 
 def _reason_cn(reason):
-    return {"no_answer": "没人接", "rejected": "被拒接", "bad_target": "号不存在"}.get(
+    return {"no_answer": "没人接", "rejected": "被拒接", "bad_target": "号不存在",
+            "announcement": "电话里是自动播报，没接到人"}.get(
         str(reason or ""), str(reason or "没接通"))
 
 

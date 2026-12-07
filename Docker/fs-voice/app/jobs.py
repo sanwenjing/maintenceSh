@@ -110,6 +110,14 @@ def mark_done(job_id, transcript="", audio_url="", duration=0):
                   ended_at=now(), reason="")
 
 
+def mark_answered(job_id, kind="", notified=None):
+    """记下「谁接的」。状态不动：接通这件事是真的，不能因为对面是机器就改成失败。"""
+    kw = {"answered_by": str(kind or "")}
+    if notified is not None:
+        kw["notified"] = bool(notified)
+    return _patch(job_id, **kw)
+
+
 def mark_failed(job_id, reason):
     return _patch(job_id, state="failed", detail="", reason=reason, ended_at=now())
 
@@ -170,7 +178,10 @@ PUBLIC_FIELDS = ("job_id", "state", "detail", "to", "ref", "robot", "collect",
                  # 2026-12-06 调用方要"当时播了什么"：
                  # text 是请求里让说的事，spoken 是接通后真正念出来的第一句
                  # （外呼开场由模型现写，两者常常不一样）。
-                 "text", "spoken")
+                 "text", "spoken",
+                 # 2026-12-07：接通不等于通知到。谁接的（人／自动播报／语音信箱），
+                 # 以及到底有没有通知到人，由模型看材料判，这里只记它的结论。
+                 "answered_by", "notified")
 
 
 def public(j):

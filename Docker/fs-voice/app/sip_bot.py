@@ -47,6 +47,7 @@ from darling import auth as d_auth, intent
 from darling import apidoc as d_apidoc, groom as d_groom, hooks as d_hooks
 from darling import reach as d_reach
 from darling import outbox as d_outbox
+from darling import answer as d_answer
 from darling import (agentloop, brief as dbrief, confirm, dialogue, hold, identity,
                      learn, memory, org, policy, receipts, share, skills, smsstore,
                      store, websearch)
@@ -3130,6 +3131,17 @@ class BotCall(pj.Call):
             if status == 200 and self.connected_at:
                 jobstore.mark_done(self.job_id, transcript="\n".join(said)[-2000:],
                                    audio_url=audio_url, duration=secs)
+                # 接通不等于通知到：谁接的（人／自动播报／语音信箱）交给模型判
+                try:
+                    _turns = [("other" if h.get("role") == "user" else "me",
+                               str(h.get("content") or "")) for h in hist]
+                    _to = str((getattr(self, "brief", {}) or {}).get("num") or "")
+                    _sp = str(getattr(self, "outbound_text", "") or "")
+                    threading.Thread(target=_judge_answered,
+                                     args=(self.job_id, _to, _turns, secs, _sp),
+                                     daemon=True).start()
+                except Exception as e:
+                    log("判接待方失败：", e)
             else:
                 if status in (403, 486, 603):
                     reason = "rejected"
@@ -3829,6 +3841,65 @@ class Bot:
         threading.Thread(target=watch, daemon=True).start()
 
 
+def _judge_answered(job_id, to, turns, seconds=0, spoken=""):
+    """这通是谁接的、话有没有真的通知到人——由模型看材料判。
+
+    代码只做三件事：把材料递过去、把它判的结论记进台账、按结论决定
+    要不要把待办退回去、要不要换号。判断本身一行 if 都不替它做。
+    """
+    try:
+        pid, _ = identity.resolve(to) if to else (None, "")
+        who = str(((identity.get_person(pid) or {}).get("name")) or "") if pid else ""
+        v = d_answer.verdict(
+            ask=lambda m, sy: llm_chat([{"role": "user", "content": "这通是谁接的？"}],
+                                       sy + "\n" + m, timeout=25, max_tokens=200),
+            turns=turns, seconds=seconds, who=who, spoken=spoken)
+        kind = str(v.get("answered_by") or "human")
+        log("接待方判定：%s（通知到=%s）%s" % (kind, v.get("notified"), v.get("why")))
+        try:
+            jobstore.mark_answered(job_id, kind, bool(v.get("notified")))
+        except Exception as e:
+            log("记接待方失败：", e)
+        if kind == "voicemail":
+            log("进了语音信箱：话留下了，算通知到，不再换号")
+            return
+        if kind == "human" and v.get("notified"):
+            return
+        # 自动播报，或者人接了但没听进去：这不能算交代过
+        _reopen_job_task(job_id, v.get("why") or "电话里是自动播报，没通知到人")
+        if kind == "announcement":
+            _after_unreachable(to, "announcement", spoken, job_id, seconds)
+    except Exception as e:
+        log("接待方判定出错：", e)
+
+
+def _reopen_job_task(job_id, why=""):
+    """没通知到人，挂在它名下的待办就退回去。播报听完不等于提醒到了。"""
+    try:
+        ref = str((jobstore.get(job_id) or {}).get("ref") or "")
+        if not ref.startswith("task-"):
+            return
+        tid = ref.split("-", 1)[1]
+        tasks = tasks_all()
+        hit = None
+        for t in tasks:
+            if str(t.get("id")) == tid:
+                t["status"] = "pending"
+                t["result"] = ""
+                t["reopened_at"] = store.now_str()
+                t["reopen_reason"] = str(why)[:120]
+                hit = t
+        if not hit:
+            return
+        with open(store_path("tasks.jsonl"), "w", encoding="utf-8") as f:
+            for t in tasks:
+                f.write(json.dumps(t, ensure_ascii=False) + "\n")
+        report("task_reopened", hit)
+        log("待办 %s 退回未完成：%s" % (tid, str(why)[:40]))
+    except Exception as e:
+        log("退回待办失败：", e)
+
+
 def _after_unreachable(to, reason, text, job_id, seconds=0):
     """没接通之后：记事实，再问它自己要不要换个号。
 
@@ -3844,6 +3915,11 @@ def _after_unreachable(to, reason, text, job_id, seconds=0):
     def _go():
         try:
             tried = d_reach.tried(text)
+            if d_reach.bad_streak(to) >= 2:
+                log("这个号连着两通都没接到人，不再试它")
+                report("call_unreachable", {"to": to, "reason": reason,
+                                            "text": str(text)[:120], "why": "该号连续未接通"})
+                return
             if len(tried) >= 3:
                 log("这件事已经试过 %d 个号，不再自动换" % len(tried))
                 report("call_unreachable", {"to": to, "reason": reason,

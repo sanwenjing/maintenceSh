@@ -28,6 +28,7 @@ API = [
     ("GET", "/jobs", True, "通话记录：谁打给谁、多久、整段转写、录音地址、当时说了什么",
      "", '{"ok":true,"data":{"items":[{"job_id":"j_43ee76fc","duration":53,'
      '"text":"请求里让说的事","spoken":"接通后真正念出来的第一句",'
+     '"answered_by":"human|announcement|voicemail","notified":true,'
      '"transcript":"…","audio_url":"/jobs/j_43ee76fc/audio"}],'
      '"total":1,"limit":50,"offset":0}}'),
     ("GET", "/persons", True, "认得的联系人", "", '{"ok":true,"data":[{"id":"p_1001","name":"王辉"}]}'),

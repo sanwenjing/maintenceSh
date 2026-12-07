@@ -17,6 +17,8 @@ API = [
      '{"id":"T031","status":"pending","due_at":"2026-12-06 15:00:00"}'),
     ("POST", "/tasks/done", True, "手动把一条待办标成办完",
      '{"id":"T031","result":"我办完了"}', '{"ok":true}'),
+    ("POST", "/reload", True, "自己重启一下（改结构代码后用；通话中拒绝，加 ?force=1 强来）",
+     '{"force": false}', '{"ok":true,"data":{"restarting":true}}'),
     ("POST", "/message", True, "发一条短信（只有文字；座机发不了）",
      '{"to":"1001","text":"快递到了，放门口柜子","ref":"express-1207"}',
      '{"ok":true,"data":{"message_id":"m_1a2b3c4d","to":"1001","text":"…",'

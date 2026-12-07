@@ -8,7 +8,7 @@
 
 services:
   fs-voice2:
-    image: repo.local.com/fs-voice:2.12
+    image: repo.local.com/fs-voice:2.13
     container_name: fs-voice2
     restart: unless-stopped
     network_mode: host

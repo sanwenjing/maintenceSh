@@ -97,17 +97,28 @@ foreach ($domains as $d) {
         $uuid = $st->fetchColumn();
         if ($uuid) {
             // 内容随镜像升级同步；顺序号也纠正
-            $pdo->prepare("UPDATE v_dialplans SET dialplan_xml = :x, dialplan_order = :o,
-                           dialplan_enabled = true WHERE dialplan_uuid = :u")
-                ->execute([':x' => $xml, ':o' => $order, ':u' => $uuid]);
+            try {
+                $pdo->prepare("UPDATE v_dialplans SET dialplan_xml = :x, dialplan_order = :o,
+                               dialplan_enabled = true WHERE dialplan_uuid = :u")
+                    ->execute([':x' => $xml, ':o' => $order, ':u' => $uuid]);
+            } catch (Throwable $e) {
+                say("域 {$d['domain_name']}：更新 {$name} 失败：" . $e->getMessage());
+            }
         } else {
-            $pdo->prepare("INSERT INTO v_dialplans
-                (dialplan_uuid, domain_uuid, dialplan_name, dialplan_order, dialplan_enabled,
-                 dialplan_context, dialplan_xml, app_uuid, insert_date)
-                VALUES (gen_random_uuid(), :d, :n, :o, true, :c, :x, NULL, now())")
-                ->execute([':d' => $d['domain_uuid'], ':n' => $name, ':o' => $order,
-                           ':c' => $d['domain_name'], ':x' => $xml]);
-            say("域 {$d['domain_name']}：新增拨号规则 {$name}（order {$order}）");
+            // 注意：不要显式塞 app_uuid=NULL。老库（0.69 建起来的）里这列是
+            // NOT NULL，显式 NULL 会覆盖默认值直接报错，整个脚本在这里中断，
+            // 表现为「默认设置插进去了、拨号规则一条没有」。
+            try {
+                $pdo->prepare("INSERT INTO v_dialplans
+                    (dialplan_uuid, domain_uuid, dialplan_name, dialplan_number, dialplan_order,
+                     dialplan_enabled, dialplan_context, dialplan_continue, dialplan_xml, insert_date)
+                    VALUES (gen_random_uuid(), :d, :n, '', :o, true, :c, 'false', :x, now())")
+                    ->execute([':d' => $d['domain_uuid'], ':n' => $name, ':o' => $order,
+                               ':c' => $d['domain_name'], ':x' => $xml]);
+                say("域 {$d['domain_name']}：新增拨号规则 {$name}（order {$order}）");
+            } catch (Throwable $e) {
+                say("域 {$d['domain_name']}：新增 {$name} 失败：" . $e->getMessage());
+            }
         }
     }
 }

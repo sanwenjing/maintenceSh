@@ -334,9 +334,9 @@
   <X-PRE-PROCESS cmd="set" data="ca-ring=%(2000,4000,440,480)"/>
   <X-PRE-PROCESS cmd="set" data="cn-ring=%(1000,4000,450)"/>
   <!-- fs-pbx: 全局默认回铃（覆盖未显式 set ringback 的拨号计划） -->
-  <X-PRE-PROCESS cmd="set" data="ringback=${cn-ring}"/>
+  <X-PRE-PROCESS cmd="set" data="ringback=tone_stream://%(1000,4000,450)"/>
   <!-- fs-pbx: 转接等待音同步用回铃，hold_music 指向的 moh 目录为空会是全静音 -->
-  <X-PRE-PROCESS cmd="set" data="transfer_ringback=${cn-ring}"/>
+  <X-PRE-PROCESS cmd="set" data="transfer_ringback=tone_stream://%(1000,4000,450)"/>
   <X-PRE-PROCESS cmd="set" data="cy-ring=%(1500,3000,425)"/>
   <X-PRE-PROCESS cmd="set" data="cz-ring=%(1000,4000,425)"/>
   <X-PRE-PROCESS cmd="set" data="de-ring=%(1000,4000,425)"/>

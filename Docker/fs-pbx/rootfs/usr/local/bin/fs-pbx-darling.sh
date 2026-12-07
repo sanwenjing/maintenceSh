@@ -89,26 +89,11 @@ ins() { # $1=name $2=order $3=xml（不含外层 include，sync 会自己包）
         '$1', '', false, $2, true, \$xml\$$xml\$xml\$, '达令底座', now());" >/dev/null
 }
 
-# 2.1 无人接听 → 语音留言（覆盖 10XX 的内部互拨，接不通就进信箱）
-ins darling_voicemail 880 '<include>
-  <extension name="darling_voicemail" continue="false">
-    <condition field="destination_number" expression="^(10[0-9][0-9])$">
-      <action application="set" data="call_timeout=25"/>
-      <action application="set" data="hangup_after_bridge=true"/>
-      <action application="set" data="continue_on_fail=true"/>
-      <action application="set" data="vm_profile=default"/>
-      <action application="bridge" data="user/${destination_number}@${domain_name}"/>
-      <action application="answer"/>
-      <action application="sleep" data="600"/>
-      <action application="voicemail" data="default ${domain_name} ${destination_number}"/>
-    </condition>
-  </extension>
-</include>'
 
 # 2.2 SIP 短信：MESSAGE 直接投到分机的注册联系地址
 ins darling_message 885 '<include>
   <extension name="darling_message" continue="false">
-    <condition field="destination_number" expression="^(10[0-9][0-9])$">
+    <condition field="destination_number" expression="^(100[45])$">
       <condition field="${sip_req_method}" expression="^MESSAGE$">
         <action application="set" data="hangup_after_bridge=true"/>
         <action application="set" data="continue_on_fail=false"/>

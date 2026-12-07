@@ -4477,7 +4477,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             log("发短信失败：", e)
             why = str(e)[:80]
-        ok = str(code or "") == "200"
+        ok = str(code or "").startswith("2")   # FreeSWITCH 回的是 202 Accepted，不是 200
         rec = {"message_id": mid, "to": to, "text": text, "chars": len(text),
                "truncated": truncated, "ref": ref, "ok": ok,
                "status": str(code or ""), "parts": 1,
@@ -4496,9 +4496,10 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             log("回调事件失败：", e)
         if not ok:
+            _why1 = " ".join(str(why or "").split())[:60]
             self._err(502, "send_failed",
                       "短信没发出去（状态码 %s%s）" % (code or "无响应",
-                                                    ("，" + why) if why else ""))
+                                                    ("，" + _why1) if _why1 else ""))
             return
         self._ok(rec, 202)
 

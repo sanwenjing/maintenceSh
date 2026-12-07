@@ -45,6 +45,7 @@ import sipmsg
 import jobs as jobstore
 from darling import auth as d_auth, intent
 from darling import apidoc as d_apidoc, groom as d_groom, hooks as d_hooks
+from darling import reach as d_reach
 from darling import (agentloop, brief as dbrief, confirm, dialogue, hold, identity,
                      learn, memory, org, policy, receipts, share, skills, smsstore,
                      store, websearch)
@@ -966,7 +967,8 @@ def build_brief(num, text="", job_id="", incoming=False):
             who = str((identity.get_person(pid) or {}).get("name") or "")
         return dbrief.build(num, text=text, task=task, tasks=mine,
                             chats=chats, facts=facts, voice=VOICE_NAME,
-                            who=who, incoming=incoming)
+                            who=who, incoming=incoming,
+                            reach=d_reach.hint_for(num))
     except Exception as e:
         log("备课失败：", e)
         return {}
@@ -3135,6 +3137,15 @@ class BotCall(pj.Call):
                 else:
                     reason = "no_answer"
                 jobstore.mark_failed(self.job_id, reason)
+                # 没接通不是这通就完了：记下来，问它自己要不要换个号再打
+                try:
+                    _to = str((getattr(self, "brief", {}) or {}).get("num") or "")
+                    _txt = str(getattr(self, "outbound_text", "") or "")
+                    if not _txt:
+                        _txt = str((getattr(self, "brief", {}) or {}).get("why") or "")
+                    _after_unreachable(_to, reason, _txt, self.job_id, secs)
+                except Exception as e:
+                    log("未接后续失败：", e)
         except Exception as e:
             log("任务收尾失败：", e)
 
@@ -3815,6 +3826,51 @@ class Bot:
             except Exception:
                 pass
         threading.Thread(target=watch, daemon=True).start()
+
+
+def _after_unreachable(to, reason, text, job_id, seconds=0):
+    """没接通之后：记事实，再问它自己要不要换个号。
+
+    换不换、换哪个是它的事；代码只守三件小事：同一件事最多三个人次、
+    已经试过的号不再拨、每次拨号仍然走 call_out 那条限流（八通保险丝照旧）。
+    """
+    try:
+        d_reach.record(to=to, reason=reason, seconds=seconds, job_id=job_id, text=text)
+    except Exception as e:
+        log("记未接失败：", e)
+        return
+
+    def _go():
+        try:
+            tried = d_reach.tried(text)
+            if len(tried) >= 3:
+                log("这件事已经试过 %d 个号，不再自动换" % len(tried))
+                report("call_unreachable", {"to": to, "reason": reason,
+                                            "tried": tried, "text": str(text)[:120]})
+                return
+            pid, _ = identity.resolve(to) if to else (None, "")
+            facts = memory.prompt_block(MEM_DB, pid) if pid else ""
+            who = ""
+            if pid:
+                who = str(((identity.get_person(pid) or {}).get("name")) or "")
+            v = d_reach.verdict(
+                ask=lambda m, sy: llm_chat([{"role": "user", "content": "该换号吗？"}], sy + "\n" + m,
+                                           timeout=20, max_tokens=200),
+                to=to, reason=reason, text=text, tried=tried, who=who, facts=facts)
+            nxt = str(v.get("retry_to") or "")
+            why = str(v.get("why") or "")
+            if not nxt:
+                log("它不换号：%s" % why)
+                report("call_unreachable", {"to": to, "reason": reason, "tried": tried,
+                                            "text": str(text)[:120], "why": why})
+                return
+            log("它决定换 %s 再打一次：%s" % (nxt, why))
+            report("call_retry", {"from": to, "to": nxt, "why": why, "text": str(text)[:120]})
+            BOT.call_out(nxt, text)
+        except Exception as e:
+            log("换号判断失败：", e)
+
+    threading.Thread(target=_go, daemon=True).start()
 
 
 # ---------- 自己的待办自己办 ----------

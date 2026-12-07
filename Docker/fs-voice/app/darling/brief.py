@@ -97,7 +97,7 @@ def task_line(t):
 
 
 def build(num="", text="", task=None, tasks=None, chats=None, facts="",
-          voice="", who="", incoming=False, now=None):
+          voice="", who="", incoming=False, now=None, reach=""):
     """拼一份备课。调用方只管把料递进来，措辞全在这儿。"""
     task = task or {}
     kind = str(task.get("kind") or "")
@@ -139,6 +139,7 @@ def build(num="", text="", task=None, tasks=None, chats=None, facts="",
                      if str(t.get("status")) == "done" and str(t.get("result") or "").strip()],
         "chats": chat_lines(chats),
         "facts": str(facts or "").strip(),
+        "reach": str(reach or "").strip(),
         "opening": opening(voice, body, kind) if (kind == "callback" and not incoming) else "",
         "at": (now or store.local_now()).strftime("%m-%d %H:%M"),
     }
@@ -155,6 +156,8 @@ def render(b):
     L.append(b.get("why") or "")
     if b.get("who"):
         L.append("对方是%s（%s）。" % (b["who"], b.get("num") or ""))
+    if b.get("reach"):
+        L.append(b["reach"])
     if b.get("facts"):
         L.append(b["facts"])
     if b.get("delegating"):

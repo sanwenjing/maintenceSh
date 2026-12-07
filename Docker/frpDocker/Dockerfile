@@ -1,50 +1,65 @@
-FROM	repo.local.com/alpine:3.9.0
-#FROM	docker.io/gliderlabs/alpine
-MAINTAINER SANWENJING <sanwenjing@163.com>
-ENV TZ "Asia/Shanghai"
-ENV frp /usr/program/frpproxy
-#EXPOSE 80 9000
-#modify the repo for apk
-RUN sed -i "s/alpine.gliderlabs.com/mirrors.aliyun.com/g" /etc/apk/repositories
+# frpc —— 只负责把本机端口挂出去，配置由 Host 后台下发
+#
+# 结构：底座 alpine:v3.23 + frpc 二进制 + frpc-agent（Go 静态编译，零第三方依赖）
+# 体积：8.4MB + 17MB + ~2MB(压缩后的 agent) + tzdata，目标 35MB 以内。
+# 一个入站端口都不开：frpc 只出站，管理面（7400）绑回环。
+FROM repo.local.com/alpine:v3.23 AS builder
 
-RUN apk update && \
-apk add --no-cache tzdata && \ 
-cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && \
-echo "Asia/Shanghai"> /etc/timezone 
+RUN sed -i "s|https://dl-cdn.alpinelinux.org|http://repo.local.com:8080|g" /etc/apk/repositories \
+ && apk add --no-cache go \
+ && rm -rf /var/cache/apk/* /tmp/*
 
-#install php7 and nginx
-#RUN apk add --no-cache php7 nginx php7-mysqli php7-pdo_mysql php7-fpm php7-gd php7-mbstring \
-#php7-pear php7-xml php7-xmlrpc php7-phar php7-pecl-apcu php7-opcache php7-dom \
-#php7-json php7-simplexml php7-curl php7-iconv php7-imap \
-#php7-ldap php7-zlib php7-intl php7-session php7-memcached \
-#&& \
-#mkdir /run/nginx && \
-#touch /run/nginx/nginx.pid
+WORKDIR /src
+COPY agent/ /src/
+
+ARG AGENT_VERSION=dev
+# 只用标准库：构建机不通 proxy.golang.org，没有任何 go.sum 依赖。
+# 单元测试失败就不出镜像 —— 比构建完再发现问题便宜。
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet ./... \
+ && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go test ./... \
+ && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
+      -ldflags "-s -w -X main.agentVersion=${AGENT_VERSION}" \
+      -o /out/frpc-agent .
 
 
-#modify config for php
-#RUN sed -i "s/user = nobody/user = nginx/g" /etc/php7/php-fpm.d/www.conf && \
-#sed -i "s/group = nobody/group = nginx/g" /etc/php7/php-fpm.d/www.conf
-#add config for nginx
-#ADD default.conf /etc/nginx/conf.d/default.conf
+FROM repo.local.com/alpine:v3.23
 
-##ADD files
-RUN mkdir -p ${frp}
-#echo "<?php echo phpinfo(); ?>">/html/phpinfo.php
-ADD frp_0.37.0_linux_amd64.tar.gz frp_0.37.0_windows_amd64.zip ${frp}/
-COPY frp_* ${frp}/
-RUN chmod -R 777 ${frp}
-#modify config for osticket
+ARG FRP_VERSION=0.69.1
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
 
-#RUN cp /html/include/ost-sampleconfig.php /html/include/ost-config.php && \
-#chmod 0666 /html/include/ost-config.php && \
-##add crontab
-#echo "*/1 * * * * /usr/bin/php /html/api/cron.php>/dev/null 2>&1">>/var/spool/cron/crontabs/root
+LABEL org.opencontainers.image.title="frpc" \
+      org.opencontainers.image.description="frp 客户端 + 上报 agent，只出站；隧道由中心下发到 /data/frpc.toml" \
+      org.opencontainers.image.version="${BUILD_ID}" \
+      org.opencontainers.image.revision="${BUILD_COMMIT}" \
+      org.opencontainers.image.created="${BUILD_TIME}" \
+      frp.version="${FRP_VERSION}"
 
-RUN touch /np.start && \
-echo "#!/bin/sh">>/np.start && \
-echo "nohup ${frp}/frpc -c ${frp}/frpc.ini>/dev/null 2>&1">>/np.start && \
-#echo "nohup /usr/sbin/nginx>/dev/null 2>&1">>/np.start && \
-echo "nohup /usr/sbin/crond>/dev/null 2>&1">>/np.start && \
-echo "tail -f /etc/hosts">>/np.start
-CMD /bin/sh /np.start
+RUN sed -i "s|https://dl-cdn.alpinelinux.org|http://repo.local.com:8080|g" /etc/apk/repositories \
+ && apk add --no-cache tzdata \
+ && rm -rf /var/cache/apk/* /tmp/*
+
+# --chmod 直接写在 COPY 上：先 COPY 再 chmod 会让 17MB 的二进制多复制一层
+COPY --chmod=0755 frpc /usr/local/bin/frpc
+COPY --from=builder --chmod=0755 /out/frpc-agent /usr/local/bin/frpc-agent
+COPY frpc.toml /etc/frp/frpc.toml
+COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY --chmod=0755 healthcheck.sh /usr/local/bin/healthcheck.sh
+
+RUN mkdir -p /data/logs /data/dots \
+ && frpc --version > /etc/frp-build.txt \
+ && printf 'agent=%s\nbuild_id=%s commit=%s time=%s\n' "${AGENT_VERSION}" "${BUILD_ID}" "${BUILD_COMMIT}" "${BUILD_TIME}" >> /etc/frp-build.txt
+
+ENV TZ=Asia/Shanghai \
+    FRP_SERVER_PORT=7000 \
+    FRP_LOG_LEVEL=info \
+    FRP_HEARTBEAT=60
+
+VOLUME ["/data"]
+
+# 没有 EXPOSE：这个容器不接受任何入站连接
+HEALTHCHECK --interval=30s --timeout=4s --start-period=10s --retries=3 \
+  CMD /usr/local/bin/healthcheck.sh
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

@@ -1,0 +1,3 @@
+# frp 二进制由脚本在构建机取，不进版本库（17MB / 20MB）
+frpc
+server/frps

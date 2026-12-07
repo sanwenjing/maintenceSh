@@ -1,0 +1,30 @@
+version: "3.8"
+
+services:
+  frpc:
+    image: repo.local.com/alpine-frp:0.69.1
+    container_name: frpc
+    restart: unless-stopped
+    # 用 host 网络：隧道里的 127.0.0.1 才是指"这台机器"。
+    # bridge 下 127.0.0.1 是容器自己，要挂宿主机端口就得写 172.17.0.1。
+    network_mode: host
+    environment:
+      # 中心：不填这两个就是纯转发
+      FRP_API_URL: "${FRP_API_URL:-}"
+      FRP_API_KEY: "${FRP_API_KEY:-}"
+      FRP_HOSTNAME: "${FRP_HOSTNAME:-}"
+      FRP_SERVER_ID: "${FRP_SERVER_ID:-0}"
+      # 首份配置（之后以中心下发为准）
+      FRP_SERVER_ADDR: "${FRP_SERVER_ADDR:-}"
+      FRP_SERVER_PORT: "${FRP_SERVER_PORT:-7000}"
+      FRP_TOKEN: "${FRP_TOKEN:-}"
+      FRP_HEARTBEAT: "${FRP_HEARTBEAT:-60}"
+      FRP_LOG_LEVEL: "${FRP_LOG_LEVEL:-info}"
+      TZ: "Asia/Shanghai"
+    volumes:
+      - ${DATA_DIR:-/srv/frpc}:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"

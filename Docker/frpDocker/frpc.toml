@@ -1,0 +1,25 @@
+# frpc 配置模板 —— 只在"没有 /data/frpc.toml 且给了 FRP_SERVER_ADDR"时用一次
+# 之后由 frpc-agent 整份重写：隧道定义在配置文件里，是唯一来源（不启用 [store]）
+
+serverAddr = "__SERVER_ADDR__"
+serverPort = __SERVER_PORT__
+
+# token 从文件读，配置可以外发、可以给管理端看
+auth.tokenSource.type = "file"
+auth.tokenSource.file.path = "/data/token"
+
+# ---- 日志 ----
+# 0.69 只能择一输出，没有 toConsole 字段；agent 会 tail 文件镜像到 stdout
+log.to = "/data/logs/frpc.log"
+log.level = "__LOG_LEVEL__"
+log.maxDays = 7
+
+# ---- 本地管理面 ----
+# 只绑回环：容器外拿不到 7400，改配置只能走容器内的 agent
+webServer.addr = "127.0.0.1"
+webServer.port = 7400
+webServer.user = ""
+webServer.password = ""
+
+# 首次接入即可开启：只接受走 TLS 的服务端
+transport.tls.enable = true

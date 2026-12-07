@@ -1,52 +1,49 @@
-FROM	repo.local.com/alpine:3.9.0
-#FROM	docker.io/gliderlabs/alpine
-MAINTAINER SANWENJING <sanwenjing@163.com>
-ENV TZ "Asia/Shanghai"
-ENV frp /usr/program/frps
+# frps —— 只有转发和观测，不带业务逻辑
+#
+# 体积策略：底座 8.4MB + frps 静态二进制 ~15MB + tzdata ~3.3MB，目标 25MB 以内。
+# 不装 curl / vim / tcpdump，busybox 的 wget 就够做健康检查。
+FROM repo.local.com/alpine:v3.23
 
+ARG FRP_VERSION=0.69.1
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+
+LABEL org.opencontainers.image.title="frps" \
+      org.opencontainers.image.description="frp 服务端，配置由环境变量/挂载文件提供，不做业务逻辑" \
+      org.opencontainers.image.version="${BUILD_ID}" \
+      org.opencontainers.image.revision="${BUILD_COMMIT}" \
+      org.opencontainers.image.created="${BUILD_TIME}" \
+      frp.version="${FRP_VERSION}"
+
+# 内网源是唯一的 apk 源，且内网没有 TLS
+RUN sed -i "s|https://dl-cdn.alpinelinux.org|http://repo.local.com:8080|g" /etc/apk/repositories \
+ && apk add --no-cache tzdata \
+ && rm -rf /var/cache/apk/* /tmp/*
+
+# --chmod 直接写在 COPY 上：先 COPY 再 RUN chmod 会让 20MB 的二进制
+# 在下一层被整份复制一遍（实测白胖 20.8MB）
+COPY --chmod=0755 frps /usr/local/bin/frps
+COPY frps.toml /etc/frp/frps.toml
+COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY --chmod=0755 healthcheck.sh /usr/local/bin/healthcheck.sh
+
+RUN mkdir -p /data/logs \
+ && frps --version > /etc/frp-build.txt \
+ && printf 'build_id=%s commit=%s time=%s\n' "${BUILD_ID}" "${BUILD_COMMIT}" "${BUILD_TIME}" >> /etc/frp-build.txt
+
+ENV TZ=Asia/Shanghai \
+    FRP_BIND_PORT=7000 \
+    FRP_DASHBOARD_PORT=7500 \
+    FRP_LOG_LEVEL=info \
+    FRP_TLS_FORCE=false
+
+# 只开转发端口。7500（dashboard）刻意不 EXPOSE：它只绑回环，出不了容器。
 EXPOSE 7000
-#modify the repo for apk
-RUN sed -i "s/alpine.gliderlabs.com/repo.local.com:8080/g" /etc/apk/repositories
 
-RUN apk update && \
-apk add --no-cache tzdata && \ 
-cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && \
-echo "Asia/Shanghai"> /etc/timezone 
+VOLUME ["/data"]
 
-#install php7 and nginx
-#RUN apk add --no-cache php7 nginx php7-mysqli php7-pdo_mysql php7-fpm php7-gd php7-mbstring \
-#php7-pear php7-xml php7-xmlrpc php7-phar php7-pecl-apcu php7-opcache php7-dom \
-#php7-json php7-simplexml php7-curl php7-iconv php7-imap \
-#php7-ldap php7-zlib php7-intl php7-session php7-memcached \
-#&& \
-#mkdir /run/nginx && \
-#touch /run/nginx/nginx.pid
+HEALTHCHECK --interval=30s --timeout=4s --start-period=5s --retries=3 \
+  CMD /usr/local/bin/healthcheck.sh
 
-
-#modify config for php
-#RUN sed -i "s/user = nobody/user = nginx/g" /etc/php7/php-fpm.d/www.conf && \
-#sed -i "s/group = nobody/group = nginx/g" /etc/php7/php-fpm.d/www.conf
-#add config for nginx
-#ADD default.conf /etc/nginx/conf.d/default.conf
-
-##ADD files
-RUN mkdir -p ${frp}
-#echo "<?php echo phpinfo(); ?>">/html/phpinfo.php
-ADD ./frps/* ${frp}/
-#COPY frp_* ${frp}/
-#RUN sed -i "s/12345678/${token}/g" ${frp}/frps.ini && \
-RUN chmod -R 777 ${frp}
-#modify config for osticket
-
-#RUN cp /html/include/ost-sampleconfig.php /html/include/ost-config.php && \
-#chmod 0666 /html/include/ost-config.php && \
-##add crontab
-#echo "*/1 * * * * /usr/bin/php /html/api/cron.php>/dev/null 2>&1">>/var/spool/cron/crontabs/root
-
-RUN touch /np.start && \
-echo "#!/bin/sh">>/np.start && \
-echo "nohup ${frp}/frps -c ${frp}/frps.ini>/dev/null 2>&1">>/np.start && \
-#echo "nohup /usr/sbin/nginx>/dev/null 2>&1">>/np.start && \
-echo "nohup /usr/sbin/crond>/dev/null 2>&1">>/np.start && \
-echo "tail -f /etc/hosts">>/np.start
-ENTRYPOINT ["/bin/sh","/np.start"]
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

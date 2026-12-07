@@ -44,6 +44,9 @@ API = [
      '{"url":"http://192.168.31.50:8080/hook","events":["call.ended","message.left"]}',
      '{"ok":true,"id":"h123456","secret":"只显示这一次"}'),
     ("DELETE", "/hooks?id=h123456", True, "删掉一个回调", "", '{"ok":true}'),
+    ("GET", "/groom?id=p_1001&dry=1", True,
+     "让它自己清一遍记忆：降级听岔的、丢掉不是人话的；dry=1 只看不动", "",
+     '{"ok":true,"data":{"checked":8,"demote":[{"key":"rule_x","why":"…"}],"discard":[]}}'),
     ("GET", "/docs", False, "这页文档", "", "HTML"),
     ("GET", "/openapi.json", False, "机器可读的接口描述", "", "OpenAPI 3"),
 ]

@@ -44,7 +44,7 @@ _SMS_PENDING = {}
 import sipmsg
 import jobs as jobstore
 from darling import auth as d_auth, intent
-from darling import apidoc as d_apidoc, hooks as d_hooks
+from darling import apidoc as d_apidoc, groom as d_groom, hooks as d_hooks
 from darling import (agentloop, brief as dbrief, confirm, dialogue, hold, identity,
                      learn, memory, org, policy, receipts, share, skills, smsstore,
                      store, websearch)
@@ -3648,8 +3648,36 @@ class Bot:
         except Exception as e:
             log("预热 ASR 失败：", e)
 
+    def _groom_maybe(self):
+        """闲下来才自省：一天最多一次，没电话、没待办在等着才做。"""
+        try:
+            if BOT.calls or not BOT.jobs.empty():
+                return
+            mark = store.read_json("groom_day.json", {}) or {}
+            today = time.strftime("%Y-%m-%d")
+            if mark.get("day") == today:
+                return
+            _h = int(time.strftime("%H"))
+            if _h < 9 or _h > 21:
+                return
+            res = d_groom.run(MEM_DB, "p_1001",
+                              ask=lambda m, sy: llm_chat(m, sy, timeout=20, max_tokens=400))
+            store.write_json("groom_day.json", {"day": today, "at": store.now_str(),
+                                                "demote": len(res.get("demote") or []),
+                                                "discard": len(res.get("discard") or [])})
+            if res.get("demote") or res.get("discard"):
+                log("记忆自净：看 %d 条，降级 %d，丢弃 %d"
+                    % (res.get("checked") or 0, len(res.get("demote") or []),
+                       len(res.get("discard") or [])))
+        except Exception as e:
+            log("记忆自净出错：", e)
+
     def _org_loop(self):
+        _ticks = 0
         while True:
+            _ticks += 1
+            if _ticks % 10 == 1:            # 十分钟看一次"闲不闲"
+                self._groom_maybe()
             try:
                 for r in org.sweep():
                     report("approval_expired", {
@@ -4412,6 +4440,25 @@ class Handler(BaseHTTPRequestHandler):
         ensure_pjsua_thread()
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n) if n else b""
+        if self.path.startswith("/groom"):
+            if not self._key_ok():
+                self._err(401, "invalid_key", "凭据无效")
+                return
+            qs = {}
+            if "?" in self.path:
+                for kv in self.path.split("?", 1)[1].split("&"):
+                    _k, _, _v = kv.partition("=")
+                    qs[_k] = urllib.parse.unquote(_v)
+            who = qs.get("id") or "p_1001"
+            try:
+                res = d_groom.run(MEM_DB, who,
+                                  ask=lambda m, sy: llm_chat(m, sy, timeout=20, max_tokens=400),
+                                  dry=(qs.get("dry") == "1"))
+            except Exception as e:
+                self._err(500, "groom_failed", str(e)[:120])
+                return
+            self._ok(res)
+            return
         if self.path.startswith("/hooks"):
             if not self._key_ok():
                 self._err(401, "invalid_key", "凭据无效")

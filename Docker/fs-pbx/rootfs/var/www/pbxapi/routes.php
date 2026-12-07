@@ -137,6 +137,24 @@ return [
         ],
     ],
 
+    // ---------- 短信 ----------
+    [
+        'method' => 'GET', 'path' => '/api/v1/sms', 'scope' => 'read', 'handler' => 'sms_index',
+        'meta' => [
+            'summary' => '短信记录',
+            'desc'    => '只记文字短信的正文；图片/语音/文件只有一行元数据（recorded=false、text 为空）。送达回执不入库。默认保留 30 天。',
+            'params'  => [
+                ['name' => 'from', 'in' => 'query', 'type' => 'date', 'required' => false, 'desc' => '起始日期 YYYY-MM-DD'],
+                ['name' => 'to', 'in' => 'query', 'type' => 'date', 'required' => false, 'desc' => '结束日期 YYYY-MM-DD'],
+                ['name' => 'ext', 'in' => 'query', 'type' => 'string', 'required' => false, 'desc' => '只看这个分机（主叫或被叫）'],
+                ['name' => 'kw', 'in' => 'query', 'type' => 'string', 'required' => false, 'desc' => '正文关键字'],
+                ['name' => 'only_text', 'in' => 'query', 'type' => 'bool', 'required' => false, 'desc' => '只要带正文的'],
+                ['name' => 'limit', 'in' => 'query', 'type' => 'int', 'required' => false, 'desc' => '默认 50，上限 500'],
+            ],
+            'returns' => ['items' => 'array', 'total' => 'int'],
+        ],
+    ],
+
     // ---------- 安全 ----------
     [
         'method' => 'GET', 'path' => '/api/v1/security/summary', 'scope' => 'read', 'handler' => 'sec_summary',
@@ -216,6 +234,45 @@ return [
             'desc'    => '用当前 token 换一把新的，新 token 继承原 scope。旧 token 进入 7 天宽限期后强制失效。宽限期内可重复调用。',
             'params'  => [],
             'returns' => ['token' => 'string', 'expires' => 'int', 'grace_until' => 'int'],
+        ],
+    ],
+
+    // ---------- 诊断 ----------
+    // 只做固定的几个动作，变量只有分机号：不给"跑命令"的口子。
+    [
+        'method' => 'GET', 'path' => '/api/v1/diag/health', 'scope' => 'read', 'handler' => 'diag_health',
+        'meta' => [
+            'summary' => '单台设备的注册体检',
+            'desc'    => '一次回答：internal profile 在不在跑、这台设备注册了没有、Contact 的 IP 与端口、剩余有效期、OPTIONS 探活结果、近两小时的注册事件计数，并给一个 verdict 和中文 hints。verdict 只取七种：ok / not_registered / auth_loop / auth_failed / never_seen / stale_registration / profile_down。',
+            'params'  => [
+                ['name' => 'ext', 'in' => 'query', 'type' => 'string', 'required' => true, 'desc' => '分机号，2-6 位数字'],
+            ],
+            'returns' => ['ext' => 'string', 'registered' => 'bool', 'profile' => 'object', 'contact' => 'string', 'ip' => 'string', 'port' => 'int', 'expires_in' => 'int', 'ping_status' => 'string', 'events_2h' => 'object', 'verdict' => 'string', 'hints' => 'array'],
+        ],
+    ],
+    [
+        'method' => 'GET', 'path' => '/api/v1/diag/events', 'scope' => 'read', 'handler' => 'diag_events',
+        'meta' => [
+            'summary' => '某台设备的注册事件流',
+            'desc'    => '从 freeswitch.log 按分机号过滤，解析成结构化事件（时间 / 级别 / 类型 / 清洗过的原文），密码、nonce、Authorization 一律打码，不返回原始日志行。type：auth_challenge / auth_challenge_invite / register_failed / registered / unregistered / bad_password / unknown_user / reg / other。',
+            'params'  => [
+                ['name' => 'ext', 'in' => 'query', 'type' => 'string', 'required' => true, 'desc' => '分机号，2-6 位数字'],
+                ['name' => 'minutes', 'in' => 'query', 'type' => 'int', 'required' => false, 'desc' => '回看多少分钟，默认 30，上限 1440'],
+                ['name' => 'limit', 'in' => 'query', 'type' => 'int', 'required' => false, 'desc' => '最多返回多少条，默认 50，上限 200'],
+            ],
+            'returns' => ['items' => 'array', 'total' => 'int', 'shown' => 'int'],
+        ],
+    ],
+    [
+        'method' => 'POST', 'path' => '/api/v1/diag/reregister/{ext}', 'scope' => 'diag', 'handler' => 'diag_reregister',
+        'meta' => [
+            'summary' => '让设备自己重注册',
+            'desc'    => '向该分机当前 Contact 发 check-sync NOTIFY 并清掉旧注册（sofia flush_inbound_reg）。reboot=true 时带 reboot 标记，话机会重启后再注册。设备必须当前在线，否则 409 not_registered。这是写动作，单独需要 diag scope。',
+            'params'  => [
+                ['name' => 'ext', 'in' => 'path', 'type' => 'string', 'required' => true, 'desc' => '分机号，2-6 位数字'],
+                ['name' => 'reboot', 'in' => 'body', 'type' => 'bool', 'required' => false, 'desc' => 'true=让设备重启后再注册，默认 false'],
+            ],
+            'returns' => ['ext' => 'string', 'reboot' => 'bool', 'notify_sent' => 'bool', 'detail' => 'string'],
         ],
     ],
 

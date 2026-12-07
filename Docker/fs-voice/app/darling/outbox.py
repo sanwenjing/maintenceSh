@@ -99,5 +99,27 @@ def count_recent(peer="", within=3600):
     return n
 
 
+def count_same(peer="", key="", within=60):
+    """同一人、同一段内容、短时间内发了几次。用来抓机械循环，不是限流。"""
+    now = time.time()
+    key = str(key or "")
+    if not key:
+        return 0
+    n = 0
+    for r in all_rows():
+        if peer and str(r.get("to")) != peer:
+            continue
+        if now - float(r.get("ts") or 0) > within:
+            continue
+        if key in (str(r.get("text") or ""), str(r.get("url") or "")):
+            n += 1
+    return n
+
+
+def count_total(within=3600):
+    now = time.time()
+    return sum(1 for r in all_rows() if now - float(r.get("ts") or 0) < within)
+
+
 def recent(limit=50):
     return all_rows()[-int(limit):]

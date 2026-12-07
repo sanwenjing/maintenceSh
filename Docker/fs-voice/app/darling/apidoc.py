@@ -20,8 +20,11 @@ API = [
     ("POST", "/reload", True, "自己重启一下（改结构代码后用；通话中拒绝，加 ?force=1 强来）",
      '{"force": false}', '{"ok":true,"data":{"restarting":true}}'),
     ("POST", "/message", True,
-     "发一条消息。type=text 发文字；type=file 只收一个下载地址（字节由收件终端自己去取，我们不存）",
-     '{"to":"1001","text":"快递到了，放门口柜子","ref":"express-1207"}',
+     "发一条消息。type=text 文字；type=file 只收下载地址（字节收件终端自取，我们不存）；"
+     "type=forward 把库里收到的一条原件（语音条/图片）转给指定分机。不限每人条数，"
+     "只有防循环：同内容 60 秒内第 3 次回 409 loop_detected",
+     '{"to":"1001","text":"快递到了"}\n{"to":"1001","type":"file","url":"https://…/a.wav","name":"a.wav"}\n'
+     '{"to":"1001","type":"forward","from":"12"}',
      '{"ok":true,"data":{"message_id":"m_1a2b3c4d","to":"1001","text":"…",'
      '"chars":11,"truncated":false,"ok":true,"status":"200","parts":1}}'),
     ("GET", "/message/m_1a2b3c4d", True, "查一条短信发出去没有", "",

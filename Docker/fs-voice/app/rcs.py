@@ -61,8 +61,10 @@ def parse(body):
     if not m:
         return None
     url = m.group(1).replace("&amp;", "&")
+    mu = re.search(r'\buntil="([^"]+)"', body or "")
     return {
         "url": url,
+        "until": (mu.group(1) if mu else ""),
         "name": _tag(body, "file-name") or "file",
         "ctype": (_tag(body, "content-type") or "").split(";")[0].strip().lower(),
         "size": _tag(body, "file-size"),

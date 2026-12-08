@@ -116,6 +116,10 @@ class PhoneAgent:
             L = ["你叫%s，正在讲电话。对方是自己人，别客套。" % self.voice]
         if self.brief:
             L.append(self.brief)
+        if getattr(self, "peer_bot", False):
+            L.append("这通是跟同事机器人说话，不是在跟人聊天：它报给你的数字就是答案，"
+                     "别再拿这些数字当问题去查一遍；要问的事问清楚了、对方也答了，"
+                     "就道个别、输出 hangup。别互相客气个没完。")
         if self.ask_tools:
             L.append("工具是给你办事的（查数据、记事、发消息、看时间）。"
                      "工具办完之后，你仍然只能回一行 JSON 动作——"

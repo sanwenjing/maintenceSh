@@ -6,6 +6,7 @@
 import re
 import time
 
+from . import demand
 from . import auth, checklist, identity, policy, receipts, skills, store
 
 YES = re.compile(r"^(对|是|好的|好|可以|行|没错|嗯|是的|没问题|就这样|确认)")
@@ -170,6 +171,8 @@ class Engine:
             return None
         s = skills.match(text)
         if not s:
+            # 没本事接住就记账：攒多了自学线程自己去学这块
+            demand.note(text, peer=getattr(self, "peer", ""), channel="call")
             return None
         try:
             out = s.run(text, on_async=self.on_async, pid=self.pid)

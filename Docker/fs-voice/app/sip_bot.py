@@ -4586,6 +4586,29 @@ def _repair_loop():
         time.sleep(1800)          # 半小时一次
 
 
+def _self_learn_loop():
+    """自学：每 20 分钟看一次需求榜，学一个、顺手给草稿补考。
+
+    为什么放在线程里而不是电话里：学一个要 20–60 秒，电话里等不起；
+    而"最近老有人问我什么、我不会"这件事，只有攒着看才看得出来。
+    """
+    time.sleep(float(os.environ.get("VOICE_LEARN_DELAY", "300")))
+    gap = float(os.environ.get("VOICE_LEARN_GAP", "1200"))
+    while True:
+        try:
+            r = learn.auto(max_new=1, min_count=3)
+            if r.get("learned") or r.get("promoted"):
+                try:
+                    d_hooks.emit("skill.learned", {
+                        "robot": VOICE_NAME, "learned": r.get("learned"),
+                        "promoted": r.get("promoted")})
+                except Exception:
+                    pass
+        except Exception as e:
+            log("自学线程出错：", e)
+        time.sleep(gap)
+
+
 def _task_watch_loop():
     time.sleep(20)          # 等 HTTP 口起来，头一轮别打空
     while True:
@@ -5328,6 +5351,7 @@ def main():
     except Exception:
         pass
     threading.Thread(target=_task_watch_loop, daemon=True).start()
+    threading.Thread(target=_self_learn_loop, daemon=True).start()
     threading.Thread(target=_repair_loop, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), Handler).serve_forever()
 

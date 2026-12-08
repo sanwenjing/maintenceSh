@@ -81,10 +81,14 @@ def top(n=5, days=14):
 
 
 def learned():
+    """真学会了的才算学会。判草稿、判失败的都不算，下次还得再试。"""
+    ok = ("learned", "promoted")
     try:
-        return {str(r.get("key") or "") for r in (store.read_jsonl(DONE, limit=500) or [])}
+        rows = store.read_jsonl(DONE, limit=500) or []
     except Exception:
         return set()
+    return {str(r.get("key") or "") for r in rows
+            if str(r.get("status") or "learned") in ok}
 
 
 def pending(min_n=2, n=3, days=14):

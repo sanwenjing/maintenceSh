@@ -440,6 +440,18 @@ class Skill:
                 base = base.split(self.cut, 1)[1].rstrip('";\n ')
             for k, spec in self.split.items():
                 vals[k] = _split_get(base, spec)
+            # 文本接口也要能算派生值：涨跌幅 =（现价-昨收）/昨收
+            for out, expr in (self.derive or {}).items():
+                try:
+                    scope = {"__builtins__": {}}
+                    for k2, v2 in vals.items():
+                        try:
+                            scope[k2] = float(v2)
+                        except Exception:
+                            pass
+                    vals[out] = round(float(eval(str(expr), scope)), 2)
+                except Exception:
+                    vals[out] = ""
             for k, kind in self.prettify.items():
                 if k in vals:
                     vals[k] = _pretty(vals[k], kind)

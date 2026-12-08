@@ -18,6 +18,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from .skills import _split_get
+
 LLM_URL = (os.environ.get("VOICE_LLM_URL", "") or "").strip()
 LLM_KEY = (os.environ.get("VOICE_LLM_KEY", "") or "").strip()
 LLM_MODEL = (os.environ.get("VOICE_LLM_MODEL", "") or "").strip()
@@ -121,15 +123,47 @@ def _json_of(txt, arr=False):
         return None
 
 
-def suggest_urls(need):
+def _base(url):
+    return str(url or "").split("?")[0].rstrip("/")
+
+
+def _known_hosts():
+    """自己已经装上的技能都在打哪些域名——这些是实测通的，先让模型在这里想办法。"""
+    hosts = []
+    try:
+        import glob
+        d = _dir()
+        for f in glob.glob(os.path.join(d, "*.json")):
+            try:
+                cfg = json.load(open(f, encoding="utf-8"))
+            except Exception:
+                continue
+            m = re.match(r"https?://([^/]+)", str(cfg.get("url") or ""))
+            if m and m.group(1) not in hosts:
+                hosts.append(m.group(1))
+    except Exception:
+        pass
+    return hosts[:10]
+
+
+def suggest_urls(need, avoid=(), bad=None):
     """模型给出可能的公开数据源。编的也没关系，下一步会真的去打。"""
+    lines = ["要在电话里回答这个问题：%s" % need]
+    if avoid:
+        lines.append("这些域名已经试过，打不开或数据不对，别再用：%s"
+                     % "、".join(sorted(avoid)[:8]))
+    if bad:
+        lines.append("上次失败的地址和原因：%s" % "；".join(bad[-4:])[:400])
+    hosts = _known_hosts()
+    if hosts:
+        lines.append("这几个域名是实测能打通的，能在这里面找就优先用：%s"
+                     % "、".join(hosts))
+    lines.append("列出 3 个可能返回所需数据的公开 API 地址，需要是 GET、返回 JSON、"
+                 "不需要密钥。只输出形如 [\"https://...\"] 的数组。")
     txt = _ask([
         {"role": "system", "content":
          "你只输出 JSON 数组，别的什么也不说。给的是能直接 GET 的公开接口地址。"},
-        {"role": "user", "content":
-         "要在电话里回答这个问题：%s\n"
-         "列出 3 个可能返回所需数据的公开 API 地址，需要是 GET、返回 JSON、不需要密钥。"
-         "只输出形如 [\"https://...\"] 的数组。" % need},
+        {"role": "user", "content": "\n".join(lines)},
     ])
     arr = _json_of(txt, arr=True)
     urls = []
@@ -140,9 +174,15 @@ def suggest_urls(need):
         # 直接把话里的地址捞出来——反正下一步会真去打，编的活不过探测。
         urls = re.findall(r"https?://[^\s\"'，。）)]+", str(txt or ""))
     urls = [u for u in urls if u.startswith("http") and len(u) < 300]
-    if not urls:
+    out, seen, skip = [], set(), set(str(a) for a in (avoid or ()))
+    for u in urls:
+        if u in seen or u in skip:
+            continue
+        seen.add(u)
+        out.append(u)
+    if not out:
         _log("列不出数据源，模型原话：%s" % (str(txt or "")[:120]))
-    return urls[:MAX_TRY]
+    return out[:MAX_TRY]
 
 
 def shape_of(need, url, sample):
@@ -158,7 +198,12 @@ def shape_of(need, url, sample):
          '"say":"播报模板，用{变量名}占位，一句不超过40字",'
          '"value_map":{"变量名":{"原始值":"中文说法"}}}\n'
          "取值路径用点号，数组下标写数字，例如 current_condition.0.temp_C。\n"
-         "say 里每个 {变量} 必须在 pick 里有同名键。"
+         "say 里每个 {变量} 必须在 pick 里有同名键。\n"
+         "name 用内容起名（泰铢汇率就写 thb_rate），别写 api_skill 这种空话。\n"
+         "value_map 只给代码型字段用（比如 weather_code 的 113 要念成晴）；"
+         "普通数字不要写进 value_map，要小数位就写 prettify：{\"变量\":\"num2\"}。\n"
+         "say 要像人说话、带上单位和方向，例如「一美元大概换{汇率}泰铢」，"
+         "不要「当前泰铢汇率为{汇率}泰铢」这种半截话。"
          % (need, url, sample)},
     ])
     return _json_of(txt)
@@ -231,9 +276,11 @@ def check(cfg, url):
     except Exception:
         why.append("match 正则编译不过")
     pick = cfg.get("pick")
-    if not isinstance(pick, dict) or not pick:
-        why.append("pick 空")
+    if not isinstance(pick, dict):
         pick = {}
+    text_mode = bool(cfg.get("cut") or cfg.get("split"))
+    if not pick and not text_mode:
+        why.append("pick 空")
     say = str(cfg.get("say") or "")
     vars_ = cfg.get("vars") or {}
     holes = set(re.findall(r"\{(\w+)\}", say))
@@ -241,6 +288,7 @@ def check(cfg, url):
         why.append("say 没有占位符")
     # invert / derive 也会产出占位符（一百美元合多少人民币），别把它们判成缺字段
     derived = set((cfg.get("invert") or {}).values()) | set((cfg.get("derive") or {}).keys())
+    derived |= set((cfg.get("split") or {}).keys())   # 文本型接口：split 的键也算出处
     for h in holes:
         if h not in pick and h not in vars_ and h not in derived:
             why.append("模板里的 %s 没有对应字段" % h)
@@ -253,22 +301,45 @@ def check(cfg, url):
                                   for k, v in vars_.items()}) if vars_ else url
     except Exception:
         probe_url = url
-    ok, body, note = probe(probe_url, clip=False)
+    enc = str(cfg.get("encoding") or "utf-8").lower()
+    if enc in ("utf-8", "utf8") or not text_mode:
+        ok, body, note = probe(probe_url, clip=False)
+    else:
+        try:
+            _req = urllib.request.Request(
+                probe_url, headers={"User-Agent": "darling-learn/1.0"})
+            with urllib.request.urlopen(_req, timeout=HTTP_TIMEOUT) as _r:
+                body = _r.read(MAX_BODY).decode(enc, "replace").strip()
+            ok, note = bool(body), "ok"
+        except Exception as _e:
+            ok, body, note = False, "", str(_e)[:120]
     if not ok:
         why.append("数据源打不开：%s" % note)
         return why, ""
     try:
         data = json.loads(body)
     except Exception:
-        why.append("返回不是 JSON")
-        return why, ""
+        if not text_mode:
+            why.append("返回不是 JSON")
+            return why, ""
+        data = body          # 行情这类接口直接回一段 "v_sh000001=..." 文本
 
     vals = {}
-    for k, p in pick.items():
-        v = pluck(data, p)
-        if v is None:
-            why.append("字段 %s 取不到（%s）" % (k, p))
-        vals[k] = v
+    if isinstance(data, str) and text_mode:
+        base = data
+        cut = str(cfg.get("cut") or "")
+        if cut and cut in base:
+            base = base.split(cut, 1)[1].rstrip('";\n ')
+        for k, spec in (cfg.get("split") or {}).items():
+            vals[k] = _split_get(base, spec)
+    else:
+        for k, p in pick.items():
+            v = pluck(data, p)
+            if v is None:
+                why.append("字段 %s 取不到（%s）" % (k, p))
+            vals[k] = v
+        if not vals:
+            why.append("没取到任何字段")
 
     # 和 skills.render 对齐：先按 invert 求倒、scale 放大、derive 算派生值
     for k, v in list(vals.items()):
@@ -329,19 +400,34 @@ def check(cfg, url):
 # ---------------- 主流程 ----------------
 
 def learn(need, urls=None, keep=True):
-    """学一个本事：探测 -> 让模型写配置 -> 真跑一遍验 -> 通过才落草稿。"""
+    """学一个本事：探测 -> 让模型写配置 -> 真跑一遍验 -> 通过才落草稿。
+
+    自己找源时给两轮机会：第一轮给的地址全打不开、或全验不过，就把失败清单
+    原样回给它，让它换别的域名再来一次。只会念"学不会"的，不算会自学。
+    """
     need = (need or "").strip()
     if not need:
         return {"ok": False, "why": "没说要学什么"}
 
-    cands = [u for u in (urls or []) if u]
-    if not cands:
-        cands = suggest_urls(need)
-    if not cands:
-        return {"ok": False, "why": "想不到能查的地方"}
+    fixed = [u for u in (urls or []) if u]
+    tried, seen = [], set()
+    for rnd in range(1 if fixed else 2):
+        cands = fixed if fixed else suggest_urls(need, avoid=seen, bad=tried or None)
+        cands = [u for u in cands if u and u not in seen]
+        for u in cands:
+            seen.add(u)
+        if not cands:
+            tried.append("第 %d 轮：想不到能查的地方" % (rnd + 1))
+            break
+        r = _try_urls(need, cands[:MAX_TRY], tried, keep)
+        if r:
+            return r
+    return {"ok": False, "why": "试了 %d 个都不成" % len(tried), "tried": tried}
 
-    tried = []
-    for url in cands[:MAX_TRY]:
+
+def _try_urls(need, cands, tried, keep):
+    """按顺序试这几个地址，成一个就返回结果字典，全败返回 None。"""
+    for url in cands:
         ok, body, note = probe(url)
         if not ok:
             tried.append("%s -> %s" % (url, note))
@@ -382,6 +468,38 @@ def learn(need, urls=None, keep=True):
             tried.append("%s -> %s" % (url, "；".join(why)))
             continue
 
+        # 护栏：把当天数字写成映射表的键，等于把价格钉死。清掉，让它每次现取
+        vm = cfg.get("value_map")
+        if isinstance(vm, dict):
+            dirt = [k for k, m in list(vm.items())
+                    if isinstance(m, dict)
+                    and any(re.match(r"^-?\d+(\.\d+)?$", str(kk)) for kk in m)]
+            for k in dirt:
+                vm.pop(k, None)
+            if dirt:
+                _log("清掉写死的数值映射：%s" % "、".join(dirt))
+                why, rendered = check(cfg, url)
+
+        # 闸门：跑得通不等于能上电话。念出来是死数字、夹英文、太长，都退回让它改
+        for _qa in range(3):
+            bad = quality(cfg, rendered)
+            if not bad:
+                break
+            fixed = repair(need, url, body, cfg, bad)
+            if not fixed:
+                break
+            for k in ("name", "match", "pick", "say", "value_map", "prettify",
+                      "derive", "split", "cut", "encoding"):
+                if k in fixed:
+                    cfg[k] = fixed[k]
+            why, rendered = check(cfg, url)
+            if why:
+                break
+        bad = [] if why else quality(cfg, rendered)
+        if why or bad:
+            tried.append("%s -> %s" % (url, "；".join((why or []) + (bad or []))[:200]))
+            continue
+
         path = ""
         rep = ""
         if keep:
@@ -404,7 +522,10 @@ def learn(need, urls=None, keep=True):
                 "draft": path, "report": rep,
                 "suspects": suspects(cfg, rendered), "tried": tried}
 
-    return {"ok": False, "why": "试了 %d 个都不成" % len(tried), "tried": tried}
+
+
+
+    return None
 
 
 def suspects(cfg, rendered):
@@ -456,11 +577,11 @@ def report(cfg, rendered, need):
 
 
 def promote(name, min_ok=3):
-    """草稿转正。**只由人触发**，系统任何地方都不许自己调。
+    """草稿转正：连过 min_ok 次实跑，且没有任何硬伤，就自己上岗。
 
-    这里再复验几次，防的是「人看报告那会儿接口还活着、真转正时已经挂了」。
-    判断好不好用是人的事，验能不能跑是它的事，两件别混。
-    宁可让人多按一次「用吧」，也不替人发这张上岗证。
+    不再等人点头——等人点头等于它不会自己长大。上岗之后靠 skills 的打分
+    自己升降（正常/观察/降级/限用/停用待修），错了会自己下架。
+    这里复验多次，防的是「刚学会那会儿接口还活着、转正时已经挂了」。
     """
     d = draft_dir()
     p = os.path.join(d, "%s.json" % name) if d else ""
@@ -476,6 +597,9 @@ def promote(name, min_ok=3):
         why, rendered = check(cfg, cfg.get("url"))
         if why:
             return {"ok": False, "why": "复验没过：%s" % "；".join(why)}
+        bad = quality(cfg, rendered)
+        if bad:
+            return {"ok": False, "why": "还有硬伤：%s" % "；".join(bad)}
         good += 1
 
     cfg["enabled"] = True

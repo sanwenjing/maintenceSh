@@ -727,6 +727,111 @@ def add_task(text, source="call", extra=None, requester=None, due_text=None):
     return t
 
 
+def edit_task(tid, **fields):
+    """改一条待办（合并同类项时用：只改存在的字段）。"""
+    tasks = tasks_all()
+    hit = None
+    for t in tasks:
+        if t.get("id") == tid:
+            for k, v in (fields or {}).items():
+                if v not in (None, ""):
+                    t[k] = v
+            hit = t
+    if hit is None:
+        return None
+    try:
+        with open(store_path("tasks.jsonl"), "w", encoding="utf-8") as f:
+            for t in tasks:
+                f.write(json.dumps(t, ensure_ascii=False) + "\n")
+    except Exception as e:
+        log("改任务失败：", e)
+        return None
+    return hit
+
+
+def _task_key(body):
+    """这件事"给谁办什么"——模型抽出来，代码只做相等比较。
+
+    为什么不直接问模型"是不是同一件"：同一个 9B 对同一对句子会一会儿说是一会儿说不是。
+    但它说"要办的是吃药"很稳，剩下的事就不用它了。
+    """
+    try:
+        got = llm_chat(
+            [{"role": "user", "content": "要办的是哪件事？"}],
+            ("只输出一行 JSON：{\"do\":\"这件事要做什么，2 到 6 个字，"
+             "比如 吃药 / 洗脚 / 报天气 / 收袜子\",\"to\":\"办给谁，分机号或称呼，没有就空\"}\n"
+             "要办的事：%s" % str(body or "")[:60]),
+            timeout=6, max_tokens=60)
+    except Exception as e:
+        log("抽事项出错：", e)
+        return None
+    txt = str(got or "")
+    try:
+        j = json.loads(txt[txt.find("{"): txt.rfind("}") + 1])
+    except Exception:
+        return None
+    do = re.sub(r"[^\w\u4e00-\u9fff]", "", str(j.get("do") or ""))[:8]
+    if not do:
+        return None
+    to = re.sub(r"[^\w\u4e00-\u9fff]", "", str(j.get("to") or ""))[:12]
+    # 「提醒喝水」和「喝水」是同一件事；「7点40提醒吃药」也就是吃药。
+    # 时间和"提醒/通知"这种壳都不是要办的事，剥掉再比（文本归一，不替它判断）
+    for _ in range(2):
+        do = re.sub(r"^\d{1,2}\s*[点时:：]?\s*\d{0,2}\s*分?\s*", "", do) or do
+        do = re.sub(r"^(半|一刻|整)?\s*(早上|上午|中午|下午|晚上|夜里|凌晨)?\s*", "", do) or do
+        do = re.sub(r"^(提醒|通知|告诉|喊|让|叫)(我|他|她|您)?", "", do) or do
+    return "%s|%s" % (to, do)
+
+
+def _task_key_of(t):
+    """账上那条的 key：算过就存着，别每次再问一遍模型。"""
+    k = str((t or {}).get("_key") or "")
+    if k:
+        return k
+    k = _task_key(str((t or {}).get("text") or ""))
+    if k and (t or {}).get("id"):
+        try:
+            edit_task(t["id"], _key=k)
+        except Exception:
+            pass
+    return k
+
+
+def _same_task_verdict(body, due, cands):
+    """新这条和账上哪条同一件：比"给谁办什么"。模型抽的，代码比的。"""
+    key = _task_key(body)
+    if not key:
+        return None
+    for t in cands or []:
+        if _task_key_of(t) == key:
+            return {"same": True, "keep": t.get("id"),
+                    "due": str(t.get("due_at") or "")}
+    return {"same": False}
+
+
+def _tasks_groom(dry=False, limit=12):
+    """让它自己看一眼账上的重复：同一件只留一条（same 用 do/to 比）。
+
+    dry=True 只看不动（GET /groom?dry=1 用）。
+    """
+    pend = [t for t in tasks_all() if t.get("status") == "pending"][-limit:]
+    keep_by_key = {}
+    merged = []
+    for t in pend:
+        k = _task_key_of(t)
+        if not k:
+            continue
+        if k not in keep_by_key:
+            keep_by_key[k] = t
+            continue
+        first = keep_by_key[k]
+        if not dry:
+            done_task(t.get("id"), "同一件事，并进 %s" % first.get("id"))
+        merged.append({"merged": t.get("id"), "into": first.get("id"), "key": k})
+        log("待办自净：%s 并进 %s（%s）" % (t.get("id"), first.get("id"), k))
+    return {"checked": len(pend), "merged": merged, "dry": bool(dry)}
+
+
 def done_task(tid, result=""):
     tasks = tasks_all()
     hit = None
@@ -1539,6 +1644,21 @@ def _t_task_add(args, ctx):
         _remember(ctx.get("num") or "", body, ctx.get("channel") or "call")
         return "这句话没时间点，我当话记下了，不当待办"
     to = identity.digits_of(str(args.get("to") or "")) or ctx.get("num")
+    # 同一件事模型换个说法就记成两条——让模型自己看账上有没有同一件（判断归模型）
+    try:
+        pend = [x for x in tasks_all() if x.get("status") == "pending"]
+        v = _same_task_verdict(body, due, pend)
+        if v and v.get("same") and str(v.get("keep") or "") in [x.get("id") for x in pend]:
+            keep = str(v.get("keep"))
+            hit = edit_task(keep,
+                            text=str(v.get("text") or "").strip() or None,
+                            due_at=str(v.get("due") or "").strip() or None)
+            if hit:
+                log("模型判成同一件：%s，合并进去不再新增" % keep)
+                return "这跟账上 %s 是同一件，我没重复记（时间按 %s）" % (
+                    keep, str(hit.get("due_at") or "不定时")[:16])
+    except Exception as e:
+        log("判重失败，照常记：", e)
     t = _agent_add_task(ctx.get("num") or "", body, due, to)
     if not t:
         return "没记上"
@@ -3073,7 +3193,7 @@ class Talker(threading.Thread):
             if hard:
                 reply = hard
             elif getattr(self.engine, "state", "") == "idle" and _is_lookup(text):
-                self.say("我查一下，稍等。")
+                # 不再垫「我查一下，稍等」：查完直接说结论。用户 2026-12-09 定的
                 reply = _lookup_answer(text) or _no_data_line(text)
             else:
                 try:
@@ -4002,6 +4122,13 @@ class Bot:
             store.write_json("groom_day.json", {"day": today, "at": store.now_str(),
                                                 "demote": len(res.get("demote") or []),
                                                 "discard": len(res.get("discard") or [])})
+            try:
+                _tg = _tasks_groom()
+                if _tg.get("merged"):
+                    log("待办自净：看 %d 条，并掉 %d 条"
+                        % (_tg.get("checked") or 0, len(_tg["merged"])))
+            except Exception as e:
+                log("待办自净出错：", e)
             if res.get("demote") or res.get("discard"):
                 log("记忆自净：看 %d 条，降级 %d，丢弃 %d"
                     % (res.get("checked") or 0, len(res.get("demote") or []),
@@ -4820,6 +4947,10 @@ class Handler(BaseHTTPRequestHandler):
             res = d_groom.run(MEM_DB, who,
                               ask=lambda m, sy: llm_chat(m, sy, timeout=20, max_tokens=400),
                               dry=(qs.get("dry") == "1"))
+            try:
+                res["tasks"] = _tasks_groom(dry=(qs.get("dry") == "1"))
+            except Exception as e:
+                log("待办自净出错：", e)
         except Exception as e:
             self._err(500, "groom_failed", str(e)[:120])
             return

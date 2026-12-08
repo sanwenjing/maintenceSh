@@ -16,7 +16,8 @@ try:
     DB = float(_RAW_DB) if NOISE else float("-40")
 except ValueError:
     DB, NOISE = -40.0, False
-PROMPT_AT = float(os.environ.get("VOICE_HOLD_PROMPT_AT", "6"))
+# 2026-12-09 用户：不用垫话，等一等不要紧。默认不播；要开就设 VOICE_HOLD_PROMPT_AT=6
+PROMPT_AT = float(os.environ.get("VOICE_HOLD_PROMPT_AT", "0"))
 PROMPT_TEXT = (os.environ.get("VOICE_HOLD_PROMPT", "") or "我查一下，稍等。").strip()
 SEAM = 400                       # 接缝交叉淡化 50ms，避免循环处"咔"一声
 

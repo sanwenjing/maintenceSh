@@ -124,10 +124,13 @@ func newAgent() (*agent, error) {
 
 	if o.apiURL == "" || o.apiKey == "" {
 		log.Printf("[i] 未配置中心（FRP_API_URL / FRP_API_KEY 为空），只做纯转发，不上报")
-	} else if hn, _ := os.Hostname(); o.hostname != hn {
-		// 绑定不一致时报上去必然 403，与其沉默失败，不如先在本地喊出来
-		log.Printf("[!] FRP_HOSTNAME=%s 与容器 hostname=%s 不一致，本次不上报（检查签发包）", o.hostname, hn)
 	} else {
+		// 身份由 Key 说了算（后台按 主机名@服务端 绑，认不认是后台判的），hostname 只是自报字段。
+		// 早先这里要求 FRP_HOSTNAME 必须等于容器 hostname，不然就不上报 —— 机器一改名，
+		// 隧道照样通、页面永远离线，故障藏在日志里没人看得见。现在只提示，不拦。
+		if hn, _ := os.Hostname(); o.hostname != hn {
+			log.Printf("[!] FRP_HOSTNAME=%s 与容器 hostname=%s 不同，按 FRP_HOSTNAME 上报（后台认不认由 Key 决定）", o.hostname, hn)
+		}
 		a.api = newAPIClient(o.apiURL, o.apiKey)
 		log.Printf("[i] 上报目标 %s，身份 %s，间隔 %s", o.apiURL, o.hostname, o.interval)
 	}

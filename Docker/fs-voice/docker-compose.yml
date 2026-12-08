@@ -41,7 +41,7 @@ services:
       VOICE_HOLD_DB: off
       SIP_LOG_LEVEL: ${SIP_LOG_LEVEL:-3}
       VOICE_OUTBOUND_DOMAIN: 
-      VOICE_HOLD_PROMPT_AT: ${VOICE_HOLD_PROMPT_AT:-6}
+      VOICE_HOLD_PROMPT_AT: ${VOICE_HOLD_PROMPT_AT:-0}
       VOICE_HOLD_PROMPT: ${VOICE_HOLD_PROMPT:-我查一下，稍等。}
 
       # SIP 身份：要和 FusionPBX 里那条分机完全一致

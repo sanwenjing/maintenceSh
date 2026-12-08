@@ -12,6 +12,10 @@ API = [
      '"last_call_at":1796561411}'),
     ("GET", "/tasks", True, "待办清单（裸数组，没有信封）", "",
      '[{"id":"T030","status":"done","text":"…","due_at":"…","result":"…"}]'),
+    ("GET", "/model", True,
+     "模型准入检查：真发一个必须调工具的问题，看它能不能返回合法的 tool_calls。"
+     "不合格的模型不允许上岗。同时报出当前工具表与工具模式是否打开",
+     '', '{"tool_mode":true,"model":"…","tools":["what_time"],"ok":true,"detail":"能调工具（what_time）"}'),
     ("POST", "/tasks", True, "记一条待办；到点它会自己打电话或发短信",
      '{"text":"下午三点提醒我给物业打电话","to":"1001"}',
      '{"id":"T031","status":"pending","due_at":"2026-12-06 15:00:00"}'),

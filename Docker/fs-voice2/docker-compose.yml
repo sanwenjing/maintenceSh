@@ -48,3 +48,5 @@ services:
       VOICE_LLM_URL: ${VOICE_LLM_URL:-}
       VOICE_LLM_KEY: ${VOICE_LLM_KEY:-}
       VOICE_LLM_MODEL: ${VOICE_LLM_MODEL:-gpt-4o-mini}
+      # 原生工具调用：1 开，0 回老协议（灰度时小明开、小丽对照）
+      VOICE_TOOL_MODE: ${VOICE_TOOL_MODE:-1}

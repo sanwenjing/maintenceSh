@@ -51,6 +51,8 @@ from darling import apidoc as d_apidoc, groom as d_groom, hooks as d_hooks
 from darling import reach as d_reach
 from darling import outbox as d_outbox
 from darling import answer as d_answer
+from darling import toolbox as d_toolbox
+from darling import capability as d_cap
 from darling import (agentloop, brief as dbrief, confirm, dialogue, hold, identity,
                      learn, memory, org, policy, receipts, share, skills, smsstore,
                      store, websearch)
@@ -771,6 +773,50 @@ def llm_chat(messages, system, timeout=8, max_tokens=200):
             time.sleep(0.3)
 
 
+def llm_tools(messages, system, timeout=12, max_tokens=300, tools=None):
+    """带 tools 的一次调用。返回整条 assistant 消息（含 tool_calls），失败返回 None。
+
+    和 llm_chat 的区别只有一处：这里把工具表塞进请求，让模型在协议层说"我要调谁"。
+    它返回的是结构化字段，不用再解析一行 JSON 文本。
+    """
+    if not LLM_URL:
+        return None
+    spec = tools if tools is not None else d_toolbox.specs()
+    if not spec:
+        return None
+    body = {
+        "model": LLM_MODEL,
+        "messages": ([{"role": "system", "content": system}] + list(messages)[-10:]),
+        "temperature": 0.4,
+        "max_tokens": max_tokens,
+        "tools": spec,
+        "tool_choice": "auto",
+    }
+    if LLM_MODEL.startswith("deepseek"):
+        body["reasoning_effort"] = "none"
+    req = urllib.request.Request(LLM_URL, data=json.dumps(body).encode(), headers={
+        "Content-Type": "application/json",
+        **({"Authorization": "Bearer " + LLM_KEY} if LLM_KEY else {}),
+    })
+    t0 = time.time()
+    for _try in (1, 2):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                d = json.loads(r.read().decode())
+            m = d["choices"][0].get("message") or {}
+            calls = m.get("tool_calls") or []
+            log("工具调用 %0.2fs：%s%s" % (
+                time.time() - t0,
+                ",".join((c.get("function") or {}).get("name", "?") for c in calls) or "-",
+                ("｜" + (m.get("content") or "")[:60]) if m.get("content") else ""))
+            return m
+        except Exception as e:
+            if _try == 2:
+                log("工具调用失败：", e)
+                return None
+            time.sleep(0.3)
+
+
 PHONE_NO_TOOL = ("电话里别写任何「工具：」开头的行，系统自己会查。"
                  "能查的只有天气、空气、汇率、股市、日出日落、紫外线；"
                  "别的查不了就说查不了，别说「我查一下」，也别现编结果。")
@@ -1393,15 +1439,151 @@ def _fresh_skills():
             log("重载 %s 失败：", getattr(mod, "__name__", mod), e)
 
 
+TOOL_MODE = os.environ.get("VOICE_TOOL_MODE", "0") == "1"
+
+
+def _t_tasks_list(args, ctx):
+    """账上还没办的事。"""
+    rows = [t for t in (tasks_all() or []) if t.get("status") == "pending"]
+    rows = rows[:8]
+    if not rows:
+        return "账上没有还没办的事"
+    out = []
+    for t in rows:
+        out.append("%s｜%s｜给%s｜%s" % (
+            t.get("id"), str(t.get("due_at") or "不定时")[:16],
+            str((t.get("extra") or {}).get("to") or ""), str(t.get("text") or "")[:40]))
+    return "待办 %d 条：\n%s" % (len(rows), "\n".join(out))
+
+
+def _t_task_add(args, ctx):
+    """记一件到点要办的事。"""
+    body = str(args.get("text") or "").strip()
+    if not body:
+        return "没说要办什么，没记"
+    due = str(args.get("due") or "").strip()
+    to = identity.digits_of(str(args.get("to") or "")) or ctx.get("num")
+    t = _agent_add_task(ctx.get("num") or "", body, due or None, to)
+    if not t:
+        return "没记上"
+    return "记下了：%s（%s）" % (str(t.get("text") or body)[:40], str(t.get("due_at") or "不定时")[:16])
+
+
+def _t_send_message(args, ctx):
+    """给一个分机发文字。座机没有消息功能。"""
+    to = identity.digits_of(str(args.get("to") or ""))
+    text = str(args.get("text") or "").strip()
+    if not to or not text:
+        return "缺号码或内容，没发"
+    row = (identity.load_numbers() or {}).get(to) or {}
+    if not row:
+        return "%s 不是认得的分机，没发" % to
+    if str(row.get("type")) == "landline":
+        return "%s 是座机，看不了消息" % to
+    if d_outbox.count_same(to, text, 60) >= 2:
+        return "同一句话一分钟里发第三次了，像循环，没发"
+    mid = d_outbox.new_id()
+    try:
+        code, why = sipmsg.send_text(to, text[:200])
+    except Exception as e:
+        code, why = "", str(e)
+    ok = str(code or "").startswith("2")
+    rec = {"message_id": mid, "to": to, "type": "text", "text": text[:200],
+           "at": store.now_str(), "ts": time.time(), "status": str(code or ""),
+           "ok": ok, "chars": min(len(text), 200)}
+    d_outbox.save(rec)
+    try:
+        smsstore.add(SMS_DB, EXT, "out", peer=to, ctype="text/plain",
+                     body=text[:200], status=str(code or ""))
+    except Exception:
+        pass
+    d_hooks.emit("message.sent", {"robot": VOICE_NAME, "to": to, "type": "text",
+                                  "text": text[:120], "message_id": mid})
+    if not ok:
+        return "没发出去：%s" % (why or code)
+    return "发给 %s 了" % to
+
+
+def _t_run_skill(args, ctx):
+    """查现成技能（天气、汇率、快递这类）。"""
+    name = str(args.get("name") or "").strip()
+    arg = str(args.get("arg") or args.get("question") or "").strip()
+    if not name:
+        return "没说查哪个技能"
+    try:
+        return _tool_result("技能", ("%s %s" % (name, arg)).strip(), arg, None,
+                            ctx.get("num") or "")
+    except Exception as e:
+        return "这回没查成：%s" % str(e)[:80]
+
+
+def _t_remember(args, ctx):
+    """记住一条事实或规矩。"""
+    text = str(args.get("text") or "").strip()
+    if not text:
+        return "没内容，没记"
+    try:
+        _remember(ctx.get("num") or "", text, ctx.get("channel") or "call")
+        return "记住了"
+    except Exception as e:
+        return "没记上：%s" % str(e)[:80]
+
+
+def _t_what_time(args, ctx):
+    """现在几点。模型自己算时间容易错。"""
+    return store.now_str()
+
+
+def _register_tools():
+    if d_toolbox.names():
+        return
+    d_toolbox.tool(
+        "tasks_list", "看账上还没办的待办：都记了什么、什么时候、打给谁。",
+        {"limit": {"type": "integer", "description": "最多几条，默认 8"}},
+    )(_t_tasks_list)
+    d_toolbox.tool(
+        "task_add", "记一件到点要办的事（打电话、提醒、通知）。时间要给绝对时刻。",
+        {"text": {"type": "string", "description": "要办的事，一句话", "required": True},
+         "due": {"type": "string", "description": "绝对时刻，如 2026-12-10 09:00；不定时空着"},
+         "to": {"type": "string", "description": "到点打给谁的分机号，如 1001"}},
+    )(_t_task_add)
+    d_toolbox.tool(
+        "send_message", "给对方发一条文字消息（短信通道）。电话里也能用。",
+        {"to": {"type": "string", "description": "分机号，如 1001", "required": True},
+         "text": {"type": "string", "description": "内容，200 字以内", "required": True}},
+        write=True,
+    )(_t_send_message)
+    d_toolbox.tool(
+        "run_skill", "查现成的数据技能：天气、空气、汇率、股市、日出日落这类。",
+        {"name": {"type": "string", "description": "技能名", "required": True},
+         "arg": {"type": "string", "description": "查询关键词，如城市名"}},
+    )(_t_run_skill)
+    d_toolbox.tool(
+        "remember", "记住一条关于对方的事实或规矩，以后要用。",
+        {"text": {"type": "string", "description": "要记的内容", "required": True}},
+        write=True,
+    )(_t_remember)
+    d_toolbox.tool(
+        "what_time", "现在几点。凡涉及时间先问它，别自己算。", {}, timeout=2,
+    )(_t_what_time)
+
+
 def kg_agent(num, brief_dict=None, channel="call"):
     """造一个脑子。电话、短信共用一套，别再各写一套规则。"""
     if os.environ.get("VOICE_RELOAD_AGENT", "1") == "1":
         _fresh_skills()
     b = brief_dict if brief_dict is not None else build_brief(num, incoming=True)
+    if TOOL_MODE:
+        try:
+            _register_tools()
+        except Exception as e:
+            log("注册工具失败：", e)
     return agentloop.PhoneAgent(
         voice=VOICE_NAME,
         brief_text=dbrief.render(b),
         ask=lambda msgs, sys_prompt: llm_chat(msgs, sys_prompt),
+        ask_tools=(lambda msgs, sys_prompt: llm_tools(msgs, sys_prompt)) if TOOL_MODE else None,
+        tool_ctx={"num": str(num or ""), "channel": channel, "voice": VOICE_NAME},
         run_skill=lambda name, arg, q: _tool_result(
             "技能", ("%s %s" % (name, arg)).strip(), q, None, num),
         save_task=lambda body, due=None, to=None: _agent_add_task(num, body, due, to),
@@ -4757,6 +4939,19 @@ class Handler(BaseHTTPRequestHandler):
                 "queue_max": 3,
                 "last_call_at": int(BOT.last_call_at or 0),
             }, ensure_ascii=False), "application/json; charset=utf-8")
+        elif self.path.startswith("/model"):
+            if not self._key_ok():
+                self._err(401, "invalid_key", "凭据无效")
+                return
+            _register_tools()
+            tools = d_toolbox.specs()
+            r = d_cap.report(
+                lambda m, sp: llm_tools(m, sp, tools=tools), tools, log)
+            out = {"tool_mode": TOOL_MODE, "model": LLM_MODEL,
+                   "tools": d_toolbox.names()}
+            out.update(r)
+            self._send(200, json.dumps(out, ensure_ascii=False),
+                       "application/json; charset=utf-8")
         elif self.path.startswith("/tasks"):
             self._send(200, json.dumps(tasks_all(), ensure_ascii=False),
                        "application/json; charset=utf-8")

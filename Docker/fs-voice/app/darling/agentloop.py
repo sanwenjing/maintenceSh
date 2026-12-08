@@ -15,6 +15,8 @@
 import json
 import re
 
+from . import toolbox, toolmind
+
 FABRICATE = re.compile(r"查(到|完|好了|出来)|在(路上|途中|转运)|已经(到|送|发)|中转站|派送|显示")
 NEGATED = re.compile(r"没(有)?查|还没|未查|查不|不知道|不清楚")
 SELF_SKILLS = re.compile(r"天气|空气|汇率|股票|大盘|紫外线|日出|日落|气温")
@@ -76,11 +78,14 @@ class PhoneAgent:
 
     def __init__(self, voice, brief_text, ask, run_skill, save_task,
                  save_callback=None, save_fact=None, skill_names="", log=None,
-                 delegate=None, channel="call", opening=""):
+                 delegate=None, channel="call", opening="",
+                 ask_tools=None, tool_ctx=None):
         self.voice = voice
         self.channel = channel
         self.brief = brief_text or ""
         self.ask = ask                       # ask(messages, system) -> text|None
+        self.ask_tools = ask_tools           # 原生工具调用；None 就走老路
+        self.tool_ctx = tool_ctx or {}
         self.run_skill = run_skill           # run_skill(name, arg, question) -> str
         self.save_task = save_task           # save_task(text, due) -> dict
         self.save_callback = save_callback or save_task
@@ -109,6 +114,10 @@ class PhoneAgent:
             L = ["你叫%s，正在讲电话。对方是自己人，别客套。" % self.voice]
         if self.brief:
             L.append(self.brief)
+        if self.ask_tools:
+            L.append("工具是给你办事的（查数据、记事、发消息、看时间）。"
+                     "工具办完之后，你仍然只能回一行 JSON 动作——"
+                     "不要拿一句白话当收尾，那样系统不知道该挂断还是该记账。")
         L.append(ACTIONS)
         L.append(EXAMPLES)
         if self.skill_names:
@@ -121,6 +130,27 @@ class PhoneAgent:
 
     # ---------- 一轮 ----------
 
+    def _think(self):
+        """先让模型把要办的事办完（工具调用），再让它给一行动作。
+
+        工具只在能真办成时才存在；办没办成由返回值说话，模型不许自己编。
+        电话里最多一轮（对方在等），短信里两轮（没人等）。
+        """
+        if not self.ask_tools:
+            return self.ask(self.messages(), self.system())
+        spec = toolbox.specs()
+        if not spec:
+            return self.ask(self.messages(), self.system())
+        rounds = 1 if self.channel == "call" else 2
+        text, notes = toolmind.run(
+            self.ask_tools, self.messages(), self.system(), spec,
+            lambda n, a: toolbox.run(n, a, self.tool_ctx),
+            max_rounds=rounds, log=self.log)
+        if notes:
+            self.used_tool = True
+            self.notes.extend(notes)
+        return text
+
     def handle(self, text):
         text = (text or "").strip()
         if not text:
@@ -132,7 +162,7 @@ class PhoneAgent:
         self.promised = False
         self.saved_this_turn = False
         for _ in range(self.MAX_TOOL + 1):
-            out = self.ask(self.messages(), self.system())
+            out = self._think()
             if not out:
                 return None                 # 模型这次没话说：交给老路
             act = self.parse(out)

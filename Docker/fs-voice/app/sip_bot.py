@@ -572,6 +572,68 @@ def _quiet_ranges():
     return out
 
 
+# ---- 机器人互打的三根小护栏（2026-12-09 真机互打后加）----
+
+_TOOL_JUNK = re.compile(r"<(?:tool_call|/?tool|function)[^>]*>[\s\S]*?(?:</(?:tool_call|tool)>|$)",
+                        re.I)
+_PARAM_JUNK = re.compile(r"</?(?:parameter|function)[^>]*>", re.I)
+
+
+def _clean_speech(text):
+    """把模型吐出来的协议残渣摘掉。摘完是空的，就干脆不吭声。"""
+    t = str(text or "").strip()
+    # 又退回老协议了：{"act":"say","text":"..."} —— 念 text，别念 JSON
+    if t.startswith("{") and t.endswith("}") and '"act"' in t:
+        try:
+            d = json.loads(t)
+        except Exception:
+            d = None
+        if isinstance(d, dict):
+            act = str(d.get("act") or "")
+            said = str(d.get("text") or d.get("say") or "").strip()
+            if act in ("hangup", "bye", "end"):
+                log("这句是动作 hangup，不念")
+                return ""
+            if said:
+                return said
+            return ""
+    if "<" not in t:
+        return t
+    t = _PARAM_JUNK.sub("", _TOOL_JUNK.sub("", t))
+    t = re.sub(r"<[^<>]{0,40}>", "", t)
+    return re.sub(r"\s{2,}", " ", t).strip()
+
+
+def _fillers():
+    """各技能自己的垫场话（say_wait）。对面是机器人时，这些都不能当问题听。"""
+    out = set()
+    try:
+        import darling.skills as _sk
+        for s_ in _sk.load():
+            w = str(getattr(s_, "say_wait", "") or "").strip(" 。，！？!?")
+            if 2 <= len(w) <= 14:
+                out.add(w)
+    except Exception:
+        pass
+    for w in ("我查一下，稍等", "我看一下啊", "我看看啊", "稍等", "等一下啊"):
+        out.add(w)
+    return out
+
+
+def _is_filler(text):
+    """纯垫场句：短、且和某件技能的垫场话对得上（或含在里面）。"""
+    t = str(text or "").strip(" 。，！？!?、,")
+    if not t or len(t) > 16:
+        return False
+    try:
+        for w in _fillers():
+            if w and (t == w or w in t or t in w):
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def _robot_exts():
     """哪些号码是机器人自己（不是人）。机器人互打不看免打扰——那边没人睡觉。
     默认 1004 小丽 / 1005 小明；加新实例时用 VOICE_ROBOT_EXTS 追加。"""
@@ -1462,6 +1524,14 @@ def _t_task_add(args, ctx):
     if not body:
         return "没说要办什么，没记"
     due = str(args.get("due") or "").strip()
+    # 对面是同事机器人：这通是验线/对数据，不是托事。记了就要到点回拨，
+    # 两台机器人会人均一条待办互相打电话（真机踩到过），只留痕不记账。
+    try:
+        if identity.digits_of(str(ctx.get("num") or "")) in _robot_exts():
+            log("同事对话里的待办只留痕：%s" % body[:40])
+            return "这是跟同事机器人在对话，不用记待办"
+    except Exception:
+        pass
     if not due:
         # 没有时间的"待办"不是待办，是会立刻回拨的雷。
         # 2026-12-09 真机：小明把"小丽问现在几点"记成待办（to 默认成了来电号），
@@ -2699,6 +2769,10 @@ class Talker(threading.Thread):
         self.alive = False
 
     def say(self, text):
+        text = _clean_speech(text)
+        if not text:
+            log("这句是协议残渣，不念")
+            return
         # 合成靠隔壁的 TTS 服务：它挂了不许把说话线程带走，宁可这句不吭声，
         # 也得让这通电话还能继续（挂断、收话都由别的线程兜着）。
         try:
@@ -2808,6 +2882,11 @@ class Talker(threading.Thread):
         if peer_is_bot and not self.outbound_text:
             greet = ""
             log("对方是机器人，先听完再说")
+        if peer_is_bot and self.engine is not None:
+            try:
+                self.engine.peer_bot = True
+            except Exception:
+                pass
         # 机器人之间要"听完再回"：合成语音在逗号处会停一下，
         # 按人那套 0.96 秒静音判尾会把一句话切两半，于是互相都只听到半句。
         end_silence = 80 if peer_is_bot else END_SILENCE
@@ -2958,6 +3037,32 @@ class Talker(threading.Thread):
             self.say("我没听清，请再说一遍。")
             return
         self.miss = 0
+        try:
+            peer_is_bot = identity.digits_of(self.peer) in _robot_exts()
+        except Exception:
+            peer_is_bot = False
+        if peer_is_bot and self.engine is not None:
+            try:
+                self.engine.peer_bot = True
+            except Exception:
+                pass
+        if peer_is_bot:
+            # 对面是机器人：它说「我查一下」不是问我事，别接
+            if _is_filler(text):
+                log("机器人之间的垫场话（%s），不回" % text[:12])
+                self.waiting = False
+                return
+            # 互打是验线，不是陪聊：来回够数就自己收线
+            self.bot_turns = getattr(self, "bot_turns", 0) + 1
+            cap = int(os.environ.get("VOICE_PEER_MAX_TURNS", "4"))
+            log("机器人互答第 %d 轮（上限 %d）" % (self.bot_turns, cap))
+            if self.bot_turns > cap:
+                self.say("好，这边都清楚了，先挂了啊。")
+                while self.alive and self.port.tx_len() > 0:
+                    time.sleep(0.05)
+                time.sleep(0.2)
+                self._hangup("机器人互答已够")
+                return
         if self.engine is not None:
             # 记下来：外呼回执的 transcript 全靠这段，不记就等于这通没说过话
             self.history.append({"role": "user", "content": text})
@@ -2972,7 +3077,9 @@ class Talker(threading.Thread):
                 reply = _lookup_answer(text) or _no_data_line(text)
             else:
                 try:
-                    pre = self.engine.preface(text)
+                    # 对面是机器人就别说垫场话：它会把「我看一眼行情」当成我的问题，
+                    # 于是又去查一遍，两边互相喂（真机踩到过）
+                    pre = "" if peer_is_bot else self.engine.preface(text)
                     if pre:
                         self.say(pre)
                     reply = self.engine.handle(text)

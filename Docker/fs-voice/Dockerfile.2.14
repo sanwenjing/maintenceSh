@@ -1,0 +1,10 @@
+# fs-voice 2.14 —— 2.13 底座 + 原生工具调用这一版业务代码
+#
+# 相对 2.13 只有 app/ 变了（darling/toolbox.py、toolmind.py、capability.py、
+# agentloop 的 _think、sip_bot 的 llm_tools 与 /model）。
+# 外网源码（whisper.cpp / pjproject）仍不可达，完整重编依然会失败，所以继续叠层次。
+# 等外网恢复再统一重编一版，届时这层叠法作废。
+FROM repo.local.com/fs-voice:2.13
+COPY app/ /opt/voice/app/
+# 2.13 底座里带着一批 *.bak.*（当时没 .dockerignore），顺手清掉
+RUN rm -f /opt/voice/app/darling/*.bak.* /opt/voice/app/*.bak.*

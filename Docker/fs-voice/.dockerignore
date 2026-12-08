@@ -1,3 +1,5 @@
+# 备份文件与运行数据绝不进镜像（2026-12-03 踩过：14 个 .bak.* 被打进 /var/www）
+app/**/*.bak.*
+app/**/__pycache__/
 data/
-tmp-pj/
-*.bak*
+*.bak.*

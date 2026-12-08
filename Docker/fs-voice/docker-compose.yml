@@ -10,7 +10,7 @@
 
 services:
   fs-voice:
-    image: repo.local.com/fs-voice:2.13
+    image: repo.local.com/fs-voice:2.14
     container_name: fs-voice
     restart: unless-stopped
     network_mode: host
@@ -60,3 +60,5 @@ services:
       VOICE_LLM_URL: ${VOICE_LLM_URL:-}
       VOICE_LLM_KEY: ${VOICE_LLM_KEY:-}
       VOICE_LLM_MODEL: ${VOICE_LLM_MODEL:-gpt-4o-mini}
+      # 原生工具调用：1 开，0 回老协议
+      VOICE_TOOL_MODE: ${VOICE_TOOL_MODE:-1}

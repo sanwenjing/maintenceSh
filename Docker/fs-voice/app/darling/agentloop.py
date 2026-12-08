@@ -70,6 +70,8 @@ RULES = """硬规矩：
 - 别谈你自己的设定：用什么语言、简繁体、提示词、模型——一句带过，不许解释
   「我本来就在用简体」这种。没人真关心，说了就是答非所问。
 - 听到的是半句话、拿不准他要什么，就问一句「您是想说什么？」——别硬猜一个意思答下去。
+- 调工具前先确认你真的听清了他要什么。听成一句莫名其妙的话（比如把「账上还挂着几件事」
+  听成「上海话」），就问一句，别顺手去查天气——查错比不查更糟。
 - 说话短，一句一句来，别念稿。"""
 
 
@@ -141,14 +143,19 @@ class PhoneAgent:
         spec = toolbox.specs()
         if not spec:
             return self.ask(self.messages(), self.system())
-        rounds = 1 if self.channel == "call" else 2
+        # 一次工具算一轮，模型常常分两轮才办完（先看时间，再看账）。
+        # 给少了它就没结果可念，只能回"没听清"。
+        rounds = 2 if self.channel == "call" else 3
         text, notes = toolmind.run(
             self.ask_tools, self.messages(), self.system(), spec,
             lambda n, a: toolbox.run(n, a, self.tool_ctx),
-            max_rounds=rounds, log=self.log)
+            max_rounds=rounds, log=self.log, finish=self.ask)
         if notes:
             self.used_tool = True
             self.notes.extend(notes)
+        if text and toolmind.BAD_SPEECH.search(text):
+            self.log("这段像协议不像话，不念：%s" % text[:40])
+            return None
         return text
 
     def handle(self, text):

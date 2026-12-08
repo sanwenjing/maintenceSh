@@ -1462,8 +1462,14 @@ def _t_task_add(args, ctx):
     if not body:
         return "没说要办什么，没记"
     due = str(args.get("due") or "").strip()
+    if not due:
+        # 没有时间的"待办"不是待办，是会立刻回拨的雷。
+        # 2026-12-09 真机：小明把"小丽问现在几点"记成待办（to 默认成了来电号），
+        # 记账即回拨，两台机器人互相打电话停不下来。
+        _remember(ctx.get("num") or "", body, ctx.get("channel") or "call")
+        return "这句话没时间点，我当话记下了，不当待办"
     to = identity.digits_of(str(args.get("to") or "")) or ctx.get("num")
-    t = _agent_add_task(ctx.get("num") or "", body, due or None, to)
+    t = _agent_add_task(ctx.get("num") or "", body, due, to)
     if not t:
         return "没记上"
     return "记下了：%s（%s）" % (str(t.get("text") or body)[:40], str(t.get("due_at") or "不定时")[:16])
@@ -2678,6 +2684,13 @@ class Talker(threading.Thread):
         self.hold_frames = 0
         self.hold_prompted = False
         self.call = None          # 挂了要能真发 BYE，光不吭声对方听不出来
+        # 这两个字段 handle/run/_hold_loop 一直在用，但以前没人赋值：
+        # 对方号码（判是不是机器人、记流水都要）和"这通是不是我打出去的"。
+        # 2026-12-09 实测：1004 打 1005，第一次"没听清"就
+        # AttributeError: 'Talker' object has no attribute 'peer'，通话停在那儿。
+        self.peer = ""
+        self.outbound_text = ""
+        self.miss = 0
         self.early = None         # 早转写的结果，稍纵即逝，只对得上长度才用
         self.announce = False     # 同事打来通报：听完就挂，别你来我往
         self.hangup_requested = False
@@ -2843,6 +2856,12 @@ class Talker(threading.Thread):
                             self.say(r)
             except Exception:
                 pass
+
+            # 播完了就该重新听：speaking 只在 say() 里置 True，
+            # 过去没有任何地方清它，机器人对机器人时这一通就永远听不进去。
+            if self.speaking and self.port.tx_len() <= FRAME:
+                self.speaking = False
+                log("播完了，开始听")
 
             chunk = self.port.take_rx(FRAME)
             if not chunk:
@@ -3490,6 +3509,8 @@ class BotCall(pj.Call):
         self.talker = Talker(self.port, greet=(self.outbound_text or "auto"),
                              engine=self.engine)
         self.talker.call = self
+        self.talker.peer = self.peer
+        self.talker.outbound_text = self.outbound_text or ""
         try:
             if identity.digits_of(self.peer) in share._peers():
                 # 机器人之间正常对话：不预设「听完就挂」，也不限他们说几句。

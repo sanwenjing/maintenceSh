@@ -1,5 +1,17 @@
 # fs-voice 双实例说明
 
+## 2.14（2026-12-09）：原生工具调用
+
+两个实例都开 `VOICE_TOOL_MODE=1`，模型的工具调用走协议层（`tool_calls`），不再靠解析一行 JSON 猜意图。
+
+- 工具表一张，电话 / 短信 / HTTP 三通道共用：`darling/toolbox.py`（注册 + 执行 + 留痕）、`darling/toolmind.py`（工具轮次循环）。
+- 现有工具 6 个：`tasks_list` / `task_add` / `send_message` / `run_skill` / `remember` / `what_time`。
+- 每次执行写 `data/toolcalls.jsonl`（时间、工具、参数、调用方、结果、耗时）。
+- 准入检查 `GET /model`（要 key）：真发一个必须调工具的问题，不合格的模型不允许上岗。
+- 镜像：`repo.local.com/fs-voice:2.14`（= `2.13` 底座 + 新 `app/`，81.5MB），
+  同一 digest `sha256:022ac07d…` 也推到了 `registry.cn-hangzhou.aliyuncs.com/sanwenjing/fs-voice:2.14`。
+- `.dockerignore` 已加：`app/**/*.bak.*`、`data/` 不进镜像。
+
 同一份代码（`fs-voice/app/`，只读挂载），跑两个互不干扰的分机。**1.3 起是「达令」**：认人、建档、补槽、验码、回执都有。
 
 ## 达令（1.3）做了什么
@@ -19,14 +31,14 @@
 
 | 实例 | 目录 | 容器 | 分机 | 名字 | SIP 口 | HTTP 口 | RTP 段 | 角色 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 一 | `Docker/fs-voice` | `fs-voice` | 1004 | 阿哨 | 5070 | 18090 | 40000-40099 | 外呼播报、任务通知 |
-| 二 | `Docker/fs-voice2` | `fs-voice2` | 1005 | 阿簿 | 5076 | 18096 | 40200-40299 | 接活、记任务、回传 |
+| 一 | `Docker/fs-voice` | `fs-voice` | 1004 | 小丽 | 5070 | 18090 | 40000-40099 | 外呼播报、任务通知 |
+| 二 | `Docker/fs-voice2` | `fs-voice2` | 1005 | 小明 | 5076 | 18096 | 40200-40299 | 接活、记任务、回传 |
 
 两个都注册到公网 PBX `frp.kixijo.com`，都在 `auto` 模式下探测本机公网 IP 写进 SDP。
 
 ## 怎么改
 
-- 改代码：改 `fs-voice/app/` 下的文件（含 `darling/` 包），`docker restart fs-voice fs-voice2` 生效。
+- 改代码：改 `fs-voice/app/` 下的文件（含 `darling/` 包），`curl -X POST -H "Authorization: Bearer <key>" http://127.0.0.1:18090/reload` 生效（不要 `docker stop/kill`：compose 视为人工停止，不会自起）。
 - 改名字：各目录 `.env` 里的 `VOICE_NAME`（电话里自报家门、任务回传都带这个名字）。
 - 改分机/密码/端口：各目录 `.env`。
 - 改"念完多久没人说话才挂断"：`SIP_HANGUP_SILENCE`（秒，默认 10；fs-voice 已设 20）。

@@ -1706,6 +1706,23 @@ def _t_run_skill(args, ctx):
     arg = str(args.get("arg") or args.get("question") or "").strip()
     if not name:
         return "没说查哪个技能"
+    # 拿技能自己的触发词对一对：对不上就别换一个硬答——听岔一个词，答案就整个跑偏了
+    try:
+        import darling.skills as _dsk
+        _me = None
+        for _s in _dsk.load():
+            if _s.name == name:
+                _me = _s
+                break
+        if _me is not None and arg and not _me.hit(arg):
+            _other = _dsk.match(arg)
+            if _other is None:
+                return ("「%s」跟「%s」这个技能对不上。他到底要查哪一样？"
+                        "听不准就问一句，别换个技能硬答。" % (arg, name))
+            if _other.name != name:
+                return "「%s」该查 %s，不是 %s。按对的那个来。" % (arg, _other.name, name)
+    except Exception as e:
+        log("核对技能名出错：", e)
     try:
         return _tool_result("技能", ("%s %s" % (name, arg)).strip(), arg, None,
                             ctx.get("num") or "")

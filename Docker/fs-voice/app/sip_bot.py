@@ -3054,7 +3054,7 @@ class Talker(threading.Thread):
                 return
             # 互打是验线，不是陪聊：来回够数就自己收线
             self.bot_turns = getattr(self, "bot_turns", 0) + 1
-            cap = int(os.environ.get("VOICE_PEER_MAX_TURNS", "4"))
+            cap = int(os.environ.get("VOICE_PEER_MAX_TURNS", "3"))
             log("机器人互答第 %d 轮（上限 %d）" % (self.bot_turns, cap))
             if self.bot_turns > cap:
                 self.say("好，这边都清楚了，先挂了啊。")

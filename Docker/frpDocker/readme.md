@@ -56,7 +56,7 @@ docker exec frpc wget -qO- http://127.0.0.1:7400/api/status
 |---|---|---|
 | `FRP_API_URL` | 空 | 后台 `hostadd.php` 绝对地址；空则纯转发、不上报 |
 | `FRP_API_KEY` | 空 | 设备 Key `hk_xxx`，scope=agent，绑定 hostname |
-| `FRP_HOSTNAME` | 容器 hostname | 必须与 Key 绑定的主机名一致，不一致时**拒绝上报**并打日志 |
+| `FRP_HOSTNAME` | 容器 hostname | 自报的机器名；后台按 Key 绑定的名字认人。与容器 hostname 不同只打一行提示，**照样上报**（0.1.1 起） |
 | `FRP_SERVER_ID` | 0 | 当前连接的服务端 id（上报给后台用） |
 | `FRP_SERVER_ADDR` | 空（首次启动必填） | frps 地址，仅用于生成首份配置 |
 | `FRP_SERVER_PORT` | 7000 | frps 端口 |
@@ -73,6 +73,7 @@ docker exec frpc wget -qO- http://127.0.0.1:7400/api/status
 - **状态词是 `running`**。按 `online` 判会一直 unhealthy。
 - **`/api/reload` 只认 GET**。POST 返回 405，且错误信息只有一句 Method Not Allowed，很容易误判成"热加载坏了"。
 - **`remotePort` 撞车**：`/api/status` 里该隧道 `error`，frpc 日志 `port already used`。端口唯一性必须由后台写库前管住（`host_tunnel` 上的唯一索引）。
+- **机器改个名就静默不上报**（0.1.0 的坑，0.1.1 修）：agent 曾要求 `FRP_HOSTNAME` 等于容器 hostname，否则只打一行 `[!]` 就不上报 —— 症状是**隧道照通、后台永远离线**，日志里那句提示混在 frpc 的正常输出里，极难发现。现在身份归 Key，hostname 只做自报，不一致只提示、不拦。
 
 ## 已知取舍
 

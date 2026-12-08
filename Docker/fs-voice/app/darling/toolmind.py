@@ -28,6 +28,24 @@ def _call_args(tc):
 STOP = "【系统】工具次数到顶了，不要再调工具，直接用已经拿到的结果说一句话。"
 
 
+def _salvage(out):
+    """从一行动作 JSON 里把要说的那句捞出来。捞不到返回空。"""
+    t = str(out or "").strip()
+    if "{" not in t or "}" not in t:
+        return ""
+    try:
+        j = json.loads(t[t.find("{"): t.rfind("}") + 1])
+    except Exception:
+        return ""
+    if not isinstance(j, dict):
+        return ""
+    act = str(j.get("act") or j.get("action") or "").strip()
+    said = str(j.get("text") or j.get("say") or "").strip()
+    if act in ("hangup", "bye", "end"):
+        return ""
+    return said if act in ("", "say") else ""
+
+
 def run(ask_tools, messages, system, tools, execute, max_rounds=2, log=None,
         finish=None):
     """跑一轮思考。返回 (最终一句话, 这一轮办了什么的清单)。
@@ -69,6 +87,10 @@ def run(ask_tools, messages, system, tools, execute, max_rounds=2, log=None,
                                  "只用一句口语回答，不要写任何标记、标签、JSON。"})
                     out = finish(msgs, system)
                 if out and BAD_SPEECH.search(out):
+                    said = _salvage(out)
+                    if said:
+                        log("收尾吐了动作 JSON，捞出来念：%s" % said[:24])
+                        return said, notes
                     log("收尾还是吐了标记，这句不念：%s" % out[:40])
                     return None, notes
                 return (out or None), notes

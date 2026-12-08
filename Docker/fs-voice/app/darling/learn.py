@@ -132,9 +132,17 @@ def suggest_urls(need):
          "只输出形如 [\"https://...\"] 的数组。" % need},
     ])
     arr = _json_of(txt, arr=True)
-    if not isinstance(arr, list):
-        return []
-    return [str(u) for u in arr if isinstance(u, str) and u.startswith("http")][:MAX_TRY]
+    urls = []
+    if isinstance(arr, list):
+        urls = [str(u) for u in arr if isinstance(u, str)]
+    if not urls:
+        # 9B 常常写成"1. https://... 2. https://..."，JSON 抠不出来就退一步，
+        # 直接把话里的地址捞出来——反正下一步会真去打，编的活不过探测。
+        urls = re.findall(r"https?://[^\s\"'，。）)]+", str(txt or ""))
+    urls = [u for u in urls if u.startswith("http") and len(u) < 300]
+    if not urls:
+        _log("列不出数据源，模型原话：%s" % (str(txt or "")[:120]))
+    return urls[:MAX_TRY]
 
 
 def shape_of(need, url, sample):
@@ -231,8 +239,10 @@ def check(cfg, url):
     holes = set(re.findall(r"\{(\w+)\}", say))
     if not holes:
         why.append("say 没有占位符")
+    # invert / derive 也会产出占位符（一百美元合多少人民币），别把它们判成缺字段
+    derived = set((cfg.get("invert") or {}).values()) | set((cfg.get("derive") or {}).keys())
     for h in holes:
-        if h not in pick and h not in vars_:
+        if h not in pick and h not in vars_ and h not in derived:
             why.append("模板里的 %s 没有对应字段" % h)
 
     # url 里可能有 {lat}/{city} 这类占位，校验时要按默认值渲染出来再打，
@@ -259,6 +269,42 @@ def check(cfg, url):
         if v is None:
             why.append("字段 %s 取不到（%s）" % (k, p))
         vals[k] = v
+
+    # 和 skills.render 对齐：先按 invert 求倒、scale 放大、derive 算派生值
+    for k, v in list(vals.items()):
+        iv = (cfg.get("invert") or {}).get(k)
+        if iv:
+            try:
+                vals[iv] = round(1.0 / float(v), 4) if float(v) else ""
+            except Exception:
+                vals[iv] = ""
+    for k, f in (cfg.get("scale") or {}).items():
+        if k in vals and vals[k] not in (None, ""):
+            try:
+                vals[k] = round(float(vals[k]) * float(f), 2)
+            except Exception:
+                pass
+    # 和 skills.render 一样：把已有的数丢进作用域直接 eval，
+    # 别做字符串替换——"usd" 会污染 "usd_inv"，一百美元那条就空了。
+    scope = {}
+    for k, v in vals.items():
+        try:
+            scope[k] = float(v)
+        except Exception:
+            pass
+    for k, expr in (cfg.get("derive") or {}).items():
+        try:
+            vals[k] = round(float(eval(str(expr), {"__builtins__": {}}, scope)), 2)   # noqa: S307
+            scope[k] = float(vals[k])
+        except Exception:
+            vals[k] = ""
+    for k, kind in (cfg.get("prettify") or {}).items():
+        if k in vals and vals[k] not in (None, ""):
+            try:
+                from .skills import _pretty
+                vals[k] = _pretty(vals[k], kind)
+            except Exception:
+                pass
 
     rendered = say
     vmap = cfg.get("value_map") or {}
@@ -443,6 +489,108 @@ def promote(name, min_ok=3):
         return {"ok": False, "why": "搬不过去：%s" % e}
     _log("转正：%s（复验 %d 次）" % (name, good))
     return {"ok": True, "name": name, "to": dst}
+
+
+def quality(cfg, rendered):
+    """机器判得了的那几条"一眼就不行"。过不了的不许上岗，也不等人。
+
+    suspects() 是给人看的软提醒；这里返回的是硬伤，空列表才算过。
+    2026-12-09 用户原话："你们是人工智能啊，自我学习呀，自我提升啊"——
+    那就把手能判的部分交回给机器，别再拿"人看一眼"当唯一闸门。
+    """
+    bad = []
+    say = str(cfg.get("say") or "")
+    holes = re.findall(r"\{(\w+)\}", say)
+    if len(holes) > 3:
+        bad.append("播报要塞 %d 个数据" % len(holes))
+    r = str(rendered or "").strip()
+    if not r:
+        bad.append("渲染为空")
+    if len(r) > 44:
+        bad.append("一句话 %d 字，电话里念不完" % len(r))
+    if re.search(r"℃度|度度|None|nan|undefined", r):
+        bad.append("单位叠了或者漏了空值：%s" % r[:20])
+    if re.search(r"[A-Za-z]{4,}", r):
+        bad.append("英文原样漏出来")
+    for k, m in (cfg.get("value_map") or {}).items():
+        if not isinstance(m, dict):
+            continue
+        for kk in m:
+            if re.match(r"^-?\d+(\.\d+)?$", str(kk)):
+                bad.append("把具体数值 %s 写死进映射表" % kk)
+                break
+    m = cfg.get("match")
+    if isinstance(m, list):
+        words = [str(x) for x in m if str(x).strip()]
+        if len(words) < 2:
+            bad.append("触发词太少")
+        if any(len(w) == 1 for w in words):
+            bad.append("触发词里有单个字，会到处乱命中")
+    elif len(str(m or "")) < 4:
+        bad.append("触发词太短")
+    return bad
+
+
+def auto(max_new=1, min_count=3):
+    """自学线程一轮：先给草稿补考，再按需求榜学一个新的。
+
+    转正也在这里做——连过两次复验 + 没有硬伤就上岗。上岗之后靠 skills 的打分
+    自己升降（正常/观察/降级/限用/停用待修），错了会自己下架等修。
+    """
+    from . import demand
+    out = {"promoted": [], "learned": [], "why": []}
+
+    # 一、草稿补考：以前卡在"等人点头"，现在只要它自己跑得通、没有硬伤
+    for name in drafts()[:2]:
+        try:
+            cfg = json.load(open(os.path.join(draft_dir(), "%s.json" % name),
+                                 encoding="utf-8"))
+        except Exception:
+            continue
+        why, rendered = check(cfg, cfg.get("url"))
+        if why:
+            out["why"].append("%s 复验没过：%s" % (name, "；".join(why)[:60]))
+            continue
+        bad = quality(cfg, rendered)
+        if bad:
+            out["why"].append("%s 有硬伤：%s" % (name, "；".join(bad)[:60]))
+            continue
+        r = promote(name, min_ok=2)
+        if r.get("ok"):
+            out["promoted"].append(name)
+            demand.mark(name, "promoted")
+
+    # 二、按需求榜学新的
+    todo = demand.pending(min_n=min_count, n=max_new)
+    for b in todo:
+        need = b["sample"] or b["key"]
+        r = learn(need)
+        if not r.get("ok"):
+            out["why"].append("学不会 %s：%s" % (need[:12], str(r.get("why"))[:60]))
+            demand.mark(b["key"], "failed", r.get("why"))
+            continue
+        name = str(r.get("name") or "")
+        out["learned"].append(name or need[:10])
+        if name:
+            try:
+                cfg = json.load(open(os.path.join(draft_dir(), "%s.json" % name),
+                                     encoding="utf-8"))
+                why, rendered = check(cfg, cfg.get("url"))
+                bad = [] if why else quality(cfg, rendered)
+                if not why and not bad:
+                    pr = promote(name, min_ok=2)
+                    if pr.get("ok"):
+                        out["promoted"].append(name)
+                        demand.mark(b["key"], "promoted")
+                        continue
+                out["why"].append("%s 学成了但没过闸门：%s"
+                                  % (name, "；".join(why or bad)[:60]))
+                demand.mark(b["key"], "draft", "；".join(why or bad))
+            except Exception as e:
+                out["why"].append("%s 收尾出错：%s" % (name, str(e)[:60]))
+    _log("自学一轮：学成 %s，转正 %s，没成 %d 条"
+         % (out["learned"], out["promoted"], len(out["why"])))
+    return out
 
 
 def drafts():

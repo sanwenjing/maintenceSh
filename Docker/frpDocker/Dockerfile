@@ -25,6 +25,9 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet ./... \
 FROM repo.local.com/alpine:v3.23
 
 ARG FRP_VERSION=0.69.1
+# AGENT_VERSION 在 builder 阶段声明过一次，作用域只到那段结束；这里的 RUN 要写进
+# /etc/frp-build.txt，得在本阶段重新声明一次，否则镜像自述里 agent= 永远是空。
+ARG AGENT_VERSION=dev
 ARG BUILD_ID=dev
 ARG BUILD_COMMIT=unknown
 ARG BUILD_TIME=unknown

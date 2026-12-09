@@ -166,6 +166,18 @@ class PhoneAgent:
             self.used_tool = True
             self.notes.extend(notes)
         if text and toolmind.BAD_SPEECH.search(text):
+            # 动作 JSON（{"act":"hangup",...}）不在这里丢：下面是 handle() 认它。
+            # 2026-12-09 真电话里就因为这一句被当协议丢掉，机器连着回
+            # 「这句我没听清」，最后连"拜拜"都挂不掉，电话一直挂着。
+            s = text.strip()
+            i, j = s.find("{"), s.rfind("}")
+            if i >= 0 and j > i:
+                try:
+                    d = json.loads(s[i:j + 1])
+                    if isinstance(d, dict) and (d.get("act") or d.get("text")):
+                        return s
+                except Exception:
+                    pass
             self.log("这段像协议不像话，不念：%s" % text[:40])
             return None
         return text

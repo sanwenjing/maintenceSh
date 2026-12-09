@@ -48,8 +48,13 @@ function cdr_index(array $args): void
     $st->execute($ps);
     $rows = $st->fetchAll();
 
+    // 录音索引按目录聚合，一次 glob 一天，别逐行 stat
+    $recIdx = rec_index_batch($rows);
+
     $items = [];
     foreach ($rows as $r) {
+        $uuid = strtolower((string) $r['uuid']);
+        $hit  = $recIdx[$uuid] ?? null;
         $items[] = [
             'uuid'       => (string) $r['uuid'],
             'direction'  => (string) $r['direction'],
@@ -62,6 +67,10 @@ function cdr_index(array $args): void
             'billsec'    => (int) $r['billsec'],
             'cause'      => (string) $r['hangup_cause'],
             'src_ip'     => (string) $r['network_addr'],
+            // 有录音就能直接拿 uuid 走 /recording 或换短链，省掉逐条查详情
+            'has_recording' => $hit !== null,
+            'rec_bytes'     => $hit['bytes'] ?? null,
+            'rec_format'    => $hit['format'] ?? null,
         ];
     }
 

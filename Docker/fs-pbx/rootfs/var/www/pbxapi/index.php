@@ -56,6 +56,10 @@ foreach ($routes as $r) {
 
 // ---- 匹配 ----
 $method = strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET');
+// HEAD 按 GET 处理：探活/预检的客户端只回头，但路由必须认它，不能甩 405/404
+if ($method === 'HEAD') {
+    $method = 'GET';
+}
 $path   = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/';
 $path   = rtrim($path, '/');
 if ($path === '') {

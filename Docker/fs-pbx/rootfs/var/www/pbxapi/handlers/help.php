@@ -212,7 +212,9 @@ function doc_help(array $args): void
 
     $html .= '<div class="note">机器读请用 <code>GET /api/v1/openapi.json</code>（标准 OpenAPI 3，可直接导入 Swagger / Postman / 代码生成器）。'
         . '<br>两个文档端点<b>不需要任何特殊请求头</b>：普通 GET 即可，不按 Accept 分支，也不压缩；响应带 Content-Length（不走 chunked），HEAD 同样可用。'
-        . '<br>认证：<code>Authorization: Bearer &lt;token&gt;</code>。开放的只有本页；<code>openapi.json</code> 要 <code>read</code> 档 token。token 只能在本机用 <code>pbxapi token new</code> 生成或重置，没有 API 入口。</div>';
+        . '<br>纯文本版：<code>GET /api/v1/help.txt</code>（同内容，<code>text/plain</code>，给读不了 HTML 的客户端兜底）。'
+        . '<br>认证：<code>Authorization: Bearer &lt;token&gt;</code>。开放的只有本页与 <code>help.txt</code>；<code>openapi.json</code> 要 <code>read</code> 档 token。'
+        . '令牌可用 <code>POST /api/v1/token/issue</code>（需 admin 档）签发，或用 <code>pbxapi token new</code> 在本机生成。</div>';
 
     $html .= '</body></html>';
 
@@ -224,6 +226,64 @@ function doc_help(array $args): void
     }
     if (strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'HEAD') {
         echo $html;
+    }
+    exit;
+}
+
+/**
+ * 纯文本版的帮助。
+ *
+ * 加它的原因不是"HTML 不好看"，是有人拿到的 help 是 200 + 0 字节 —— 服务端
+ * 日志显示确实发了上万字节，问题在他们那侧的客户端/代理。给一份 text/plain、
+ * 每行不超过 100 字符的版本，最笨的客户端也能读出来，省得两边互相猜。
+ */
+function doc_help_txt(array $args): void
+{
+    $routes = require PBXAPI_ROOT . '/routes.php';
+
+    $L   = [];
+    $L[] = 'PBX 管理接口 ' . pbx_version('api_version') . '  ·  镜像 ' . pbx_version('image_version');
+    $L[] = '端点 ' . count($routes) . ' 个。机器读：GET /api/v1/openapi.json（需 read 档 token）。';
+    $L[] = '本文件与 HTML 版均无需任何特殊请求头：普通 GET 即可，不按 Accept 分支、不压缩、带 Content-Length、HEAD 可用。';
+    $L[] = '认证：Authorization: Bearer <token>。令牌可用 POST /api/v1/token/issue 签发（需 admin 档）。';
+    $L[] = '';
+    $L[] = str_repeat('-', 96);
+    foreach ($routes as $r) {
+        $meta = $r['meta'] ?? [];
+        $L[] = sprintf('%-6s %-44s %-12s %s', $r['method'], $r['path'], '[' . $r['scope'] . ']', $meta['summary'] ?? '');
+        if (!empty($meta['desc'])) {
+            $txt = preg_replace('/\s+/u', ' ', (string) $meta['desc']);
+            foreach (explode("\n", wordwrap($txt, 88, "\n", false)) as $ln) {
+                $L[] = '       ' . $ln;
+            }
+        }
+    }
+    $L[] = str_repeat('-', 96);
+    $L[] = '';
+    $L[] = '录音字段口径：';
+    $L[] = '  has_recording=false 时，rec_bytes 与 rec_format 恒为 null（字段一定出现，';
+    $L[] = '  不省略、不是 0、不是空串）。对应 /cdr/{uuid} 的 recording 块为';
+    $L[] = '  available:false, state:"not_ready", duration:null。';
+    $L[] = '  样例（本机真实数据）：';
+    $L[] = '    GET /api/v1/cdr?limit=500 里能找到';
+    $L[] = '    {"uuid":"99a39599-4b5a-4a35-b44a-fe24ffd1f0d0","from":"1001",';
+    $L[] = '     "to":"1006","cause":"UNALLOCATED_NUMBER","has_recording":false,';
+    $L[] = '     "rec_bytes":null,"rec_format":null}';
+    $L[] = '';
+    $L[] = '录音时长：recording.duration 是音频实际秒数（含振铃），duration_source 说明来源';
+    $L[] = '（audio=从文件算 / cdr=退回话单 billsec / null=都不可用）。它与话单 billsec';
+    $L[] = '（接通到挂断）本来就不相等，画播放进度用 duration，算通话时长用 billsec。';
+    $L[] = '';
+
+    $body = implode("\n", $L) . "\n";
+
+    if (!headers_sent()) {
+        header('Content-Type: text/plain; charset=utf-8');
+        header('Cache-Control: no-store');
+        header('Content-Length: ' . strlen($body));
+    }
+    if (strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'HEAD') {
+        echo $body;
     }
     exit;
 }

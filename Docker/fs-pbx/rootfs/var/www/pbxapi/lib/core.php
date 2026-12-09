@@ -6,7 +6,7 @@
  */
 declare(strict_types=1);
 
-const PBXAPI_VERSION = '2.2.0';
+const PBXAPI_VERSION = '2.3.0';
 define('PBXAPI_ROOT', dirname(__DIR__));
 define('PBXAPI_DATA', PBXAPI_ROOT . '/data');
 

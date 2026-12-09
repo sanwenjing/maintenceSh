@@ -92,3 +92,28 @@ else
 fi
 
 say "就绪：接口前缀 /api/v1/（面板同端口），帮助 GET /api/v1/help"
+
+# ---- 录音下载：签名密钥 + 目录可读 ----
+# 密钥只生成一次，换了密钥等于把已发出去的短链全部作废，所以有就不动。
+KEY_FILE="$DATA_DIR/recording.key"
+if [ ! -s "$KEY_FILE" ]; then
+  head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$KEY_FILE" 2>/dev/null \
+    && say "首次启动：生成录音签名密钥 recording.key"
+fi
+if [ -s "$KEY_FILE" ]; then
+  chown nginx:nginx "$KEY_FILE" 2>/dev/null
+  chmod 600 "$KEY_FILE" 2>/dev/null
+else
+  say "警告：recording.key 生成失败，录音下载接口会返回 upstream_error"
+fi
+
+# php-fpm 与 nginx 都以 nginx 用户跑：它要 stat 录音文件、nginx 要读文件内容。
+# 录音由 freeswitch 写，通常 640；把 nginx 加进 freeswitch 组，再补组读位。
+REC_DIR=${FPBX_REC_DIR:-/var/lib/freeswitch/recordings}
+if [ -d "$REC_DIR" ]; then
+  addgroup nginx freeswitch 2>/dev/null || true
+  chmod -R g+rX "$REC_DIR" 2>/dev/null || true
+  say "录音目录可读：$REC_DIR"
+else
+  say "录音目录不存在（$REC_DIR），录音接口会返回 404 not_ready"
+fi

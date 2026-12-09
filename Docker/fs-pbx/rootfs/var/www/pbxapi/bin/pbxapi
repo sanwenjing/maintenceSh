@@ -64,7 +64,9 @@ function usage(): void
     cli_out('  pbxapi token revoke <id>');
     cli_out('  pbxapi token status');
     cli_out('');
-    cli_out('scope 可组合：read / write / diag / admin（diag = 允许让设备重注册这类诊断动作）');
+    cli_out('scope 可组合：read / write / diag / recording / admin');
+    cli_out('  diag      = 允许让设备重注册这类诊断动作');
+    cli_out('  recording = 允许下载通话录音、生成录音短链');
     cli_out('生成的明文只显示这一次，请立刻保存到 Host 后台。');
 }
 
@@ -75,8 +77,8 @@ switch ($cmd) {
                 $name  = (string) ($opts['name'] ?? 'default');
                 $scope = array_values(array_filter(array_map('trim', explode(',', (string) ($opts['scope'] ?? 'read,write')))));
                 foreach ($scope as $s) {
-                    if (!in_array($s, ['read', 'write', 'diag', 'admin'], true)) {
-                        cli_out("scope 非法：{$s}（只能是 read / write / diag / admin）");
+                    if (!in_array($s, ['read', 'write', 'diag', 'recording', 'admin'], true)) {
+                        cli_out("scope 非法：{$s}（只能是 read / write / diag / recording / admin）");
                         exit(1);
                     }
                 }

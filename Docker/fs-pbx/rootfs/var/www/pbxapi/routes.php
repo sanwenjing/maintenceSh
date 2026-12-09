@@ -136,6 +136,54 @@ return [
             'returns' => ['items' => 'array', 'total' => 'int'],
         ],
     ],
+    [
+        'method' => 'GET', 'path' => '/api/v1/cdr/{uuid}', 'scope' => 'read', 'handler' => 'cdr_show',
+        'meta' => [
+            'summary' => '单条话单 + 录音可用性',
+            'desc'    => '按通话记录里的 uuid 取一条话单，并告诉你这通电话有没有录音、什么格式、多大、多长。不会因为没录音而报错，看 recording.available。',
+            'params'  => [
+                ['name' => 'uuid', 'in' => 'path', 'type' => 'string', 'required' => true, 'desc' => '话单 uuid（同 GET /api/v1/cdr 返回的 uuid）'],
+            ],
+            'returns' => ['uuid' => 'string', 'direction' => 'string', 'from' => 'string', 'to' => 'string', 'start' => 'string', 'answer' => 'string', 'end' => 'string', 'duration' => 'int', 'billsec' => 'int', 'recording' => 'object'],
+        ],
+    ],
+    [
+        'method' => 'GET', 'path' => '/api/v1/cdr/{uuid}/recording', 'scope' => 'recording', 'handler' => 'cdr_recording',
+        'meta' => [
+            'summary' => '下载通话录音（直接返回音频流）',
+            'desc'    => '返回音频流本身，Content-Type 取自实际文件（本机为 audio/mpeg）。支持 Range 断点续传（206）。加 ?download=1 强制作为附件下载。没录音返回 404 not_ready，不要当成空文件。',
+            'params'  => [
+                ['name' => 'uuid', 'in' => 'path', 'type' => 'string', 'required' => true, 'desc' => '话单 uuid'],
+                ['name' => 'download', 'in' => 'query', 'type' => 'bool', 'required' => false, 'desc' => '1 = 作为附件下载，默认内联'],
+            ],
+            'returns' => ['binary' => 'audio/mpeg'],
+        ],
+    ],
+    [
+        'method' => 'POST', 'path' => '/api/v1/cdr/{uuid}/recording/link', 'scope' => 'recording', 'handler' => 'cdr_recording_link',
+        'meta' => [
+            'summary' => '换一条录音签名短链',
+            'desc'    => '生成一条带过期时间的签名地址，拿到后无需任何请求头即可在浏览器/播放器里直接打开。有效期内可重复使用，过期或篡改返回 403。',
+            'params'  => [
+                ['name' => 'uuid', 'in' => 'path', 'type' => 'string', 'required' => true, 'desc' => '话单 uuid'],
+                ['name' => 'ttl', 'in' => 'query', 'type' => 'int', 'required' => false, 'desc' => '有效期秒数，默认 300，范围 60-3600'],
+            ],
+            'returns' => ['uuid' => 'string', 'url' => 'string', 'expires_at' => 'int', 'ttl' => 'int', 'recording' => 'object'],
+        ],
+    ],
+    [
+        'method' => 'GET', 'path' => '/api/v1/recording/{uuid}', 'scope' => 'public', 'handler' => 'cdr_recording_signed',
+        'meta' => [
+            'summary' => '签名短链的落地地址（无需 token）',
+            'desc'    => '由 recording/link 生成，靠 exp + sig 校验。不要手工拼这个地址。',
+            'params'  => [
+                ['name' => 'uuid', 'in' => 'path', 'type' => 'string', 'required' => true, 'desc' => '话单 uuid'],
+                ['name' => 'exp', 'in' => 'query', 'type' => 'int', 'required' => true, 'desc' => '过期时间戳'],
+                ['name' => 'sig', 'in' => 'query', 'type' => 'string', 'required' => true, 'desc' => 'HMAC-SHA256 签名'],
+            ],
+            'returns' => ['binary' => 'audio/mpeg'],
+        ],
+    ],
 
     // ---------- 短信 ----------
     [

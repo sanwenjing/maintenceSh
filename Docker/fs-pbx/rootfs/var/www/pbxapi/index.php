@@ -20,6 +20,7 @@ require __DIR__ . '/lib/util.php';
 require __DIR__ . '/handlers/system.php';
 require __DIR__ . '/handlers/extensions.php';
 require __DIR__ . '/handlers/cdr.php';
+require __DIR__ . '/handlers/recording.php';
 require __DIR__ . '/handlers/sms.php';
 require __DIR__ . '/handlers/security.php';
 require __DIR__ . '/handlers/blocklist.php';
@@ -43,7 +44,7 @@ foreach ($routes as $r) {
         error_log('[pbxapi] 路由 ' . ($r['path'] ?? '?') . ' 的 handler 不存在：' . ($r['handler'] ?? 'null'));
         respond_err('upstream_error', '接口配置异常', 502);
     }
-    if (!in_array($r['scope'] ?? '', ['public', 'read', 'write', 'admin', 'diag'], true)) {
+    if (!in_array($r['scope'] ?? '', ['public', 'read', 'write', 'admin', 'diag', 'recording'], true)) {
         error_log('[pbxapi] 路由 ' . ($r['path'] ?? '?') . ' 的 scope 非法');
         respond_err('upstream_error', '接口配置异常', 502);
     }

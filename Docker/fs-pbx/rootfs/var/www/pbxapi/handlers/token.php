@@ -17,9 +17,56 @@ const TOK_ISSUE_SCOPES = ['read', 'write', 'diag', 'recording', 'admin'];
 /** 同时在用的令牌上限：防脚本刷，也防令牌表无上限膨胀 */
 const TOK_MAX_ACTIVE = 20;
 
+/** 临时令牌的有效期上限（天）。短牌就该短，长牌走 issue。 */
+const TOK_TEMP_MAX_DAYS = 30;
+
 function token_plain(): string
 {
     return rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '=');
+}
+
+function tok_is_admin(array $t): bool
+{
+    return in_array('admin', (array) ($t['scope'] ?? []), true);
+}
+
+/** 这把令牌自己最多能触到哪些挡位。admin 视为全白名单。 */
+function tok_allowed_scopes(array $t): array
+{
+    if (tok_is_admin($t)) {
+        return TOK_ISSUE_SCOPES;
+    }
+    return array_values(array_intersect((array) ($t['scope'] ?? []), TOK_ISSUE_SCOPES));
+}
+
+/** 解析请求里的 scope：支持数组或逗号串，逐项校验白名单 */
+function tok_parse_scope($raw): array
+{
+    if (is_string($raw)) {
+        $raw = explode(',', $raw);
+    }
+    if (!is_array($raw) || !$raw) {
+        throw new ApiError('bad_request', 'scope 必须是非空数组，例如 ["recording"]', 400);
+    }
+    $out = [];
+    foreach ($raw as $s) {
+        if (!is_scalar($s)) {
+            throw new ApiError('bad_request', 'scope 元素必须是字符串', 400);
+        }
+        $s = strtolower(trim((string) $s));
+        if ($s === '') {
+            continue;
+        }
+        if (!in_array($s, TOK_ISSUE_SCOPES, true)) {
+            throw new ApiError('bad_request', 'scope 非法：' . $s . '（只能是 ' . implode(' / ', TOK_ISSUE_SCOPES) . '）', 400);
+        }
+        $out[] = $s;
+    }
+    $out = array_values(array_unique($out));
+    if (!$out) {
+        throw new ApiError('bad_request', 'scope 必须是非空数组', 400);
+    }
+    return $out;
 }
 
 function tok_status(array $args): void
@@ -127,35 +174,7 @@ function tok_issue(array $args): void
         throw new ApiError('bad_request', 'name 只能用字母、数字、下划线、点、横线，长度 2-32', 400);
     }
 
-    $rawScope = $b['scope'] ?? null;
-    if (is_string($rawScope)) {
-        $rawScope = explode(',', $rawScope);
-    }
-    if (!is_array($rawScope) || !$rawScope) {
-        throw new ApiError('bad_request', 'scope 必须是非空数组，例如 ["read","recording"]', 400);
-    }
-    $scope = [];
-    foreach ($rawScope as $s) {
-        if (!is_scalar($s)) {
-            throw new ApiError('bad_request', 'scope 元素必须是字符串', 400);
-        }
-        $s = strtolower(trim((string) $s));
-        if ($s === '') {
-            continue;
-        }
-        if (!in_array($s, TOK_ISSUE_SCOPES, true)) {
-            throw new ApiError(
-                'bad_request',
-                'scope 非法：' . $s . '（只能是 ' . implode(' / ', TOK_ISSUE_SCOPES) . '）',
-                400
-            );
-        }
-        $scope[] = $s;
-    }
-    $scope = array_values(array_unique($scope));
-    if (!$scope) {
-        throw new ApiError('bad_request', 'scope 必须是非空数组', 400);
-    }
+    $scope = tok_parse_scope($b['scope'] ?? null);
 
     $ttl = isset($b['ttl_days']) && is_numeric($b['ttl_days']) ? (int) $b['ttl_days'] : 90;
     if ($ttl < 1 || $ttl > 365) {
@@ -224,7 +243,125 @@ function tok_issue(array $args): void
     ]);
 }
 
-/** 吊销：按 id 撤一把，或按 name 撤掉该名下所有仍有效的。立即生效。 */
+/**
+ * 签发临时令牌（任何有效令牌都能调）。
+ *
+ * 通用的短牌通道：不要求 admin，也不为某个业务做专用端点。
+ * 安全只靠一条规则——**新令牌的挡位必须是调用者自身挡位的子集**。
+ * 所以 read 令牌签不出 recording，谁都签不出 admin；而哪天新增了 logs
+ * 这类挡位，有 logs 的令牌自己就能签 logs，不用改这里一行代码。
+ *
+ * 另一条：有效期不超过调用者自己剩余的天数，且临时牌上限 30 天。
+ * 否则一把明天到期的牌能签出一年期的，等于绕开有效期。
+ */
+function tok_temp(array $args): void
+{
+    $cur = $GLOBALS['__token'];
+    $now = time();
+    $b   = body_json();
+
+    $allowed = tok_allowed_scopes($cur);
+    if (!$allowed) {
+        throw new ApiError('forbidden', '当前令牌没有任何可签发的挡位', 403);
+    }
+
+    $want = tok_parse_scope($b['scope'] ?? null);
+    $bad  = array_values(array_diff($want, $allowed));
+    if ($bad) {
+        throw new ApiError(
+            'forbidden',
+            '不能签发超出自身挡位的令牌：' . implode(',', $bad)
+            . '。当前令牌只能签：' . implode(',', $allowed),
+            403
+        );
+    }
+
+    $leftDays = max(1, (int) ceil(token_days_left($cur)));
+    $capDays  = min(TOK_TEMP_MAX_DAYS, $leftDays);
+
+    $req = isset($b['ttl_days']) && is_numeric($b['ttl_days']) ? (int) $b['ttl_days'] : 1;
+    if ($req < 1) {
+        throw new ApiError('bad_request', 'ttl_days 至少 1 天', 400);
+    }
+    if ($req > $capDays) {
+        throw new ApiError(
+            'ttl_too_long',
+            'ttl_days 超过上限：本令牌最多能签 ' . $capDays . ' 天（临时牌上限 '
+            . TOK_TEMP_MAX_DAYS . ' 天，且不超过自身剩余 ' . $leftDays . ' 天）',
+            400
+        );
+    }
+
+    $label = '';
+    if (isset($b['label']) && is_scalar($b['label'])) {
+        $label = mb_substr(trim((string) $b['label']), 0, 40);
+    }
+
+    $name  = 'tmp-' . date('Ymd-Hi', $now) . '-' . substr(bin2hex(random_bytes(2)), 0, 4);
+    $plain = token_plain();
+    $id    = 't_' . substr(bin2hex(random_bytes(4)), 0, 8);
+
+    $new = [
+        'id'          => $id,
+        'name'        => $name,
+        'hash'        => hash('sha256', $plain),
+        'scope'       => $want,
+        'created'     => $now,
+        'expires'     => $now + $req * 86400,
+        'grace_until' => 0,   // 临时牌不给宽限期，到点就死
+        'last_used'   => 0,
+        'last_ip'     => '',
+        'status'      => 'active',
+        'kind'        => 'temp',
+        'issued_by'   => (string) ($cur['id'] ?? ''),
+        'label'       => $label,
+    ];
+
+    with_token_lock(function (array &$d) use ($new) {
+        $active = 0;
+        foreach ($d['tokens'] as $t) {
+            if (($t['status'] ?? '') === 'active' && token_alive($t)) {
+                $active++;
+            }
+        }
+        if ($active >= TOK_MAX_ACTIVE) {
+            throw new ApiError(
+                'too_many_tokens',
+                '有效令牌已达上限 ' . TOK_MAX_ACTIVE . ' 把，等临时牌过期或先撤掉不用的。',
+                409
+            );
+        }
+        $d['tokens'][] = $new;
+    });
+
+    audit('API 签发临时 token', [
+        'issuer'   => ($cur['name'] ?? '') . '/' . ($cur['id'] ?? ''),
+        'new'      => $new['name'],
+        'new_id'   => $new['id'],
+        'scope'    => $want,
+        'ttl_days' => $req,
+        'label'    => $label,
+        'token'    => '***',
+    ]);
+
+    respond_ok([
+        'token'     => $plain,
+        'id'        => $id,
+        'name'      => $name,
+        'scope'     => $want,
+        'label'     => $label,
+        'issued_by' => $new['issued_by'],
+        'created'   => $now,
+        'expires'   => $new['expires'],
+        'ttl_days'  => $req,
+        'notice'    => '明文只在本响应中出现这一次；到期自动失效，脚本会把过期记录清掉。',
+    ]);
+}
+
+/**
+ * 吊销：admin 撤任何人；非 admin 只能撤自己签出去的（issued_by 是自己）。
+ * 立即生效。
+ */
 function tok_revoke(array $args): void
 {
     $cur = $GLOBALS['__token'];
@@ -242,8 +379,10 @@ function tok_revoke(array $args): void
         throw new ApiError('bad_request', '不能吊销自己正在用的这把（name 相同）；换一把 admin 令牌来撤，或在本机执行 pbxapi token revoke', 400);
     }
 
-    $done = [];
-    with_token_lock(function (array &$d) use ($id, $nm, $cur, &$done) {
+    $isAdmin = tok_is_admin($cur);
+    $done    = [];
+    $denied  = false;
+    with_token_lock(function (array &$d) use ($id, $nm, $cur, $isAdmin, &$done, &$denied) {
         foreach ($d['tokens'] as &$t) {
             if (($t['status'] ?? '') === 'revoked') {
                 continue;
@@ -256,30 +395,47 @@ function tok_revoke(array $args): void
             if (($t['id'] ?? '') === ($cur['id'] ?? '')) {
                 continue; // 自己不动，前面已拦，这里兜一道
             }
+            // 非 admin 只能撤自己签出去的
+            if (!$isAdmin && (string) ($t['issued_by'] ?? '') !== (string) ($cur['id'] ?? '')) {
+                $denied = true;
+                continue;
+            }
             $t['status'] = 'revoked';
-            $done[] = ['id' => $t['id'], 'name' => $t['name']];
+            $done[] = ['id' => $t['id'], 'name' => $t['name'], 'scope' => (array) ($t['scope'] ?? [])];
         }
         unset($t);
     });
 
     audit('API 吊销 token', [
-        'issuer' => ($cur['name'] ?? '') . '/' . ($cur['id'] ?? ''),
-        'by'     => $id !== '' ? 'id:' . $id : 'name:' . $nm,
+        'issuer'  => ($cur['name'] ?? '') . '/' . ($cur['id'] ?? ''),
+        'by'      => $id !== '' ? 'id:' . $id : 'name:' . $nm,
         'revoked' => $done,
+        'denied'  => $denied,
     ]);
 
+    if (!$done && $denied) {
+        throw new ApiError('forbidden', '这把不是你签出去的，只有 admin 能撤别人的令牌', 403);
+    }
     if (!$done) {
         throw new ApiError('not_found', '没找到匹配的有效令牌', 404);
     }
     respond_ok(['revoked' => $done, 'count' => count($done)]);
 }
 
-/** 清单：只给元数据，永不回明文与 hash。 */
+/**
+ * 清单：只给元数据，永不回明文与 hash。
+ * admin 看全部；非 admin 只看自己签出去的短牌（好让他们自己管自己发的）。
+ */
 function tok_list(array $args): void
 {
-    $items = [];
+    $cur     = $GLOBALS['__token'];
+    $isAdmin = tok_is_admin($cur);
+    $items   = [];
     foreach (tokens_load()['tokens'] as $t) {
         if (($t['status'] ?? '') === 'revoked') {
+            continue;
+        }
+        if (!$isAdmin && (string) ($t['issued_by'] ?? '') !== (string) ($cur['id'] ?? '')) {
             continue;
         }
         $items[] = [
@@ -287,6 +443,9 @@ function tok_list(array $args): void
             'name'       => $t['name'] ?? '',
             'scope'      => (array) ($t['scope'] ?? []),
             'status'     => $t['status'] ?? '',
+            'kind'       => (string) ($t['kind'] ?? 'long'),
+            'label'      => (string) ($t['label'] ?? ''),
+            'issued_by'  => (string) ($t['issued_by'] ?? ''),
             'created'    => (int) ($t['created'] ?? 0),
             'expires'    => (int) ($t['expires'] ?? 0),
             'grace_until' => (int) ($t['grace_until'] ?? 0),
@@ -295,5 +454,10 @@ function tok_list(array $args): void
             'last_ip'    => (string) ($t['last_ip'] ?? ''),
         ];
     }
-    respond_ok(['items' => $items, 'total' => count($items), 'cap' => TOK_MAX_ACTIVE]);
+    respond_ok([
+        'items' => $items,
+        'total' => count($items),
+        'cap'   => TOK_MAX_ACTIVE,
+        'scope' => $isAdmin ? 'all' : 'own',
+    ]);
 }

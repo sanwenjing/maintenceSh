@@ -202,7 +202,9 @@ function auth_check(array $route): array
 
     $need = $route['scope'] ?? 'read';
     $have = (array) ($t['scope'] ?? []);
-    if (!in_array($need, $have, true)) {
+    // 'auth' = 只要求是一把有效令牌，不看挡位。
+    // 用在"令牌管理"这类接口上：谁能给自己发短牌，由 handler 按挡位包含关系判，不靠路由。
+    if ($need !== 'auth' && !in_array($need, $have, true)) {
         throw new ApiError('forbidden', "scope 不足：该操作需要 $need", 403);
     }
 

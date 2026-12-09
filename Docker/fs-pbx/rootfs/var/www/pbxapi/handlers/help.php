@@ -214,7 +214,9 @@ function doc_help(array $args): void
         . '<br>两个文档端点<b>不需要任何特殊请求头</b>：普通 GET 即可，不按 Accept 分支，也不压缩；响应带 Content-Length（不走 chunked），HEAD 同样可用。'
         . '<br>纯文本版：<code>GET /api/v1/help.txt</code>（同内容，<code>text/plain</code>，给读不了 HTML 的客户端兜底）。'
         . '<br>认证：<code>Authorization: Bearer &lt;token&gt;</code>。开放的只有本页与 <code>help.txt</code>；<code>openapi.json</code> 要 <code>read</code> 档 token。'
-        . '令牌可用 <code>POST /api/v1/token/issue</code>（需 admin 档）签发，或用 <code>pbxapi token new</code> 在本机生成。</div>';
+        . '<br>令牌三条路：<code>POST /api/v1/token/issue</code>（admin，发长周期牌）、'
+        . '<code>POST /api/v1/token/temp</code>（任何有效令牌，发短牌，挡位只能是自己的一部分、上限 30 天、到期自动失效并清理）、'
+        . '<code>pbxapi token new</code>（本机）。</div>';
 
     $html .= '</body></html>';
 
@@ -246,6 +248,8 @@ function doc_help_txt(array $args): void
     $L[] = '端点 ' . count($routes) . ' 个。机器读：GET /api/v1/openapi.json（需 read 档 token）。';
     $L[] = '本文件与 HTML 版均无需任何特殊请求头：普通 GET 即可，不按 Accept 分支、不压缩、带 Content-Length、HEAD 可用。';
     $L[] = '认证：Authorization: Bearer <token>。令牌可用 POST /api/v1/token/issue 签发（需 admin 档）。';
+    $L[] = '临时令牌：POST /api/v1/token/temp（任何有效令牌可调）。挡位只能是自己的一部分，';
+    $L[] = '默认 1 天、上限 30 天，到期自动失效，过期 30 天以上的记录每天由 cron 清掉。';
     $L[] = '';
     $L[] = str_repeat('-', 96);
     foreach ($routes as $r) {

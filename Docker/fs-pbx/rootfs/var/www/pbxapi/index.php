@@ -44,7 +44,7 @@ foreach ($routes as $r) {
         error_log('[pbxapi] 路由 ' . ($r['path'] ?? '?') . ' 的 handler 不存在：' . ($r['handler'] ?? 'null'));
         respond_err('upstream_error', '接口配置异常', 502);
     }
-    if (!in_array($r['scope'] ?? '', ['public', 'read', 'write', 'admin', 'diag', 'recording'], true)) {
+    if (!in_array($r['scope'] ?? '', ['public', 'read', 'write', 'admin', 'diag', 'recording', 'auth'], true)) {
         error_log('[pbxapi] 路由 ' . ($r['path'] ?? '?') . ' 的 scope 非法');
         respond_err('upstream_error', '接口配置异常', 502);
     }

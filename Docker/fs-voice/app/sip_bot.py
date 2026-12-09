@@ -221,6 +221,40 @@ def wav_bytes(pcm, rate=SR):
     return bio.getvalue()
 
 
+def mix2way(a, b):
+    """把收、发两个方向的 PCM 叠成一条。长度取长的，短的补零。
+
+    纯混音会削顶，乘 0.7 让双方都听得见又不炸。
+    """
+    if not a:
+        return b
+    if not b:
+        return a
+    n = max(len(a), len(b))
+    n -= n % 2
+    a, b = a[:n], b[:n]
+    try:
+        import audioop            # 3.13 之后没了，有就用
+        if len(a) < n:
+            a = a + b"\x00" * (n - len(a))
+        if len(b) < n:
+            b = b + b"\x00" * (n - len(b))
+        return audioop.mul(audioop.add(a, b, 2), 2, 0.7)
+    except Exception:
+        import array as _ar
+        fa = _ar.array("h"); fa.frombytes(a)
+        fb = _ar.array("h"); fb.frombytes(b)
+        if len(fa) < len(fb):
+            fa.extend([0] * (len(fb) - len(fa)))
+        elif len(fb) < len(fa):
+            fb.extend([0] * (len(fa) - len(fb)))
+        out = _ar.array("h", [0]) * len(fa)
+        for i in range(len(fa)):
+            v = int((fa[i] + fb[i]) * 0.7)
+            out[i] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
+        return out.tobytes()
+
+
 def clean_for_speech(s):
     """把大模型的输出收拾成能直接念的一段话：去 markdown、去括号注释、去表情。"""
     s = zh.to_simplified(s)   # 念出来之前一律简体，模型会飘繁体
@@ -2808,7 +2842,8 @@ class MediaPort(pj.AudioMediaPort):
         self.closed = False
         self.last_rx_ts = time.time()
         # 原声留一份：识别一定会错，错了总得有东西能回去听
-        self.rec = bytearray()
+        self.rec = bytearray()          # 收到的（对方）
+        self.rec_tx = bytearray()       # 发出去的（我们自己），挂断时跟上面混成一条
         self.rec_max = SR * 2 * 60 * 15      # 15 分钟封顶，防止磁盘被写爆
         fmt = pj.MediaFormatAudio()
         fmt.type = pj.PJMEDIA_TYPE_AUDIO
@@ -2861,6 +2896,8 @@ class MediaPort(pj.AudioMediaPort):
         with self.lock:
             chunk = bytes(self.tx[:n])
             del self.tx[:n]
+            if chunk and len(self.rec_tx) < self.rec_max:
+                self.rec_tx += chunk
         if len(chunk) < n:
             chunk += b"\x00" * (n - len(chunk))
         frame.buf = pj.ByteVector(list(chunk))
@@ -3538,7 +3575,7 @@ class BotCall(pj.Call):
 
     def _save_rec(self):
         try:
-            pcm = bytes(self.port.rec)
+            pcm = mix2way(bytes(self.port.rec), bytes(self.port.rec_tx))
             if len(pcm) < SR * 2:       # 不到 1 秒的当噪声
                 return ""
             d = store.ensure("rec")
@@ -4146,6 +4183,10 @@ class Bot:
                         % (_tg.get("checked") or 0, len(_tg["merged"])))
             except Exception as e:
                 log("待办自净出错：", e)
+            try:
+                self._rec_groom()
+            except Exception as e:
+                log("录音自净出错：", e)
             if res.get("demote") or res.get("discard"):
                 log("记忆自净：看 %d 条，降级 %d，丢弃 %d"
                     % (res.get("checked") or 0, len(res.get("demote") or []),
@@ -4949,6 +4990,94 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(obj, ensure_ascii=False),
                    "application/json; charset=utf-8")
 
+    def _rec_groom(self, dry=False):
+        """录音留不留，模型自己定；代码只负责列清单、删文件、留痕。
+
+        清单按“哪天”聚成一组——一通一通列 130 行，9B 会看花眼。模型点名删哪几天，
+        代码把那几天的文件删掉。24 小时内的不动（刚聊完的事还得能回听，这层当护栏）。
+        """
+        try:
+            d = store.ensure("rec")
+            now = time.time()
+            days = {}
+            all_mb = 0.0
+            for name in sorted(os.listdir(d)):
+                if not name.endswith(".wav"):
+                    continue
+                p = os.path.join(d, name)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                all_mb += st.st_size / 1048576.0
+                if st.st_mtime > now - 86400:
+                    continue
+                day = time.strftime("%Y-%m-%d", time.localtime(st.st_mtime))
+                g = days.setdefault(day, {"day": day, "n": 0, "mb": 0.0, "peers": [],
+                                          "paths": [], "age": int((now - st.st_mtime) / 86400)})
+                g["n"] += 1
+                g["mb"] += st.st_size / 1048576.0
+                peer = name[:-4].split("_")[-1]
+                if peer not in g["peers"]:
+                    g["peers"].append(peer)
+                g["paths"].append(p)
+            if not days:
+                return {"checked": 0, "dropped": [], "why": "没有超过一天的录音"}
+            groups = [days[k] for k in sorted(days)]
+            lines = ["%d. %s（%d 天前）%d 个，%.0fMB，对方 %s"
+                     % (n + 1, g["day"], g["age"], g["n"], g["mb"], "/".join(g["peers"]))
+                     for n, g in enumerate(groups)]
+            try:
+                import shutil
+                du = shutil.disk_usage(d)
+                disk = "这台机器磁盘共 %.0fG，剩 %.0fG（用了 %d%%）" % (
+                    du.total / 1073741824.0, du.free / 1073741824.0,
+                    int(100 * du.used / du.total))
+            except Exception:
+                disk = "磁盘用量没查到"
+            q = ("你存着的通话原声（超过一天的那些），按天分好了：\n%s\n\n"
+                 "录音目录现在一共 %.0fMB；%s。\n"
+                 "这些是别人跟你说话的原声，删了就听不回来了。留哪几天、删哪几天你自己定——"
+                 "多旧算旧、谁的话要留、测试通话要不要清，你拿主意。\n"
+                 '只回一行 JSON：{"drop":[序号...],"why":"一句话理由"}。一天都不删就 drop 给空数组。'
+                 % ("\n".join(lines), all_mb, disk))
+            raw = llm_chat([{"role": "user", "content": q}],
+                           "你管这台机器的磁盘，只按 JSON 回话，不解释。",
+                           timeout=25, max_tokens=300) or ""
+            m = re.search(r"\{.*\}", raw, re.S)
+            drop, why = [], ""
+            if m:
+                try:
+                    j = json.loads(m.group(0))
+                    drop = [int(x) for x in (j.get("drop") or []) if str(x).isdigit()]
+                    why = str(j.get("why") or "")[:80]
+                except Exception as e:
+                    log("录音自净：模型给的不是 JSON：%s" % raw[:80])
+            else:
+                log("录音自净：模型没按格式回：%s" % raw[:80])
+            picked = [groups[n - 1] for n in drop if 1 <= n <= len(groups)]
+            gone, failed = [], 0
+            if not dry:
+                for g in picked:
+                    for p in g["paths"]:
+                        try:
+                            os.remove(p)
+                            gone.append(os.path.basename(p))
+                        except OSError:
+                            failed += 1
+            log("录音自净：%d 天 / %.0fMB，%s %d 天 %d 个%s，剩 %.0fMB：%s"
+                % (len(groups), sum(g["mb"] for g in groups),
+                   "要删" if dry else "删了", len(picked), len(picked) if dry else len(gone),
+                   "（干跑）" if dry else ("，%d 个没删成" % failed if failed else ""),
+                   all_mb - (0 if dry else sum(os.path.getsize(p) for g in picked for p in g["paths"] if os.path.exists(p)) / 1048576.0),
+                   why or "没说理由"))
+            return {"checked": len(groups), "days": [g["day"] for g in groups],
+                    "picked": [g["day"] for g in picked],
+                    "dropped": gone if not dry else [], "why": why}
+        except Exception as e:
+            log("录音自净出错：", e)
+            return {"error": str(e)[:80]}
+
     def _groom(self):
         """手动让它清一遍记忆。dry=1 只看不动。GET / POST 都能调。"""
         if not self._key_ok():
@@ -4968,6 +5097,10 @@ class Handler(BaseHTTPRequestHandler):
                 res["tasks"] = _tasks_groom(dry=(qs.get("dry") == "1"))
             except Exception as e:
                 log("待办自净出错：", e)
+            try:
+                res["rec"] = self._rec_groom(dry=(qs.get("dry") == "1"))
+            except Exception as e:
+                log("录音自净出错：", e)
         except Exception as e:
             self._err(500, "groom_failed", str(e)[:120])
             return

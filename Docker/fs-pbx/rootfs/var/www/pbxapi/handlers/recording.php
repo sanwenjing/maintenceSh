@@ -85,11 +85,167 @@ function cdr_find(string $uuid): array
     return $row;
 }
 
+/**
+ * 音频真实时长（秒）。
+ *
+ * 为什么非要自己算：话单的 billsec 是"接通到挂断"，和音频实际长度不是一回事；
+ * 而且有一批 CDR 的 billsec 本身就是 0，直接借就会得到"有录音但时长 0"这种自相矛盾的元数据。
+ * 解析不出来就返回 null（ogg 暂不解析），由调用方按"时长不可用"处理，绝不拿 billsec 冒充。
+ */
+function rec_audio_seconds(string $abs, string $ext): ?float
+{
+    try {
+        if ($ext === 'mp3') {
+            return rec_mp3_seconds($abs);
+        }
+        if ($ext === 'wav') {
+            return rec_wav_seconds($abs);
+        }
+    } catch (Throwable $e) {
+        // 坏文件当算不出，不影响取流
+    }
+    return null;
+}
+
+/** mp3：跳过 ID3v2，逐帧累加 samples/samplerate。不依赖 ffmpeg，几十兆以内内存可控。 */
+function rec_mp3_seconds(string $path): ?float
+{
+    $size = @filesize($path);
+    if (!$size || $size > 32 * 1024 * 1024) {
+        return null;
+    }
+    $d = @file_get_contents($path);
+    if (!is_string($d) || strlen($d) < 4) {
+        return null;
+    }
+    $len = strlen($d);
+    $p   = 0;
+
+    if (substr($d, 0, 3) === 'ID3' && $len > 10) {
+        $p = 10 + (((ord($d[6]) & 0x7F) << 21) | ((ord($d[7]) & 0x7F) << 14)
+                 | ((ord($d[8]) & 0x7F) << 7) | (ord($d[9]) & 0x7F));
+        if (ord($d[5]) & 0x10) {
+            $p += 10; // footer
+        }
+    }
+
+    // Layer III 码率表（kbps）
+    $br1 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+    $br2 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+    // 采样率：按版本号分档
+    $srT = [0 => [11025, 12000, 8000], 2 => [22050, 24000, 16000], 3 => [44100, 48000, 32000]];
+
+    $secs   = 0.0;
+    $frames = 0;
+
+    while ($p + 4 <= $len) {
+        if (ord($d[$p]) !== 0xFF || (ord($d[$p + 1]) & 0xE0) !== 0xE0) {
+            $p++; // 逐字节找同步字（帧间可能有填充/尾块）
+            continue;
+        }
+        $b2      = ord($d[$p + 1]);
+        $verBits = ($b2 >> 3) & 0x03; // 3=MPEG1  2=MPEG2  0=MPEG2.5  1=保留
+        $layer   = ($b2 >> 1) & 0x03; // 1=Layer III
+        $b3      = ord($d[$p + 2]);
+        $brIdx   = ($b3 >> 4) & 0x0F;
+        $srIdx   = ($b3 >> 2) & 0x03;
+        $pad     = ($b3 >> 1) & 0x01;
+
+        if ($verBits === 1 || $layer !== 1 || $brIdx === 0 || $brIdx === 15 || $srIdx === 3
+            || !isset($srT[$verBits])) {
+            $p++;
+            continue;
+        }
+
+        $kbps = ($verBits === 3 ? $br1 : $br2)[$brIdx];
+        $sr   = $srT[$verBits][$srIdx];
+        $smp  = $verBits === 3 ? 1152 : 576;
+        $flen = (int) (($verBits === 3 ? 144 : 72) * $kbps * 1000 / $sr) + $pad;
+
+        if ($flen < 24) {
+            $p++;
+            continue;
+        }
+
+        $secs += $smp / $sr;
+        $frames++;
+        $p += $flen;
+
+        if ($frames >= 500000) {
+            break;
+        }
+    }
+
+    return $frames > 0 ? $secs : null;
+}
+
+/** wav：按 fmt 段里的 byteRate 除 data 段长度 */
+function rec_wav_seconds(string $path): ?float
+{
+    $fp = @fopen($path, 'rb');
+    if (!$fp) {
+        return null;
+    }
+    $h = fread($fp, 12);
+    if (!is_string($h) || strlen($h) < 12 || substr($h, 0, 4) !== 'RIFF' || substr($h, 8, 4) !== 'WAVE') {
+        fclose($fp);
+        return null;
+    }
+
+    $byteRate = 0;
+    $dataSize = 0;
+    for ($i = 0; $i < 64; $i++) {
+        $ch = fread($fp, 8);
+        if (!is_string($ch) || strlen($ch) < 8) {
+            break;
+        }
+        $id  = substr($ch, 0, 4);
+        $sz  = (int) (unpack('V', substr($ch, 4, 4))[1] ?? 0);
+        if ($id === 'fmt ') {
+            $fmt = fread($fp, 16);
+            if (is_string($fmt) && strlen($fmt) >= 16) {
+                $byteRate = (int) (unpack('V', substr($fmt, 8, 4))[1] ?? 0);
+            }
+            if ($sz > 16) {
+                fseek($fp, $sz - 16, SEEK_CUR);
+            }
+        } elseif ($id === 'data') {
+            $dataSize = $sz;
+            break;
+        } else {
+            fseek($fp, $sz + ($sz % 2), SEEK_CUR);
+        }
+    }
+    fclose($fp);
+
+    if ($byteRate <= 0 || $dataSize <= 0) {
+        return null;
+    }
+    return $dataSize / $byteRate;
+}
+
 /** 把真实文件包装成元数据；path 已确认在根目录内 */
 function rec_meta(string $abs, string $root, array $row): array
 {
     $ext = strtolower(pathinfo($abs, PATHINFO_EXTENSION));
     $size = (int) @filesize($abs);
+
+    // 时长以音频本身为准；算不出来才退回话单，并如实标注来源
+    $audio   = rec_audio_seconds($abs, $ext);
+    $billsec = (int) ($row['billsec'] ?? 0);
+    $cdrSec  = $billsec > 0 ? $billsec : (int) ($row['duration'] ?? 0);
+
+    if ($audio !== null) {
+        $duration = (int) round($audio);
+        $src      = 'audio';
+    } elseif ($cdrSec > 0) {
+        $duration = $cdrSec;
+        $src      = 'cdr';
+    } else {
+        $duration = null;
+        $src      = null;
+    }
+
     return [
         'abs'      => $abs,
         'rel'      => ltrim(substr($abs, strlen($root)), '/'),
@@ -97,9 +253,8 @@ function rec_meta(string $abs, string $root, array $row): array
         'mtime'    => (int) @filemtime($abs),
         'format'   => $ext,
         'mime'     => REC_MIME[$ext] ?? 'application/octet-stream',
-        'duration' => (int) ($row['billsec'] ?? 0) > 0
-            ? (int) $row['billsec']
-            : (int) ($row['duration'] ?? 0),
+        'duration' => $duration,
+        'duration_source' => $src,
     ];
 }
 
@@ -222,8 +377,71 @@ function rec_try(string $uuid, array $row): ?array
     return null;
 }
 
-/** 取录音，取不到就抛 404（带 state，调用方据此区分"还没生成"） */
-function rec_require(string $uuid, array $row): array
+/**
+ * 一批话单的录音索引：uuid => ['bytes'=>int,'format'=>string]。
+ *
+ * 列表接口专用。不逐行 stat —— 一屏 200 条会变成几千次系统调用；
+ * 这里先把这批话单落到哪几天算出来，同一天只 glob 一次目录，
+ * 一屏通常只涉及 1~3 个目录，成本是常数级。
+ * 只认归档约定与平铺两种命名，不做深度兜底扫描（那是单条接口的事）。
+ */
+function rec_index_batch(array $rows): array
+{
+    $root = realpath(rec_root());
+    if ($root === false || !is_dir($root)) {
+        return [];
+    }
+    $domain = trim((string) (api_conf()['domain'] ?? ''), '/');
+    $mid    = $domain !== '' ? '/' . $domain : '';
+
+    $dirs = [];
+    foreach ($rows as $r) {
+        $ts = strtotime((string) ($r['start_stamp'] ?? ($r['start'] ?? '')));
+        if ($ts === false || $ts <= 0) {
+            continue;
+        }
+        // UTC / +08 各算一次，再各带前后一天，跨零点不误判
+        foreach ([-1, 0, 1] as $d) {
+            foreach ([0, 8] as $tz) {
+                $t = $ts + $d * 86400 + $tz * 3600;
+                $dirs[$root . $mid . '/archive/' . gmdate('Y', $t) . '/' . gmdate('M', $t) . '/' . gmdate('d', $t)] = true;
+            }
+        }
+    }
+
+    $out = [];
+    $take = function (string $file, string $ext) use (&$out): void {
+        $base = strtolower(pathinfo($file, PATHINFO_FILENAME));
+        if ($base === '' || isset($out[$base])) {
+            return;
+        }
+        $out[$base] = [
+            'bytes'  => (int) @filesize($file),
+            'format' => $ext,
+        ];
+    };
+
+    foreach (array_keys($dirs) as $dir) {
+        if (!is_dir($dir)) {
+            continue;
+        }
+        foreach (REC_EXTS as $ext) {
+            foreach ((array) (glob($dir . '/*.' . $ext) ?: []) as $f) {
+                $take((string) $f, $ext);
+            }
+        }
+    }
+    // 平铺命名（<根>/<uuid>.mp3）也扫一次，历史上出现过
+    foreach (REC_EXTS as $ext) {
+        foreach ((array) (glob($root . '/*.' . $ext) ?: []) as $f) {
+            $take((string) $f, $ext);
+        }
+    }
+
+    return $out;
+}
+
+/** 取录音，取不到就抛 404（带 state，调用方据此区分"还没生成"） */function rec_require(string $uuid, array $row): array
 {
     $m = rec_try($uuid, $row);
     if ($m === null) {
@@ -348,7 +566,8 @@ function rec_brief(array $row, ?array $m): array
             'format'    => null,
             'mime'      => null,
             'bytes'     => 0,
-            'duration'  => (int) (($row['billsec'] ?? 0) > 0 ? $row['billsec'] : ($row['duration'] ?? 0)),
+            'duration'  => null,
+            'duration_source' => null,
             'hint'      => '未找到录音文件：可能这通电话没开录音，或已过保留期被清理',
         ];
     }
@@ -358,7 +577,9 @@ function rec_brief(array $row, ?array $m): array
         'format'    => $m['format'],
         'mime'      => $m['mime'],
         'bytes'     => $m['size'],
+        // 音频实际秒数；duration_source=audio 表示从文件算出来，cdr 表示退回话单，null 表示都不可用
         'duration'  => $m['duration'],
+        'duration_source' => $m['duration_source'],
         'recorded_at' => gmdate('c', $m['mtime']),
     ];
 }

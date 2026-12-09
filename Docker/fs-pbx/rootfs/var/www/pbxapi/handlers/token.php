@@ -37,11 +37,30 @@ function tok_rotate(array $args): void
 
     $newId = 't_' . substr(bin2hex(random_bytes(4)), 0, 8);
 
+    // scope 只许收窄、不许新增：能自加档的续期接口等于没有权限隔离
+    $scope = $cur['scope'] ?? ['read'];
+    $reqScope = strtolower(trim((string) ($_GET['scope'] ?? '')));
+    if ($reqScope !== '') {
+        $want = array_values(array_unique(array_filter(array_map('trim', explode(',', $reqScope)))));
+        $bad  = array_diff($want, $scope);
+        if (!$want) {
+            throw new ApiError('bad_request', 'scope 不能为空', 400);
+        }
+        if ($bad) {
+            throw new ApiError(
+                'bad_request',
+                'scope 只能收窄，不能新增。当前令牌只有：' . implode(',', $scope),
+                400
+            );
+        }
+        $scope = $want;
+    }
+
     $new = [
         'id'          => $newId,
         'name'        => $cur['name'] ?? 'default',
         'hash'        => $hash,
-        'scope'       => $cur['scope'] ?? ['read'],
+        'scope'       => $scope,
         'created'     => $now,
         'expires'     => $now + $ttl,
         'grace_until' => 0,
@@ -74,6 +93,7 @@ function tok_rotate(array $args): void
     respond_ok([
         'token'       => $plain,
         'id'          => $newId,
+        'scope'       => $scope,
         'expires'     => $new['expires'],
         'grace_until' => $now + 7 * 86400,
     ]);

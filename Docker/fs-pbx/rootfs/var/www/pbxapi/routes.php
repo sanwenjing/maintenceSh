@@ -133,14 +133,17 @@ return [
                 ['name' => 'direction', 'in' => 'query', 'type' => 'string', 'required' => false, 'desc' => 'inbound / outbound / local'],
                 ['name' => 'limit', 'in' => 'query', 'type' => 'int', 'required' => false, 'desc' => '默认 50，上限 500'],
             ],
-            'returns' => ['items' => 'array', 'total' => 'int'],
+            'returns' => ['items' => 'array', 'total' => 'int',
+                          'items[].has_recording' => 'bool',
+                          'items[].rec_bytes'     => 'int|null',
+                          'items[].rec_format'    => 'string|null'],
         ],
     ],
     [
         'method' => 'GET', 'path' => '/api/v1/cdr/{uuid}', 'scope' => 'read', 'handler' => 'cdr_show',
         'meta' => [
             'summary' => '单条话单 + 录音可用性',
-            'desc'    => '按通话记录里的 uuid 取一条话单，并告诉你这通电话有没有录音、什么格式、多大、多长。不会因为没录音而报错，看 recording.available。',
+            'desc'    => '按通话记录里的 uuid 取一条话单，并告诉你这通电话有没有录音、什么格式、多大、多长。不会因为没录音而报错，看 recording.available。recording.duration 是音频实际秒数（从文件算出来的），另给 duration_source 说明来源：audio=从音频算、cdr=退回话单 billsec、null=都不可用；不要用 duration 以外的话单字段去估录音长度。',
             'params'  => [
                 ['name' => 'uuid', 'in' => 'path', 'type' => 'string', 'required' => true, 'desc' => '话单 uuid（同 GET /api/v1/cdr 返回的 uuid）'],
             ],
@@ -163,7 +166,7 @@ return [
         'method' => 'POST', 'path' => '/api/v1/cdr/{uuid}/recording/link', 'scope' => 'recording', 'handler' => 'cdr_recording_link',
         'meta' => [
             'summary' => '换一条录音签名短链',
-            'desc'    => '生成一条带过期时间的签名地址，拿到后无需任何请求头即可在浏览器/播放器里直接打开。有效期内可重复使用，过期或篡改返回 403。',
+            'desc'    => '生成一条带过期时间的签名地址，拿到后无需任何请求头即可在浏览器/播放器里直接打开。有效期内可重复使用，过期或篡改返回 403。落地地址同样认 download=1（该参数不参与签名，改它不会让链接失效）：要附件下载就在短链后面加 &download=1。',
             'params'  => [
                 ['name' => 'uuid', 'in' => 'path', 'type' => 'string', 'required' => true, 'desc' => '话单 uuid'],
                 ['name' => 'ttl', 'in' => 'query', 'type' => 'int', 'required' => false, 'desc' => '有效期秒数，默认 300，范围 60-3600'],
@@ -175,7 +178,7 @@ return [
         'method' => 'GET', 'path' => '/api/v1/recording/{uuid}', 'scope' => 'public', 'handler' => 'cdr_recording_signed',
         'meta' => [
             'summary' => '签名短链的落地地址（无需 token）',
-            'desc'    => '由 recording/link 生成，靠 exp + sig 校验。不要手工拼这个地址。',
+            'desc'    => '由 recording/link 生成，靠 exp + sig 校验。不要手工拼这个地址。支持追加 download=1 强制作为附件下载；download 不参与签名，加它不影响校验。',
             'params'  => [
                 ['name' => 'uuid', 'in' => 'path', 'type' => 'string', 'required' => true, 'desc' => '话单 uuid'],
                 ['name' => 'exp', 'in' => 'query', 'type' => 'int', 'required' => true, 'desc' => '过期时间戳'],
@@ -279,7 +282,7 @@ return [
         'method' => 'POST', 'path' => '/api/v1/token/rotate', 'scope' => 'read', 'handler' => 'tok_rotate',
         'meta' => [
             'summary' => '续期 token',
-            'desc'    => '用当前 token 换一把新的，新 token 继承原 scope。旧 token 进入 7 天宽限期后强制失效。宽限期内可重复调用。',
+            'desc'    => '用当前 token 换一把新的，新 token 默认继承原 scope；可用 ?scope=read,recording 指定更小的集合，但只能收窄不能新增（想加 recording 挡必须在本机用 pbxapi token new 另签一把）。旧 token 进入 7 天宽限期后强制失效。宽限期内可重复调用。',
             'params'  => [],
             'returns' => ['token' => 'string', 'expires' => 'int', 'grace_until' => 'int'],
         ],

@@ -211,12 +211,19 @@ function doc_help(array $args): void
         . '</tbody></table><ul style="margin-top:8px">' . $feat . '</ul>';
 
     $html .= '<div class="note">机器读请用 <code>GET /api/v1/openapi.json</code>（标准 OpenAPI 3，可直接导入 Swagger / Postman / 代码生成器）。'
-        . '<br>认证：<code>Authorization: Bearer &lt;token&gt;</code>。token 只能在本机用 <code>pbxapi token new</code> 生成或重置，没有 API 入口。</div>';
+        . '<br>两个文档端点<b>不需要任何特殊请求头</b>：普通 GET 即可，不按 Accept 分支，也不压缩；响应带 Content-Length（不走 chunked），HEAD 同样可用。'
+        . '<br>认证：<code>Authorization: Bearer &lt;token&gt;</code>。开放的只有本页；<code>openapi.json</code> 要 <code>read</code> 档 token。token 只能在本机用 <code>pbxapi token new</code> 生成或重置，没有 API 入口。</div>';
 
     $html .= '</body></html>';
 
-    header('Content-Type: text/html; charset=utf-8');
-    header('Cache-Control: no-store');
-    echo $html;
+    if (!headers_sent()) {
+        header('Content-Type: text/html; charset=utf-8');
+        header('Cache-Control: no-store');
+        // 显式给长度，别让客户端去读 chunked
+        header('Content-Length: ' . strlen($html));
+    }
+    if (strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'HEAD') {
+        echo $html;
+    }
     exit;
 }

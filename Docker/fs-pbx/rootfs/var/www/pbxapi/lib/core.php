@@ -6,7 +6,7 @@
  */
 declare(strict_types=1);
 
-const PBXAPI_VERSION = '2.1.0';
+const PBXAPI_VERSION = '2.2.0';
 define('PBXAPI_ROOT', dirname(__DIR__));
 define('PBXAPI_DATA', PBXAPI_ROOT . '/data');
 
@@ -185,13 +185,26 @@ function caller_ip(): string
 function json_out(array $payload, int $http = 200): void
 {
     $payload['caller_ip'] = caller_ip();
+
+    $body = json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    if ($body === false) {
+        $body = '{"ok":false,"error":{"code":"encode_failed","message":"响应序列化失败"}}';
+        $http = 500;
+    }
+
     if (!headers_sent()) {
         http_response_code($http);
         header('Content-Type: application/json; charset=utf-8');
         header('Cache-Control: no-store');
         header('X-Content-Type-Options: nosniff');
+        // 显式给长度，不走 chunked：有的客户端/中间代理把 chunked 读成 0 字节 body
+        header('Content-Length: ' . strlen($body));
     }
-    echo json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+
+    // HEAD 只回头不回体
+    if (strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'HEAD') {
+        echo $body;
+    }
     exit;
 }
 

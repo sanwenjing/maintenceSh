@@ -1789,6 +1789,12 @@ def _t_task_cancel(args, ctx):
 
     以前没有这个工具：用户说"取消提醒"，模型只能说"好的"或者乱答，账上照挂。
     """
+    try:
+        if identity.digits_of(str(ctx.get("num") or "")) in _robot_exts():
+            log("同事对话里的取消只留痕，不动账：%s" % str(args.get("id") or "")[:12])
+            return "这是跟同事机器人在通话，账我不动"
+    except Exception:
+        pass
     tid = str(args.get("id") or "").strip().upper()
     pend = [t for t in (tasks_all() or []) if t.get("status") == "pending"]
     if not pend:
@@ -1799,6 +1805,9 @@ def _t_task_cancel(args, ctx):
                               str(t.get("text") or "")[:30])
 
     if tid in ("ALL", "全部"):
+        said = str(ctx.get("_said") or "")
+        if not any(w in said for w in ("全部", "都", "所有", "全")):
+            return "他刚才只说要取消某一条，没说全取消。账上还有 %d 条，要全清就让我再确认一次。" % len(pend)
         for t in pend:
             done_task(t.get("id"), "他让全部取消，不办了")
         try:

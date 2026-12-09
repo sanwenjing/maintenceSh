@@ -70,6 +70,7 @@ RULES = """硬规矩：
   带上编号；账上对不上就问一句是哪件。不许嘴上说"取消了"、账上还挂着没办。
 - 取消前先核对：编号那条的事由得跟他说的事对得上（他说"聚会"，账上只有"收袜子"，
   那就是对不上，照实说"账上没有这件"，绝不许把别的事取消掉凑数）。
+- 他说"挂了""先这样""没事了"是道别，不是让你清理账本：说句再见就行，什么工具都别动。
 - 要你"到点做一件事"（打电话、提醒、通知）用 task；remember 只记事实和规矩
   （"他爱吃面""以后别太晚回电"）。要打给别人的，task 里必须带 to 那个号码。
 - 时间你自己算成绝对时刻写进 due：先看【这通电话】里的"现在是几点"，再看他说的是
@@ -201,6 +202,10 @@ class PhoneAgent:
         self.saved_this_turn = False
         self.cancelled_this_turn = False
         try:
+            self.tool_ctx["_said"] = text      # 工具要核对他说的是不是"全部"
+        except Exception:
+            pass
+        try:
             self.tool_ctx["_cancelled"] = False
         except Exception:
             pass
@@ -211,6 +216,14 @@ class PhoneAgent:
             act = self.parse(out)
             self.history.append({"role": "assistant", "content": out})
             a = act.get("act") or "say"
+            if a not in ("say", "skill", "task", "callback", "delegate", "remember", "hangup"):
+                # 真机见过它自己发明 {"act":"task_cancel",...}：不是动作也不是话，
+                # 掉到最后就变成「这句我没听清」。告诉它该怎么走，让它重来。
+                self.log("脑子：写了个不存在的动作 %s，让它重来" % a)
+                self.history.append({"role": "user", "content":
+                                     "【纠错】%s 不是你能输出的动作。取消待办就直接调 task_cancel 工具，"
+                                     "查账就调 tasks_list，说话就用 say。" % a})
+                continue
 
             if a == "skill":
                 name = str(act.get("name") or "").strip()
@@ -297,7 +310,10 @@ class PhoneAgent:
 
             say = str(act.get("text") or "").strip()
             if not say:
-                return None
+                self.log("脑子：这轮空着，催它一句")
+                self.history.append({"role": "user", "content":
+                                     "【纠错】这轮你什么都没说。要么调工具把事办了，要么说一句人话。"})
+                continue
             fixed = self._ground(say)
             if fixed != say and not self.repaired:
                 # 不替它改口，给它一次自己改的机会：这才是"它在想"，不是我在背台词

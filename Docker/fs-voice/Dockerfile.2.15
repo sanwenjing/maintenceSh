@@ -1,0 +1,20 @@
+# fs-voice 2.15 —— 2.14 底座 + 这一轮的工具层/技能/自净化（含提示词）
+#
+# 相对 2.14 变的都在这三处：
+#   darling/toolmind.py     收尾吐动作 JSON 时把话捞出来，不再整句丢掉
+#   darling/agentloop.py    RULES 补：回声不当新问题；反问不照抄听不准的词
+#   darling/learn.py / demand.py / skills.py  自学闭环（换源、质检、自己上岗）
+#   sip_bot.py              重复待办抽事项比、技能名对不上不硬答、互打三护栏
+# 外网源码（whisper.cpp / pjproject）仍不可达，继续叠层次；等外网恢复再统一重编。
+FROM repo.local.com/fs-voice:2.14
+COPY app/ /opt/voice/app/
+# 版本写进独立文件，不改源码，镜像能自述从哪来
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+LABEL org.opencontainers.image.version=$BUILD_ID \
+      org.opencontainers.image.revision=$BUILD_COMMIT \
+      org.opencontainers.image.created=$BUILD_TIME
+RUN printf '{"name":"fs-voice","version":"%s","commit":"%s","built":"%s"}\n' \
+      "$BUILD_ID" "$BUILD_COMMIT" "$BUILD_TIME" > /etc/voice-build.json \
+ && rm -f /opt/voice/app/darling/*.bak.* /opt/voice/app/*.bak.*

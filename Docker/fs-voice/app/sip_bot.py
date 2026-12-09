@@ -1761,6 +1761,37 @@ def _t_tasks_list(args, ctx):
     return "待办 %d 条：\n%s" % (len(rows), "\n".join(out))
 
 
+def _t_task_cancel(args, ctx):
+    """把账上的一条待办取消掉。要 id —— 让他先看账、自己挑，代码不猜。
+
+    以前没有这个工具：用户说"取消提醒"，模型只能说"好的"或者乱答，账上照挂。
+    """
+    tid = str(args.get("id") or "").strip().upper()
+    pend = [t for t in (tasks_all() or []) if t.get("status") == "pending"]
+    if not pend:
+        return "账上没有还没办的事，不用取消"
+
+    def _line(t):
+        return "%s｜%s｜%s" % (t.get("id"), str(t.get("due_at") or "不定时")[:16],
+                              str(t.get("text") or "")[:30])
+
+    if tid in ("ALL", "全部"):
+        for t in pend:
+            done_task(t.get("id"), "他让全部取消，不办了")
+        log("取消待办：全部 %d 条" % len(pend))
+        return "全取消了，一共 %d 条" % len(pend)
+    if not tid:
+        return "要取消哪一条？账上有：\n" + "\n".join(_line(t) for t in pend)
+    hit = [t for t in pend if str(t.get("id")) == tid]
+    if not hit:
+        return "%s 不在账上。能取消的是：%s" % (tid, "、".join(str(t.get("id")) for t in pend))
+    t = hit[0]
+    done_task(tid, "他让取消，不办了")
+    log("取消待办：%s %s" % (tid, str(t.get("text") or "")[:30]))
+    return "取消了：%s（原定 %s）" % (str(t.get("text") or "")[:30],
+                                     str(t.get("due_at") or "不定时")[:16])
+
+
 def _t_task_add(args, ctx):
     """记一件到点要办的事。"""
     body = str(args.get("text") or "").strip()
@@ -1898,6 +1929,11 @@ def _register_tools():
          "due": {"type": "string", "description": "绝对时刻，如 2026-12-10 09:00；不定时空着"},
          "to": {"type": "string", "description": "到点打给谁的分机号，如 1001"}},
     )(_t_task_add)
+    d_toolbox.tool(
+        "task_cancel", "把账上的一条待办取消掉（他改主意了、说别提醒了）。先 tasks_list 看清是哪条再给 id；要全取消给 ALL。",
+        {"id": {"type": "string", "description": "待办编号，如 T055；全部取消填 ALL", "required": True}},
+        write=True, danger="删掉他就收不到提醒了",
+    )(_t_task_cancel)
     d_toolbox.tool(
         "send_message", "给对方发一条文字消息（短信通道）。电话里也能用。",
         {"to": {"type": "string", "description": "分机号，如 1001", "required": True},

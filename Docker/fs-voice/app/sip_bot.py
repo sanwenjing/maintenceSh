@@ -918,7 +918,29 @@ def _task_key(body):
         do = re.sub(r"^\d{1,2}\s*[点时:：]?\s*\d{0,2}\s*分?\s*", "", do) or do
         do = re.sub(r"^(半|一刻|整)?\s*(早上|上午|中午|下午|晚上|夜里|凌晨)?\s*", "", do) or do
         do = re.sub(r"^(提醒|通知|告诉|喊|让|叫)(我|他|她|您)?", "", do) or do
+    if to and do.startswith(to) and len(do) > len(to):
+        do = do[len(to):]
     return "%s|%s" % (to, do)
+
+
+def _key_eq(a, b):
+    """两个 key 是不是同一件事：事项相等或互相包含，给谁办允许一边留空。
+
+    只是字符串比，"倒垃圾"和"王辉倒垃圾"该算一件——不然一通电话就记两条。
+    """
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    ta, da = (a.split("|", 1) + [""])[:2]
+    tb, db = (b.split("|", 1) + [""])[:2]
+    if ta and tb and ta != tb:
+        return False
+    if not da or not db:
+        return False
+    if da == db:
+        return True
+    return (len(da) >= 2 and da in db) or (len(db) >= 2 and db in da)
 
 
 def _task_key_of(t):
@@ -941,7 +963,7 @@ def _same_task_verdict(body, due, cands):
     if not key:
         return None
     for t in cands or []:
-        if _task_key_of(t) == key:
+        if _key_eq(_task_key_of(t), key):
             return {"same": True, "keep": t.get("id"),
                     "due": str(t.get("due_at") or "")}
     return {"same": False}
@@ -959,10 +981,11 @@ def _tasks_groom(dry=False, limit=12):
         k = _task_key_of(t)
         if not k:
             continue
-        if k not in keep_by_key:
+        hit_k = next((x for x in keep_by_key if _key_eq(x, k)), None)
+        if hit_k is None:
             keep_by_key[k] = t
             continue
-        first = keep_by_key[k]
+        first = keep_by_key[hit_k]
         if not dry:
             done_task(t.get("id"), "同一件事，并进 %s" % first.get("id"))
         merged.append({"merged": t.get("id"), "into": first.get("id"), "key": k})
@@ -1778,6 +1801,10 @@ def _t_task_cancel(args, ctx):
     if tid in ("ALL", "全部"):
         for t in pend:
             done_task(t.get("id"), "他让全部取消，不办了")
+        try:
+            ctx["_cancelled"] = True
+        except Exception:
+            pass
         log("取消待办：全部 %d 条" % len(pend))
         return "全取消了，一共 %d 条" % len(pend)
     if not tid:
@@ -1787,6 +1814,10 @@ def _t_task_cancel(args, ctx):
         return "%s 不在账上。能取消的是：%s" % (tid, "、".join(str(t.get("id")) for t in pend))
     t = hit[0]
     done_task(tid, "他让取消，不办了")
+    try:
+        ctx["_cancelled"] = True
+    except Exception:
+        pass
     log("取消待办：%s %s" % (tid, str(t.get("text") or "")[:30]))
     return "取消了：%s（原定 %s）" % (str(t.get("text") or "")[:30],
                                      str(t.get("due_at") or "不定时")[:16])
@@ -1930,7 +1961,8 @@ def _register_tools():
          "to": {"type": "string", "description": "到点打给谁的分机号，如 1001"}},
     )(_t_task_add)
     d_toolbox.tool(
-        "task_cancel", "把账上的一条待办取消掉（他改主意了、说别提醒了）。先 tasks_list 看清是哪条再给 id；要全取消给 ALL。",
+        "task_cancel", "把账上的一条待办取消掉（他改主意了、说别提醒了）。先 tasks_list 看清是哪条再给 id；"
+        "编号那条的事由必须跟他说的事对得上，对不上就别调，照实说账上没有这件。要全取消给 ALL。",
         {"id": {"type": "string", "description": "待办编号，如 T055；全部取消填 ALL", "required": True}},
         write=True, danger="删掉他就收不到提醒了",
     )(_t_task_cancel)

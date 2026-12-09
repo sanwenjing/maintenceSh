@@ -20,7 +20,8 @@ from . import toolbox, toolmind
 FABRICATE = re.compile(r"查(到|完|好了|出来)|在(路上|途中|转运)|已经(到|送|发)|中转站|派送|显示")
 NEGATED = re.compile(r"没(有)?查|还没|未查|查不|不知道|不清楚")
 SELF_SKILLS = re.compile(r"天气|空气|汇率|股票|大盘|紫外线|日出|日落|气温")
-PROMISE = re.compile(r"[记記](下|住)了|我记下|记住了|给您记")
+PROMISE = re.compile(r"[记記](下|住|着)了|我记下|记住了|给您记|记好了|已记")
+CANCELLED = re.compile(r"取消(了|掉|好啦|[。！，、\s]|$)|已经取消|撤(了|销)|不再提醒|不给您提醒")
 HONEST = "这个还没查到结果，查到我就告诉您。"
 NOTICE_TOOL = "【工具结果】%s。用一句人话告诉他，不要再写工具行。"
 
@@ -65,6 +66,8 @@ RULES = """硬规矩：
 - 电话是你打出去的：对方说的话是在回你，不要照他的话再记一条待办。
 - 他说"取消""别提醒了""不用了""这事不办了"：先用 tasks_list 看清是哪一条，再用 task_cancel
   带上编号；账上对不上就问一句是哪件。不许嘴上说"取消了"、账上还挂着没办。
+- 取消前先核对：编号那条的事由得跟他说的事对得上（他说"聚会"，账上只有"收袜子"，
+  那就是对不上，照实说"账上没有这件"，绝不许把别的事取消掉凑数）。
 - 要你"到点做一件事"（打电话、提醒、通知）用 task；remember 只记事实和规矩
   （"他爱吃面""以后别太晚回电"）。要打给别人的，task 里必须带 to 那个号码。
 - 时间你自己算成绝对时刻写进 due：先看【这通电话】里的"现在是几点"，再看他说的是
@@ -194,6 +197,11 @@ class PhoneAgent:
         self.repaired = False
         self.promised = False
         self.saved_this_turn = False
+        self.cancelled_this_turn = False
+        try:
+            self.tool_ctx["_cancelled"] = False
+        except Exception:
+            pass
         for _ in range(self.MAX_TOOL + 1):
             out = self._think()
             if not out:
@@ -218,6 +226,11 @@ class PhoneAgent:
 
             if a == "task":
                 what = str(act.get("text") or "").strip()
+                if self.saved_this_turn:
+                    # 这轮的工具已经真记过账了，老协议又吐一遍同一件事：
+                    # 再存就是两条（真机：T065/T066 同一件倒垃圾）。
+                    self.log("这轮已经记过账，老协议的 task 不再记一遍")
+                    return "记下了：%s。不对您说一声。" % what[:30]
                 due = str(act.get("due") or "").strip()
                 if not what:
                     return None
@@ -290,6 +303,15 @@ class PhoneAgent:
                 self.log("脑子：报了没查到的结果，让它重说一遍")
                 self.history.append({"role": "user", "content":
                                      "【纠错】账上还没结果，你刚才那句报了结果。重说一句：短，先认错，别解释。"})
+                continue
+            # 「取消了」不能只是嘴上说：没动 task_cancel 就是没取消
+            if CANCELLED.search(fixed) and not self.tool_ctx.get("_cancelled") \
+                    and not self.cancelled_this_turn:
+                self.cancelled_this_turn = True
+                self.log("脑子：嘴上说取消了，账上没动，让它重来")
+                self.history.append({"role": "user", "content":
+                                     "【纠错】你说取消了，可你没调 task_cancel，账上那条还挂着。"
+                                     "要么真取消（带编号），要么照实说哪条对不上、没取消。"})
                 continue
             # 「记下了」不能只是嘴上说：账上没有就是没记
             if PROMISE.search(fixed) and not self.saved_this_turn and not self.promised:

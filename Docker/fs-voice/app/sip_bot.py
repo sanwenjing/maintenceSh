@@ -211,6 +211,110 @@ def pcm_rms(buf):
     return float(db)
 
 
+# ---------- 音量自适应：值由模型定，代码只按值放大、夹范围和留痕 ----------
+TUNE = {"rx_db": 0.0, "tx_db": 0.0, "vad_mult": 1.0, "why": "还没调过", "at": ""}
+
+
+def load_tune():
+    """读模型上次定的参数。文件坏了就当没调过。"""
+    try:
+        t = store.read_json("audio_tune.json", {}) or {}
+    except Exception:
+        return TUNE
+    if isinstance(t, dict):
+        for k in ("rx_db", "tx_db", "vad_mult"):
+            v = t.get(k)
+            if isinstance(v, (int, float)):
+                TUNE[k] = float(v)
+        TUNE["why"] = str(t.get("why") or "")
+        TUNE["at"] = str(t.get("at") or "")
+    return TUNE
+
+
+def db_gain(pcm, db):
+    """按 dB 放大一段 16bit PCM。audioop.mul 自带削顶，不会溢出。"""
+    if not pcm or not db:
+        return pcm
+    try:
+        import audioop
+        return audioop.mul(bytes(pcm), 2, min(8.0, 10.0 ** (float(db) / 20.0)))
+    except Exception:
+        return pcm
+
+
+def _tune_audio(stats, rec=""):
+    """一通结束复盘一次：把电平事实交给模型，参数它自己定。
+
+    代码只做三件事：算事实、夹住一步的范围、写文件留痕。判断全在模型。
+    """
+    try:
+        frames = int(stats.get("frames") or 0)
+        loud = int(stats.get("loud") or 0)
+        if frames < 50 or loud < 5:        # 没接通/没说话的通话不参与调参
+            return
+        mean = int((stats.get("lv") or 0) / max(1, loud))
+        var = (stats.get("lv2") or 0) / max(1, loud) - mean * mean
+        sd = int(max(0.0, var) ** 0.5)
+        peak = int(stats.get("peak") or 0)
+        asr = int(stats.get("asr") or 0)
+        empty = int(stats.get("empty") or 0)
+        cur = load_tune()
+        hist = store.read_json("audio_hist.json", []) or []
+        hist = list(hist)[-7:]
+        hist.append({"at": store.now_str(), "mean": mean, "sd": sd, "peak": peak,
+                     "loud_ratio": round(float(loud) / max(1, frames), 3),
+                     "asr": asr, "empty": empty,
+                     "rx_db": round(float(cur.get("rx_db") or 0), 1),
+                     "vad_mult": round(float(cur.get("vad_mult") or 1), 2)})
+        hist = hist[-8:]
+        store.write_json("audio_hist.json", hist)
+        facts = "\n".join(
+            "%s 说话段均方根 %d、抖动 %d、峰值 %d、说话帧占 %d%%、识别 %d 句其中空转写 %d"
+            % (h["at"], h["mean"], h["sd"], h["peak"],
+               int(float(h.get("loud_ratio") or 0) * 100), h.get("asr") or 0, h.get("empty") or 0)
+            for h in hist)
+        q = ("这是你最近几通电话的收话音量事实（8k、16bit，满幅 32767）：\n%s\n\n"
+             "现在参数：收话增益 %+0.0fdB，说话增益 %+0.0fdB，判定\"在说话\"的门槛 = %d × %.2f。\n\n"
+             "怎么算好：说话段均方根落在 800~3000 最好；峰值别超 29000（会削顶成破音）；"
+             "空转写多说明进来的声音太弱或太糊，往上抬增益或降门槛；"
+             "可是门槛降太低会把底噪、回声当成有人在说话（误触发），抬太高会把小声的人整句丢掉。\n"
+             "这些参数你自己定，一次只动一步，别跳。\n"
+             '只回一行 JSON：{"rx_db":数值,"tx_db":数值,"vad_mult":数值,"why":"一句话"}'
+             % (facts, float(cur.get("rx_db") or 0), float(cur.get("tx_db") or 0),
+                int(SPEECH_RMS), float(cur.get("vad_mult") or 1)))
+        raw = llm_chat([{"role": "user", "content": q}],
+                       "你在调一台电话机器人的音量，只按 JSON 回话。",
+                       timeout=25, max_tokens=300) or ""
+        import re as _re
+        m = _re.search(r"\{.*\}", raw, _re.S)
+        if not m:
+            log("音量自适应：模型没按格式回：%s" % raw[:80])
+            return
+        j = json.loads(m.group(0))
+
+        def pick(k, lo, hi, step):
+            try:
+                v = float(j.get(k))
+            except (TypeError, ValueError):
+                return float(cur.get(k) or (0 if k != "vad_mult" else 1))
+            base = float(cur.get(k) or (0 if k != "vad_mult" else 1))
+            v = max(base - step, min(base + step, v))
+            return max(lo, min(hi, v))
+
+        new = {"rx_db": round(pick("rx_db", 0, 18, 6), 1),
+               "tx_db": round(pick("tx_db", -6, 12, 6), 1),
+               "vad_mult": round(pick("vad_mult", 1.0, 6.0, 1.0), 2),
+               "why": str(j.get("why") or "")[:80], "at": store.now_str()}
+        store.write_json("audio_tune.json", new)
+        TUNE.update(new)
+        log("音量自适应：收话 %+0.0fdB→%+0.0fdB，说话 %+0.0fdB→%+0.0fdB，门槛 ×%.2f→×%.2f（%s）"
+            % (float(cur.get("rx_db") or 0), new["rx_db"],
+               float(cur.get("tx_db") or 0), new["tx_db"],
+               float(cur.get("vad_mult") or 1), new["vad_mult"], new["why"] or "没说理由"))
+    except Exception as e:
+        log("音量复盘出错：", e)
+
+
 def wav_bytes(pcm, rate=SR):
     bio = io.BytesIO()
     with wave.open(bio, "wb") as w:
@@ -2883,6 +2987,7 @@ class MediaPort(pj.AudioMediaPort):
         pcm = bytes(data)          # pjsua2 里 buf 是 ByteVector，转成 bytes 再处理
         if not pcm:
             return
+        pcm = db_gain(pcm, TUNE.get("rx_db") or 0.0)   # 收话增益：模型定的值，见 load_tune()
         self.last_rx_ts = time.time()
         self._got = getattr(self, "_got", 0) + 1
         with self.lock:
@@ -2896,6 +3001,7 @@ class MediaPort(pj.AudioMediaPort):
         with self.lock:
             chunk = bytes(self.tx[:n])
             del self.tx[:n]
+            chunk = db_gain(chunk, TUNE.get("tx_db") or 0.0)   # 说话增益
             if chunk and len(self.rec_tx) < self.rec_max:
                 self.rec_tx += chunk
         if len(chunk) < n:
@@ -2938,6 +3044,9 @@ class Talker(threading.Thread):
         self.early = None         # 早转写的结果，稍纵即逝，只对得上长度才用
         self.announce = False     # 同事打来通报：听完就挂，别你来我往
         self.hangup_requested = False
+        # 这通的电平事实：结束交给模型看，增益它自己定
+        self.audio = {"frames": 0, "loud": 0, "lv": 0.0, "lv2": 0.0,
+                      "peak": 0, "asr": 0, "empty": 0}
 
     def stop(self):
         self.alive = False
@@ -3044,6 +3153,7 @@ class Talker(threading.Thread):
 
     def run(self):
         # 打招呼前先丢掉接通瞬间攒下的音频，免得把接通噪声当成人说话
+        load_tune()
         self.port.clear_rx()
         greet = self.greet
         # 对面是机器人就不抢先开口：两边同时打招呼，声音叠在一起，
@@ -3125,13 +3235,25 @@ class Talker(threading.Thread):
             # 播报期间自己的声音会从对方扬声器跑回来（免提尤其明显），
             # 跟真人插话在波形上分不出来，只能把门槛和时长都抬高：
             # 真人大声插话照样能打断，回声一般够不着。
+            _vm = TUNE.get("vad_mult") or 1.0
             if self.speaking:
-                thresh = SPEECH_RMS * 2.6
+                thresh = SPEECH_RMS * 2.6 * _vm
             elif self.hold_on:
-                thresh = SPEECH_RMS * 1.6
+                thresh = SPEECH_RMS * 1.6 * _vm
             else:
-                thresh = SPEECH_RMS * 1.0
+                thresh = SPEECH_RMS * 1.0 * _vm
             loud = level > thresh
+            try:
+                a = self.audio
+                a["frames"] += 1
+                if loud:
+                    a["loud"] += 1
+                    a["lv"] += level
+                    a["lv2"] += level * level
+                    if level > a["peak"]:
+                        a["peak"] = level
+            except Exception:
+                pass
 
             # 播放中被打断：清掉待播语音，从这句重新开始听
             if self.speaking and loud and not peer_is_bot:
@@ -3193,6 +3315,12 @@ class Talker(threading.Thread):
         self.wait_since = t0
         text = pre if pre is not None else vc.transcribe(wav_bytes(pcm))
         log("识别：", text, "(%0.1fs)" % (time.time() - t0))
+        try:
+            self.audio["asr"] += 1
+            if not text:
+                self.audio["empty"] += 1
+        except Exception:
+            pass
         if not text:
             self.waiting = False
             # 连着几次都听不出来，就别一直"请您再说一遍"了——对方会以为电话坏了，
@@ -3666,6 +3794,12 @@ class BotCall(pj.Call):
             if self.talker:
                 self.talker.stop()
             rec = self._save_rec()
+            try:
+                threading.Thread(target=_tune_audio,
+                                 args=(dict(getattr(self.talker, "audio", {}) or {}),),
+                                 daemon=True).start()
+            except Exception as e:
+                log("音量复盘没起来：%r" % e)
             ending = {}
             try:
                 if self.engine:

@@ -126,6 +126,7 @@ return [
         'method' => 'GET', 'path' => '/api/v1/cdr', 'scope' => 'read', 'handler' => 'cdr_index',
         'meta' => [
             'summary' => '通话记录',
+            'desc'    => '每行带录音标记，不用逐条再查。has_recording=false 时 rec_bytes 与 rec_format 恒为 null（字段一定出现，不省略、不是 0、不是空串）；不要渲染成「mp3 · 0 B」。has_recording=true 时 rec_bytes 是字节数、rec_format 是容器格式（本机为 mp3）。',
             'params'  => [
                 ['name' => 'from', 'in' => 'query', 'type' => 'date', 'required' => false, 'desc' => '起始日期 YYYY-MM-DD'],
                 ['name' => 'to', 'in' => 'query', 'type' => 'date', 'required' => false, 'desc' => '结束日期 YYYY-MM-DD'],
@@ -282,9 +283,43 @@ return [
         'method' => 'POST', 'path' => '/api/v1/token/rotate', 'scope' => 'read', 'handler' => 'tok_rotate',
         'meta' => [
             'summary' => '续期 token',
-            'desc'    => '用当前 token 换一把新的，新 token 默认继承原 scope；可用 ?scope=read,recording 指定更小的集合，但只能收窄不能新增（想加 recording 挡必须在本机用 pbxapi token new 另签一把）。旧 token 进入 7 天宽限期后强制失效。宽限期内可重复调用。',
+            'desc'    => '用当前 token 换一把新的，新 token 默认继承原 scope；可用 ?scope=read,recording 指定更小的集合，但只能收窄不能新增。要换档位（比如给某个接入方加上 recording）请用 POST /api/v1/token/issue，那是 admin 档动作，单独审计。旧 token 进入 7 天宽限期后强制失效。宽限期内可重复调用。',
             'params'  => [],
             'returns' => ['token' => 'string', 'expires' => 'int', 'grace_until' => 'int'],
+        ],
+    ],
+    [
+        'method' => 'POST', 'path' => '/api/v1/token/issue', 'scope' => 'admin', 'handler' => 'tok_issue',
+        'meta' => [
+            'summary' => '签发新 token（需 admin 档）',
+            'desc'    => '给另一个接入方开一把新钥匙，不再需要人进容器敲命令。调用者必须自身带 admin 档，非 admin 一律 403。name 只允许字母数字下划线点横线、2-32 位，且不能与现有有效令牌重名（重名 409，先 revoke 再签）。scope 取 read / write / diag / recording / admin 的组合，元素非法 400。ttl_days 1-365，默认 90。有效令牌总数上限 20 把。每次签发都写审计（谁签的、签给谁、什么档、多久），审计里不记明文。明文只在本次响应里出现一次，之后任何接口都不再返回。',
+            'params'  => [
+                ['name' => 'name', 'in' => 'body', 'type' => 'string', 'required' => true, 'desc' => '令牌名，2-32 位，[A-Za-z0-9_.-]'],
+                ['name' => 'scope', 'in' => 'body', 'type' => 'string', 'required' => true, 'desc' => '档位数组，如 ["read","recording"]；可选 read/write/diag/recording/admin'],
+                ['name' => 'ttl_days', 'in' => 'body', 'type' => 'int', 'required' => false, 'desc' => '有效期天数 1-365，默认 90'],
+            ],
+            'returns' => ['token' => 'string', 'id' => 'string', 'name' => 'string', 'scope' => 'array', 'created' => 'int', 'expires' => 'int', 'ttl_days' => 'int', 'notice' => 'string'],
+        ],
+    ],
+    [
+        'method' => 'POST', 'path' => '/api/v1/token/revoke', 'scope' => 'admin', 'handler' => 'tok_revoke',
+        'meta' => [
+            'summary' => '吊销 token（需 admin 档）',
+            'desc'    => '按 id 撤一把，或按 name 撤掉该名下所有仍有效的，立即生效。不能撤自己正在用的那把（会把自己锁在外面）；要撤它请换另一把 admin 令牌，或在本机执行 pbxapi token revoke。写审计。',
+            'params'  => [
+                ['name' => 'id', 'in' => 'body', 'type' => 'string', 'required' => false, 'desc' => '令牌 id（t_xxxxxxxx）'],
+                ['name' => 'name', 'in' => 'body', 'type' => 'string', 'required' => false, 'desc' => '令牌名，撤掉该名下所有有效令牌'],
+            ],
+            'returns' => ['revoked' => 'array', 'count' => 'int'],
+        ],
+    ],
+    [
+        'method' => 'GET', 'path' => '/api/v1/token/list', 'scope' => 'admin', 'handler' => 'tok_list',
+        'meta' => [
+            'summary' => '令牌清单（需 admin 档，不含明文）',
+            'desc'    => '列出仍有效的令牌元数据：name / scope / expires / status / last_used / last_ip / days_left。不含明文、不含 hash。已吊销的不列。',
+            'params'  => [],
+            'returns' => ['items' => 'array', 'total' => 'int', 'cap' => 'int'],
         ],
     ],
 
@@ -341,9 +376,18 @@ return [
         'method' => 'GET', 'path' => '/api/v1/help', 'scope' => 'public', 'handler' => 'doc_help',
         'meta' => [
             'summary' => '接口帮助（人读）',
-            'desc'    => '同一份元数据的 HTML 视图。不带 token 时只列接口名与版本。',
+            'desc'    => '同一份元数据的 HTML 视图。不带 token 时只列接口名与版本。不需要任何请求头，响应带 Content-Length、HEAD 可用。纯文本版见 /api/v1/help.txt。',
             'params'  => [],
             'returns' => ['html' => 'string'],
+        ],
+    ],
+    [
+        'method' => 'GET', 'path' => '/api/v1/help.txt', 'scope' => 'public', 'handler' => 'doc_help_txt',
+        'meta' => [
+            'summary' => '接口帮助（纯文本）',
+            'desc'    => '与 /api/v1/help 同内容，text/plain; charset=utf-8，每行不超 100 字符。给读不了 HTML 或被中间层吞掉 body 的客户端兜底。同样不需要任何请求头，带 Content-Length，HEAD 可用。',
+            'params'  => [],
+            'returns' => ['text' => 'string'],
         ],
     ],
 ];

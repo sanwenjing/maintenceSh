@@ -68,6 +68,8 @@ function usage(): void
     cli_out('  diag      = 允许让设备重注册这类诊断动作');
     cli_out('  recording = 允许下载通话录音、生成录音短链');
     cli_out('生成的明文只显示这一次，请立刻保存到 Host 后台。');
+    cli_out('');
+    cli_out('也可以走接口签：POST /api/v1/token/issue（需 admin 档）、token/revoke、token/list。');
 }
 
 switch ($cmd) {

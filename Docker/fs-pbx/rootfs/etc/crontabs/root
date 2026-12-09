@@ -27,3 +27,7 @@
 # 封禁效果：每分钟采一次「门外丢包」与「门内 INVITE」，落 data/blocklist-stats.jsonl。
 # 必须 cron 跑而不是只在有人看面板时算 —— 被扫的时候恰恰没人看。
 * * * * * php /var/www/pbxapi/bin/blocklist-sampler.php >/dev/null 2>&1
+
+# 令牌表：每天清掉已经死透的记录（过期留 30 天、吊销留 90 天）。
+# 临时令牌是"发一把用几天就丢掉"的东西，只标记不删的话 tokens.json 会一直长。
+10	4	*	*	*	php /var/www/pbxapi/bin/token-gc.php >> /var/log/fs-pbx-token-gc.log 2>&1

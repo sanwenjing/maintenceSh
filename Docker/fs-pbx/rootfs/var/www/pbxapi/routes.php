@@ -302,10 +302,23 @@ return [
         ],
     ],
     [
-        'method' => 'POST', 'path' => '/api/v1/token/revoke', 'scope' => 'admin', 'handler' => 'tok_revoke',
+        'method' => 'POST', 'path' => '/api/v1/token/temp', 'scope' => 'auth', 'handler' => 'tok_temp',
         'meta' => [
-            'summary' => '吊销 token（需 admin 档）',
-            'desc'    => '按 id 撤一把，或按 name 撤掉该名下所有仍有效的，立即生效。不能撤自己正在用的那把（会把自己锁在外面）；要撤它请换另一把 admin 令牌，或在本机执行 pbxapi token revoke。写审计。',
+            'summary' => '签发临时令牌（任何有效令牌都能调）',
+            'desc'    => '通用的短牌通道：不要求 admin，也不为某个业务做专用端点。唯一的硬规则是「新令牌的挡位必须是调用者自身挡位的子集」——read 令牌签不出 recording，谁都签不出 admin；将来新增挡位（比如 logs），有该挡的令牌自己就能签，不用改服务端。有效期默认 1 天、上限 30 天，且不超过调用者自身剩余天数。临时令牌不给续期宽限，到点即失效；cron 每天把过期 30 天以上的记录物理删除。明文只回一次。签名者记在 issued_by，非 admin 只能撤销自己签出去的。',
+            'params'  => [
+                ['name' => 'scope', 'in' => 'body', 'type' => 'string', 'required' => true, 'desc' => '要授予的挡位数组，必须是自身挡位的子集，如 ["recording"]'],
+                ['name' => 'ttl_days', 'in' => 'body', 'type' => 'int', 'required' => false, 'desc' => '有效天数，默认 1，上限 30 且不超过自身剩余天数'],
+                ['name' => 'label', 'in' => 'body', 'type' => 'string', 'required' => false, 'desc' => '备注，最多 40 字，进审计与清单，不参与鉴权'],
+            ],
+            'returns' => ['token' => 'string', 'id' => 'string', 'name' => 'string', 'scope' => 'array', 'label' => 'string', 'issued_by' => 'string', 'created' => 'int', 'expires' => 'int', 'ttl_days' => 'int', 'notice' => 'string'],
+        ],
+    ],
+    [
+        'method' => 'POST', 'path' => '/api/v1/token/revoke', 'scope' => 'auth', 'handler' => 'tok_revoke',
+        'meta' => [
+            'summary' => '吊销令牌',
+            'desc'    => '按 id 撤一把，或按 name 撤掉该名下所有仍有效的，立即生效。admin 能撤任何人；非 admin 只能撤自己签出去的（issued_by 是自己），撤别人的返回 403。不能撤自己正在用的那把（会把自己锁在外面）。写审计。',
             'params'  => [
                 ['name' => 'id', 'in' => 'body', 'type' => 'string', 'required' => false, 'desc' => '令牌 id（t_xxxxxxxx）'],
                 ['name' => 'name', 'in' => 'body', 'type' => 'string', 'required' => false, 'desc' => '令牌名，撤掉该名下所有有效令牌'],
@@ -314,12 +327,12 @@ return [
         ],
     ],
     [
-        'method' => 'GET', 'path' => '/api/v1/token/list', 'scope' => 'admin', 'handler' => 'tok_list',
+        'method' => 'GET', 'path' => '/api/v1/token/list', 'scope' => 'auth', 'handler' => 'tok_list',
         'meta' => [
-            'summary' => '令牌清单（需 admin 档，不含明文）',
-            'desc'    => '列出仍有效的令牌元数据：name / scope / expires / status / last_used / last_ip / days_left。不含明文、不含 hash。已吊销的不列。',
+            'summary' => '令牌清单（不含明文）',
+            'desc'    => 'admin 看全部，非 admin 只看自己签出去的。每项给 name / scope / status / kind / label / issued_by / expires / last_used / last_ip / days_left。不含明文、不含 hash。已吊销的不列。',
             'params'  => [],
-            'returns' => ['items' => 'array', 'total' => 'int', 'cap' => 'int'],
+            'returns' => ['items' => 'array', 'total' => 'int', 'cap' => 'int', 'scope' => 'string'],
         ],
     ],
 

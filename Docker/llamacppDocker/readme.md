@@ -113,3 +113,49 @@ systemctl start llama-server
 - **无鉴权**：未设 `--api-key`，与现状一致；要对外暴露需单独立项（会打到所有调用方）。
 - **env 变量名未逐个核对**：compose 用显式 `command` 保证与线上参数一致，`LLAMA_ARG_*`
   的完整映射需在容器内跑一次 `--help` 才敢确认，尚未做。
+
+## 十一、首次实机切换（2026-12-10 22:30 起）
+
+从 systemd 切到容器，真机上跑通，数字如下。
+
+### 切换步骤与耗时
+
+1. `systemctl stop llama-server`（端口随即释放）
+2. `docker-compose up -d`
+3. `/health` 返回 ok：**约 30 秒**（模型 5.8GB mmap 从盘读，与原 systemd 同量级）
+
+### 验收数字（与 systemd 版本对照）
+
+| 项 | systemd 原版 | 容器版 |
+| --- | --- | --- |
+| 生成速度 | 44 tok/s | **44.16 tok/s** |
+| 预填充 | 86 tok/s | 134.8 tok/s（短 prompt 31 token，样本小） |
+| 显存占用 | 7469 MiB / 10240 | 7381 MiB / 10240 |
+| 容器/进程内存 | MemoryMax 8G，峰值 8.0G | 4.25 GiB（cgroup 统计，含 page cache） |
+| 首字延迟 | — | 0.85s（27 token 回答） |
+
+内容验收：
+
+- 文字：问「用一句中文介绍你自己，再算 37*58」→ 正确答 2146
+- 看图：白底 3 个红圆 + 1 个绿方块 → 「红色圆形 3 个、绿色正方形 1 个」，完全正确（1.44s）
+
+### 两个与初版不同的地方
+
+1. **GPU 写法换了**：31.33 上只有 `docker-compose 1.29`（v1），**不认 `deploy.resources.devices`，会被静默忽略**，容器会拿不到卡。
+   改成 `runtime: nvidia` + `NVIDIA_VISIBLE_DEVICES=all`（宿主机 `docker info` 里 `nvidia` runtime 已注册，默认 runtime 仍是 runc）。
+   以后装了 compose v2，可以换回 `deploy.resources.reservations.devices`。
+2. **systemd 已 disable**：unit 文件与 `override.conf`、各 `.bak` 全部保留，只是不再开机自启，避免重启后与容器抢 18181。
+
+### 回滚
+
+```bash
+cd /root/git/maintenceSh/Docker/llamacppDocker
+docker-compose down
+systemctl enable --now llama-server
+```
+
+### 已知现象（不是故障）
+
+- 日志首行打印 build 0.1 / commit 9a278b02b；但 `--version` 报 `build 0`、`commit unknown`——tarball 不带 `.git`，取不到版本哈希，属已知瑕疵。
+- `blk.32.* 未使用张量`、`Flash Attention 不可用`（Pascal 不支持 FA over K/V）——上游原版同样如此。
+- 无 API key + CORS 全开：与切换前一致，未改。

@@ -1,0 +1,28 @@
+﻿# fs-voice 2.17 —— 2.14 底座 + 2026-12-10 这一天改的全部东西
+#
+# 相对 2.16：
+#   sip_bot.py
+#     * 带内按键识别（DTMFDetect）：网关不转 RFC2833 时，从音频里自己认双音，
+#       真机 1/2/0 三个键都验过，说话录音零误报。
+#     * /call 支持 keys + callback：呼出时说明"这一通能按什么"，按下键就写
+#       data/keyevents.jsonl、POST 回调用方、念那句话，可配 hangup（念完再挂）。
+#     * _rec_groom 改成模块级包装：自省循环过去调的是 Handler 上的方法，
+#       每天都报 "no attribute _rec_groom"，等于清理从没真跑过。
+#   darling/agentloop.py
+#     * ask_keys 工具 + handle_dtmf：拿不准就请对方按 1 确认 / 2 改 / 0 不记，
+#       按 1 才真去调工具，不按一律不记。
+#     * 模型这一轮空着不再直接掉兜底台词（"就不瞎猜了"），先催一次。
+#   vision.py
+#     * 看图默认跟主模型走（VOICE_LLM_*），启动自检一次"到底收不收图"，
+#       收就把图交给同一个脑子回话；不收照旧回老实话。
+FROM repo.local.com/fs-voice:2.14
+COPY app/ /opt/voice/app/
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+LABEL org.opencontainers.image.version=$BUILD_ID \
+      org.opencontainers.image.revision=$BUILD_COMMIT \
+      org.opencontainers.image.created=$BUILD_TIME
+RUN printf '{"name":"fs-voice","version":"%s","commit":"%s","built":"%s"}\n' \
+      "$BUILD_ID" "$BUILD_COMMIT" "$BUILD_TIME" > /etc/voice-build.json \
+ && rm -f /opt/voice/app/darling/*.bak.* /opt/voice/app/*.bak.*

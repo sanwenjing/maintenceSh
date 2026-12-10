@@ -30,19 +30,94 @@ _DEFAULT_ASK = ("用一句话客观描述这张图片的主要内容，不超过
 
 
 def cfg():
+    """配置优先，没配就跟主模型走：它现在自己能看图，不用再单开一个视觉服务。"""
+    c = {}
     try:
         with open(CFG, encoding="utf-8") as f:
-            return json.load(f) or {}
+            c = json.load(f) or {}
     except Exception:
-        return {}
+        c = {}
+    if not str(c.get("url") or "").strip():
+        u = str(os.environ.get("VOICE_LLM_URL") or "").strip()
+        if u.endswith("/chat/completions"):
+            u = u[:-len("/chat/completions")]
+        c["url"] = u
+    if not str(c.get("model") or "").strip():
+        c["model"] = str(os.environ.get("VOICE_LLM_MODEL") or "").strip()
+    if not str(c.get("key") or "").strip():
+        c["key"] = str(os.environ.get("VOICE_LLM_KEY") or "").strip()
+    return c
+
+
+_PNG = None
+_PROBED = [None, 0.0]      # 结论, 什么时候探的
+
+
+def _tiny_png():
+    """手搓一张 32x32 纯红图，不用任何图像库：探活只要它认得出颜色就够了。"""
+    import struct
+    import zlib
+    w = h = 32
+    raw = b"".join(b"\x00" + bytes((220, 20, 20)) * w for _ in range(h))
+
+    def chunk(t, d):
+        c = t + d
+        return struct.pack(">I", len(d)) + c + struct.pack(">I", zlib.crc32(c) & 0xffffffff)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def probe(force=False):
+    """这个模型到底收不收图。探过就记住，失败两分钟内不重复探。"""
+    import time as _t
+    ok, at = _PROBED
+    if ok is not None and not force and (_t.time() - at) < 120:
+        return ok
+    global _PNG
+    c = cfg()
+    url = str(c.get("url") or "").strip().rstrip("/")
+    model = str(c.get("model") or "").strip()
+    if not (url and model):
+        _PROBED[:] = [False, _t.time()]
+        return False
+    if _PNG is None:
+        _PNG = _tiny_png()
+    b64 = base64.b64encode(_PNG).decode()
+    body = {"model": model, "max_tokens": 16, "temperature": 0,
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "这张图是什么颜色？只答一个词。"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + b64}}]}]}
+    headers = {"Content-Type": "application/json"}
+    if c.get("key"):
+        headers["Authorization"] = "Bearer " + str(c["key"])
+    endpoint = url if url.endswith("/chat/completions") else url + "/chat/completions"
+    good = False
+    try:
+        req = urllib.request.Request(endpoint, data=json.dumps(body).encode(),
+                                     headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=25) as r:
+            d = json.loads(r.read().decode("utf-8", "replace"))
+        txt = (d.get("choices") or [{}])[0].get("message", {}).get("content") or ""
+        good = bool(str(txt).strip())
+        print("[voice] [vision] 自检：%s" % ("能看图（%s）" % str(txt)[:20] if good else "回了空"),
+              flush=True)
+    except Exception as e:
+        print("[voice] [vision] 自检失败：%s" % e, flush=True)
+    _PROBED[:] = [good, _t.time()]
+    return good
 
 
 def available():
+    """配置齐、而且自检过收图——两样都真，才算能看。"""
     c = cfg()
-    return bool(str(c.get("url") or "").strip() and str(c.get("model") or "").strip())
+    if not (str(c.get("url") or "").strip() and str(c.get("model") or "").strip()):
+        return False
+    return probe()
 
 
-def describe(path, question=""):
+def describe(path, question="", max_tokens=0):
     """图片 -> 一句中文描述。没配、读不到、调不通都返回空串，绝不抛异常给上层。"""
     c = cfg()
     url = str(c.get("url") or "").strip().rstrip("/")
@@ -72,7 +147,7 @@ def describe(path, question=""):
                  "image_url": {"url": "data:%s;base64,%s" % (mime, b64)}},
             ],
         }],
-        "max_tokens": int(c.get("max_tokens") or 120),
+        "max_tokens": int(max_tokens or c.get("max_tokens") or 120),
         "temperature": 0,
     }
     headers = {"Content-Type": "application/json"}

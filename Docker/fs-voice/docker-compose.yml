@@ -60,5 +60,15 @@ services:
       VOICE_LLM_URL: ${VOICE_LLM_URL:-}
       VOICE_LLM_KEY: ${VOICE_LLM_KEY:-}
       VOICE_LLM_MODEL: ${VOICE_LLM_MODEL:-gpt-4o-mini}
+      # 语音识别/合成：默认就是隔壁 192.168.31.33:9100（SenseVoice + MeloTTS）。
+      # 换机器、换模型名改这里，不用动代码；留空则只走本机兜底（whisper / piper）。
+      VOICE_ASR_URL: ${VOICE_ASR_URL:-http://192.168.31.33:9100/v1/audio/transcriptions}
+      VOICE_ASR_REMOTE_MODEL: ${VOICE_ASR_REMOTE_MODEL:-sensevoice-small}
+      VOICE_ASR_REMOTE_TIMEOUT: ${VOICE_ASR_REMOTE_TIMEOUT:-5}
+      VOICE_TTS_URL: ${VOICE_TTS_URL:-http://192.168.31.33:9100/v1/audio/speech}
+      VOICE_TTS_MODEL: ${VOICE_TTS_MODEL:-}
+      VOICE_TTS_VOICE: ${VOICE_TTS_VOICE:-}
+      VOICE_TTS_TIMEOUT: ${VOICE_TTS_TIMEOUT:-8}
+
       # 原生工具调用：1 开，0 回老协议
       VOICE_TOOL_MODE: ${VOICE_TOOL_MODE:-1}

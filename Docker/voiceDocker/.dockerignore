@@ -1,0 +1,6 @@
+.git
+.gitignore
+models
+*.log
+*.wav
+readme.md

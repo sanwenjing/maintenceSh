@@ -1951,6 +1951,23 @@ def _t_remember(args, ctx):
         return "没记上：%s" % str(e)[:80]
 
 
+def _t_ask_keys(args, ctx):
+    """请他按键：念一遍要办的事，1 确认、2 改、0 不记。办不办由模型自己定。"""
+    eng = ctx.get("engine")
+    if eng is None:
+        return "这里没有对话引擎，按不了键"
+    say = str(args.get("say") or "").strip()
+    tool = str(args.get("tool") or "").strip()
+    if not say or not tool:
+        return "say 和 tool 都得给：say 是要念的那句，tool 是按 1 之后去办的工具"
+    _args = args.get("args") if isinstance(args.get("args"), dict) else {}
+    eng.ask_keys(say, tool, _args, ctx,
+                 ok_say=str(args.get("ok_say") or ""),
+                 mod_say=str(args.get("mod_say") or ""),
+                 no_say=str(args.get("no_say") or ""))
+    return "按键等待挂上了：你把这句原样说出来——%s" % say
+
+
 def _t_what_time(args, ctx):
     """现在几点。模型自己算时间容易错。"""
     return store.now_str()
@@ -1986,6 +2003,17 @@ def _register_tools():
         {"name": {"type": "string", "description": "技能名", "required": True},
          "arg": {"type": "string", "description": "查询关键词，如城市名"}},
     )(_t_run_skill)
+    d_toolbox.tool(
+        "ask_keys", "拿不准就先请他按键：把要办的事念一遍，让他按 1 确认、按 2 改、按 0 不记。"
+        "按 1 系统会真去办，你不用再重复办；按 2 就听他说哪儿改。",
+        {"say": {"type": "string", "description": "念给他听的话，三个键都说清", "required": True},
+         "tool": {"type": "string", "description": "按 1 之后真去办的工具名，一般 task_add",
+                  "required": True},
+         "args": {"type": "object", "description": "给那个工具的参数，比如 text/due/to"},
+         "ok_say": {"type": "string", "description": "按 1 办成后说的一句，如 记好了"},
+         "no_say": {"type": "string", "description": "按 0 时说的，如 好，这条不记了"}},
+        write=True,
+    )(_t_ask_keys)
     d_toolbox.tool(
         "remember", "记住一条关于对方的事实或规矩，以后要用。",
         {"text": {"type": "string", "description": "要记的内容", "required": True}},
@@ -3088,6 +3116,91 @@ class MediaPort(pj.AudioMediaPort):
         self._pulled = getattr(self, "_pulled", 0) + 1
 
 
+class DTMFDetect:
+    """带内按键：对方那台话机/网关要是把按键变成声音送过来，只能自己听。
+
+    真机实测 pjsua 的 onDtmfDigit 一次都没响过——要么网关没转 RFC2833，
+    要么转成了带内双音。这里按标准频率表认双音：两路音同时占优、连着三帧
+    才算一个键，说完话就要求松开再按，防连发。
+    """
+
+    PAIRS = [(697, 1209, "1"), (697, 1336, "2"), (697, 1477, "3"),
+             (770, 1209, "4"), (770, 1336, "5"), (770, 1477, "6"),
+             (852, 1209, "7"), (852, 1336, "8"), (852, 1477, "9"),
+             (941, 1209, "*"), (941, 1336, "0"), (941, 1477, "#")]
+
+    def __init__(self):
+        self.lo_fs = None
+        self.hi_fs = None
+        self.run = 0
+        self.held = None
+
+    def _g(self, buf, f):
+        w = 2.0 * 3.141592653589793 * f / SR
+        c = 2.0 * __import__("math").cos(w)
+        s1 = s2 = 0.0
+        for x in buf:
+            s0 = x + c * s1 - s2
+            s2 = s1
+            s1 = s0
+        return (s1 * s1 + s2 * s2 - c * s1 * s2) / len(buf)
+
+    def feed(self, pcm):
+        """喂一帧（20ms），认出来就返回那个键。"""
+        n = len(pcm) // 2
+        if n < 80:
+            return None
+        import struct as _st
+        buf = _st.unpack("<%dh" % n, pcm[:n * 2])
+        rms = (sum(x * x for x in buf) / n) ** 0.5
+        if rms < 1200:                     # 真机按键 rms 在两万上下，说话一千多
+
+            self.run = 0
+            return None
+        if self.lo_fs is None:
+            self.lo_fs = sorted({p[0] for p in self.PAIRS})
+            self.hi_fs = sorted({p[1] for p in self.PAIRS})
+        e = {}
+        for f in self.lo_fs + self.hi_fs:
+            e[f] = self._g(buf, f)
+        tot = sum(e.values()) or 1e-9
+        lo = max(self.lo_fs, key=lambda f: e[f])
+        hi = max(self.hi_fs, key=lambda f: e[f])
+        rl, rh = e[lo] / tot, e[hi] / tot
+        # 真机量出来的样子：697/1209 时低音 0.32、高音 0.62——低音的能量会漏到谐波上，
+        # 所以低音门槛放宽到 0.25，再要求这两个音合起来占掉大半能量，别的频率没有戏。
+        if rl < 0.25 or rh < 0.42 or (e[lo] + e[hi]) / tot < 0.55:
+            # 差一点点的那些也报一句，好知道到底是没声音、还是频率不对
+            if rl > 0.18 and rh > 0.18 and not getattr(self, "quiet", 0):
+                import time as _t
+                _now = _t.time()
+                if _now - getattr(self, "last_dbg", 0) > 1.0:
+                    self.last_dbg = _now
+                    log("按键候选：%d/%d rms=%d r=%.2f/%.2f"
+                        % (lo, hi, int(rms), rl, rh))
+            self.run = 0
+            return None
+        k = None
+        for a, b, d in self.PAIRS:
+            if a == lo and b == hi:
+                k = d
+                break
+        if k is None:
+            self.run = 0
+            return None
+        if k == self.held:                 # 还按着，别重复报
+            self.run = 0
+            return None
+        self.run += 1
+        if self.run == 3:
+            self.held = k
+            return k
+        return None
+
+    def release(self):
+        self.held = None
+
+
 class Talker(threading.Thread):
     """一句一轮的对话线程：VAD 切句 -> 识别 -> 回复 -> 合成 -> 播放。"""
 
@@ -3099,6 +3212,8 @@ class Talker(threading.Thread):
         self.greet = greet
         self.engine = engine
         self.dtmf = queue.Queue()
+        # 这一通允许按哪些键：呼出时由调用方给，谁给的谁收事件
+        self.on_key = None
         # 切成一句就丢这里，识别放到别的线程做。
         # 采集循环一堵，用户说完这半句、接着说下半句，下半句就全丢了。
         self.jobs = queue.Queue(maxsize=2)
@@ -3290,6 +3405,12 @@ class Talker(threading.Thread):
             try:
                 while not self.dtmf.empty():
                     d = self.dtmf.get_nowait()
+                    if self.on_key is not None:
+                        try:
+                            if self.on_key(d):
+                                continue
+                        except Exception as e:
+                            log("按键处理出错：", e)
                     if self.engine is not None:
                         r = self.engine.handle_dtmf(d)
                         if r:
@@ -3307,6 +3428,18 @@ class Talker(threading.Thread):
             if not chunk:
                 time.sleep(0.01)
                 continue
+            # 带内按键：认出来就当一次按键，和 RFC2833 那条路并到同一个队列
+            try:
+                if not hasattr(self, "keys"):
+                    self.keys = DTMFDetect()
+                k = self.keys.feed(chunk)
+                if k:
+                    log("按键（带内）：", k)
+                    self.dtmf.put(k)
+                if pcm_rms(chunk) < 200 and getattr(self.keys, "held", None):
+                    self.keys.release()
+            except Exception as e:
+                log("按键检测出错：", e)
             buf += chunk
             level = pcm_rms(chunk)
             # 播报期间自己的声音会从对方扬声器跑回来（免提尤其明显），
@@ -3554,7 +3687,7 @@ def _density_verdict(to, text, n):
 
 class BotCall(pj.Call):
     def __init__(self, acc, call_id=pj.PJSUA_INVALID_ID, outbound_text=None, job_id=None,
-                 brief=None):
+                 brief=None, keys=None, callback=None):
         pj.Call.__init__(self, acc, call_id)
         self.talker = None
         self.engine = None
@@ -3566,6 +3699,10 @@ class BotCall(pj.Call):
         self._media_ready = False
         self._greeted = False
         self.created_at = time.time()
+        self.keys_spec = keys or {}   # {"0": {"event": "unsub", "tag": "...", "say": "..."}}
+        self.key_cb = callback or ""  # 按了之后 POST 给谁
+        if self.keys_spec:
+            log("这通收按键：%s%s" % (list(self.keys_spec), "（有回传地址）" if self.key_cb else ""))
         self.new_tasks = []          # 这通电话里新起的待办，挂机后要发回执
         self.port = MediaPort()
 
@@ -3588,6 +3725,45 @@ class BotCall(pj.Call):
                     log("任务已落待办：%s" % t.get("id"))
             except Exception as e:
                 log("落待办失败：", e)
+
+    def _on_key(self, digit):
+        """这一通允许的键，按了就算数：记事件、回传调用方、照说的那句播出来。"""
+        spec = (self.keys_spec or {}).get(str(digit))
+        if not spec:
+            return False
+        _peer = identity.digits_of(self.peer) or str(self.peer or "")
+        ev = {"at": store.now_str(), "digit": str(digit), "peer": _peer,
+              "job": str(self.job_id or ""), "event": str(spec.get("event") or ""),
+              "tag": str(spec.get("tag") or ""), "spec": spec}
+        try:
+            store.append_jsonl("keyevents.jsonl", ev)
+        except Exception as e:
+            log("按键留痕失败：", e)
+        log("按键 %s -> %s" % (digit, json.dumps(spec, ensure_ascii=False)[:120]))
+        report("key_pressed", ev)
+        if self.key_cb:
+            threading.Thread(target=_post_json, args=(self.key_cb, ev),
+                             daemon=True).start()
+        say = str(spec.get("say") or "")
+        if say and self.talker:
+            self.talker.say(say)
+        if spec.get("hangup") and self.talker:
+            # 不能马上挂：那句话还没播完，对方一个字都听不见就掉线了（真机踩到）
+            threading.Thread(target=self._hangup_after_say, daemon=True).start()
+        return True
+
+    def _hangup_after_say(self):
+        t = self.talker
+        try:
+            for _ in range(200):          # 最多等 10 秒
+                if not t or not t.alive or t.port.tx_len() <= FRAME:
+                    break
+                time.sleep(0.05)
+            time.sleep(0.35)
+        except Exception:
+            pass
+        if t:
+            t.hangup_requested = True
 
     def _agent_task(self, body, due=None, to=None):
         """脑子决定记一件事：落待办，挂机后照发回执。
@@ -4001,6 +4177,8 @@ class BotCall(pj.Call):
         self.talker = Talker(self.port, greet=(self.outbound_text or "auto"),
                              engine=self.engine)
         self.talker.call = self
+        if self.keys_spec:
+            self.talker.on_key = self._on_key
         self.talker.peer = self.peer
         self.talker.outbound_text = self.outbound_text or ""
         try:
@@ -4096,19 +4274,20 @@ class BotAccount(pj.Account):
         # 视觉模型是可插拔的：data/vision_cfg.json 里 url/model 填了才启用。
         # 没配就走下面那句老实话——看不了就看不了，绝不假装看过。
         if vision.available():
-            d = vision.describe(p)
-            tidy = getattr(vc, "clean_for_speech", None)
-            if d and tidy:
-                d = tidy(d)
+            d = vision.describe(
+                p, question=("把这张图里的内容如实说清楚：里面有什么、写了什么字、是什么东西。"
+                             "看不清的地方就说看不清，不要猜。"), max_tokens=500)
             if d:
                 log("看图：", d[:60])
                 pid, _why = identity.resolve(num)
                 if pid:
-                    identity.add_entry(pid, "event", "image", d[:200],
+                    identity.add_entry(pid, "event", "image", d[:300],
                                        source="rcs:%s" % num)
-                tell("看了一眼：%s" % d[:160])
+                # 看没看见由模型说，看到之后怎么办也交给同一个脑子：
+                # 它可以直接回一句、可以记账、可以回电话，不写死。
+                self._sms_answer(num, "（他发来一张图片，我看到的：%s）" % d, "text/plain")
                 return
-            tell("图收到了，可我这会儿没看出名堂，您用一句话说说图里是什么？")
+            tell("图收到了，可我没看清。您用一句话说说图里是什么？")
             return
         tell("图我收到了。看图这本事还没接上，您先说一句图里是什么，我照着办。")
 
@@ -4395,7 +4574,7 @@ class Bot:
             except Exception as e:
                 log("待办自净出错：", e)
             try:
-                self._rec_groom()
+                rec_groom()
             except Exception as e:
                 log("录音自净出错：", e)
             if res.get("demote") or res.get("discard"):
@@ -4428,9 +4607,11 @@ class Bot:
         except Exception:
             pass
         while True:
-            to, text, job_id = self.jobs.get()
+            _item = self.jobs.get()
+            to, text, job_id = _item[:3]
+            keys, callback = (_item[3], _item[4]) if len(_item) > 3 else (None, "")
             try:
-                self._call_out(to, text, job_id)
+                self._call_out(to, text, job_id, keys, callback)
             except Exception as e:
                 log("外呼失败：", e)
                 try:
@@ -4438,7 +4619,7 @@ class Bot:
                 except Exception:
                     pass
 
-    def call_out(self, to, text, priority="normal", job_id=None):
+    def call_out(self, to, text, priority="normal", job_id=None, keys=None, callback=None):
         # 拨之前先看能不能打：免打扰、日上限。不能打就排队，不硬打。
         num = identity.digits_of(to)
         _ = priority
@@ -4446,7 +4627,8 @@ class Bot:
         # 免打扰是对人定的规矩，别套在自己人身上（用户 2026-12-04 明确指出）。
         if str(num) in _robot_exts():
             log("机器人互打 %s，不看免打扰" % to)
-            self.jobs.put((to, text, job_id))
+            log("外呼参数：%s keys=%s cb=%s" % (to, list((keys or {}).keys()) or "无", bool(callback)))
+            self.jobs.put((to, text, job_id, keys, callback))
             return {"queued": False}
         pid, _why = identity.resolve(num)
         if pid:
@@ -4469,10 +4651,11 @@ class Bot:
                     log("这通先不打：一小时第 %d 通，我自己觉得该等等" % (n + 1))
                     return {"queued": True, "reason": "这一小时打得有点密，我等一会儿再打"}
             policy.bump_attempts(pid)
-        self.jobs.put((to, text, job_id))
+        log("外呼参数：%s keys=%s cb=%s" % (to, list((keys or {}).keys()) or "无", bool(callback)))
+        self.jobs.put((to, text, job_id, keys, callback))
         return {"queued": False}
 
-    def _call_out(self, to, text, job_id=None):
+    def _call_out(self, to, text, job_id=None, keys=None, callback=None):
         prm = pj.CallOpParam(True)
         prm.opt.audioCount = 1
         prm.opt.videoCount = 0
@@ -4496,7 +4679,8 @@ class Bot:
                 jobstore.mark_spoken(job_id, text)
         except Exception as e:
             log("记播报原文失败：", e)
-        call = BotCall(_acc, outbound_text=text, job_id=job_id, brief=_b)
+        call = BotCall(_acc, outbound_text=text, job_id=job_id, brief=_b,
+                       keys=keys, callback=callback)
         self.calls[id(call)] = call
         log("外呼 %s，播报：%s" % (to, text))
         call.makeCall(_target_uri(to), prm)
@@ -4582,6 +4766,19 @@ def _file_url_ok(url):
             pass
         return False, "http 只许内网地址；对外的请用 https"
     return False, "只收 http/https"
+
+
+def _post_json(url, obj, timeout=6):
+    """把一条事件甩给调用方。失败只记日志：按键这件事本身已经落账了。"""
+    try:
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(url, data=data, method="POST")
+        req.add_header("Content-Type", "application/json; charset=utf-8")
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            body = r.read(200)
+        log("按键事件已回传 %s -> %s %s" % (url, r.status, body[:80]))
+    except Exception as e:
+        log("按键事件回传失败 %s：%s" % (url, e))
 
 
 def _until_left(until):
@@ -5161,6 +5358,11 @@ def _task_watch_loop():
 
 BOT = Bot()
 
+
+def rec_groom(dry=False):
+    """录音自净在 HTTP 处理器里写着，自省循环也要用：借它的手，别复制一份。"""
+    return Handler._rec_groom(None, dry=dry)
+
 _http_threads = set()
 
 
@@ -5559,6 +5761,14 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.startswith("/openapi.json"):
             self._send(200, json.dumps(d_apidoc.openapi(), ensure_ascii=False),
                        "application/json; charset=utf-8")
+        elif self.path.startswith("/keyevents"):
+            # 调用方自己来取：按了什么、哪一通、哪一类
+            try:
+                n = int((self.path.split("limit=", 1)[1].split("&")[0])
+                        if "limit=" in self.path else "20")
+            except Exception:
+                n = 20
+            self._ok({"events": store.read_jsonl("keyevents.jsonl", limit=max(1, min(n, 200)))})
         elif self.path.startswith("/groom"):
             self._groom()
         elif self.path.startswith("/hooks"):
@@ -5591,7 +5801,8 @@ class Handler(BaseHTTPRequestHandler):
             r = d_cap.report(
                 lambda m, sp: llm_tools(m, sp, tools=tools), tools, log)
             out = {"tool_mode": TOOL_MODE, "model": LLM_MODEL,
-                   "tools": d_toolbox.names()}
+                   "tools": d_toolbox.names(),
+                   "vision": bool(vision.available())}
             out.update(r)
             self._send(200, json.dumps(out, ensure_ascii=False),
                        "application/json; charset=utf-8")
@@ -5918,8 +6129,16 @@ class Handler(BaseHTTPRequestHandler):
             if not to or not text:
                 self._send(400, "需要 to 和 text")
                 return
+            _keys = d.get("keys") if isinstance(d.get("keys"), dict) else None
+            _cb = str(d.get("callback") or "").strip()
+            if _cb:
+                ok, why = _file_url_ok(_cb)
+                if not ok:
+                    self._send(422, "callback 地址不收：%s" % why)
+                    return
             try:
-                r = BOT.call_out(to, text, str(d.get("priority", "normal")))
+                r = BOT.call_out(to, text, str(d.get("priority", "normal")),
+                                 keys=_keys, callback=_cb)
                 self._send(200, json.dumps(r or {"queued": False}, ensure_ascii=False),
                            "application/json; charset=utf-8")
             except Exception as e:

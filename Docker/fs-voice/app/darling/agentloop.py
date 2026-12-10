@@ -13,6 +13,7 @@
 3. 模型整轮给不出合法动作，返回 None，让老路接手，至少不会把电话哑掉。
 """
 import json
+import time
 import re
 
 from . import toolbox, toolmind
@@ -67,6 +68,9 @@ RULES = """硬规矩：
 - 你已经把要交代的说完了，对方也答应了，就输出 hangup，别接着让对面给你派活。
 - 电话是你打出去的：对方说的话是在回你，不要照他的话再记一条待办。
 - 他说"取消""别提醒了""不用了""这事不办了"：先用 tasks_list 看清是哪一条，再用 task_cancel
+- 他说要记一条提醒、你又拿不准有没有听错（时间、事由、给谁）：先把你要记的原话念一遍，
+  再调 ask_keys（tool 填 task_add，args 填你准备记的那些），让他按 1 确认、按 2 改、按 0 不记。
+  他按了 1 系统会真去记，你别再重复记一遍；按 2 就听他说哪儿改。
   带上编号；账上对不上就问一句是哪件。不许嘴上说"取消了"、账上还挂着没办。
 - 取消前先核对：编号那条的事由得跟他说的事对得上（他说"聚会"，账上只有"收袜子"，
   那就是对不上，照实说"账上没有这件"，绝不许把别的事取消掉凑数）。
@@ -103,6 +107,9 @@ class PhoneAgent:
         self.ask = ask                       # ask(messages, system) -> text|None
         self.ask_tools = ask_tools           # 原生工具调用；None 就走老路
         self.tool_ctx = tool_ctx or {}
+        self.tool_ctx.setdefault("engine", self)
+        # 挂着的"请按键"：按 1 就去办，按 2 改，按 0 不记
+        self.keys_wait = None
         self.run_skill = run_skill           # run_skill(name, arg, question) -> str
         self.save_task = save_task           # save_task(text, due) -> dict
         self.save_callback = save_callback or save_task
@@ -190,6 +197,40 @@ class PhoneAgent:
             return None
         return text
 
+    def ask_keys(self, say, tool, args, ctx=None, ok_say="", mod_say="", no_say=""):
+        """挂一次"请按键"：等他说完这句、按下键，再真去办。"""
+        self.keys_wait = {"at": time.time(), "say": say, "tool": tool,
+                          "args": args or {}, "ctx": ctx or self.tool_ctx,
+                          "ok_say": ok_say, "mod_say": mod_say, "no_say": no_say}
+        return True
+
+    def handle_dtmf(self, digit):
+        """他按了键。按 1 才真办，按 2 转回对话，按 0 丢掉。"""
+        w = getattr(self, "keys_wait", None)
+        if not w:
+            return ""
+        if time.time() - float(w.get("at") or 0) > 120:
+            self.keys_wait = None
+            return ""
+        d = str(digit)
+        if d == "1":
+            self.keys_wait = None
+            try:
+                r = toolbox.run(w.get("tool"), w.get("args") or {}, w.get("ctx") or {})
+            except Exception as e:
+                r = "没办成：%s" % e
+            self.log("按键确认，去办 %s -> %s" % (w.get("tool"), str(r)[:60]))
+            if str(r).startswith("没办成") or str(r).startswith("没有这个工具"):
+                return "这条没记上，您再说一遍？"
+            return w.get("ok_say") or "记好了。"
+        if d == "2":
+            self.keys_wait = None
+            return w.get("mod_say") or "好，哪儿要改？您说。"
+        if d == "0":
+            self.keys_wait = None
+            return w.get("no_say") or "好，这条不记了。"
+        return ""
+
     def handle(self, text):
         text = (text or "").strip()
         if not text:
@@ -209,10 +250,22 @@ class PhoneAgent:
             self.tool_ctx["_cancelled"] = False
         except Exception:
             pass
+        blank = 0
         for _ in range(self.MAX_TOOL + 1):
             out = self._think()
             if not out:
-                return None                 # 模型这次没话说：交给老路
+                # 真机上：模型这一轮吐了协议残渣或者干脆空着，老代码 return None，
+                # 外面就替它念了「这个我查了，没找到可靠的说法，就不瞎猜了」——
+                # 用户听成「不下菜了」。先催一次，别急着把话交给兜底。
+                blank += 1
+                if blank >= 2:
+                    self.log("脑子：连着两轮没话，给一句人话收着")
+                    return "刚才这句我没接住，您再说一遍？"
+                self.log("脑子：这轮脑子里空了一下，催它一句")
+                self.history.append({"role": "user", "content":
+                                     "【纠错】你上一轮什么有效的都没给。要么调工具把事办了，要么直接回他一句人话。"
+                                     "他说的是：" + text[:40]})
+                continue
             act = self.parse(out)
             self.history.append({"role": "assistant", "content": out})
             a = act.get("act") or "say"

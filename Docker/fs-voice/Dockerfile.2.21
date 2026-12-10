@@ -1,0 +1,24 @@
+# fs-voice 2.21 —— 2.14 底座 + 行为参数集中到 data/tune.json
+#
+# 相对 2.20：
+#   * 新增 app/behave.py：23 个行为参数（免打扰、通话硬上限、静默挂断、录音保留、
+#     收发去重、记忆条数、工具轮数、互打、自学节奏、agent 模式）集中一处。
+#     优先级 环境变量 > data/tune.json > 代码默认。
+#   * VOICE_AGENT_LOOP 不再靠 VOICE_NAME 猜；改名不会静默退回老协议。
+#   * 以前散在代码里的 90 秒/20 秒去重、86400 秒录音护栏、history[-10:]、MAX_TOOL=2
+#     都改成读 tune.json。
+#   * 新增 GET/POST /tune；/model 里带 tune 段（值 + 来源：env / tune.json / 默认）。
+#   * 名字重复的变量归一：VOICE_BOT_EXTS 并入 VOICE_ROBOT_EXTS（旧名继续认）、
+#     VOICE_DATA 并入 VOICE_DATA_DIR、VOICE_PORT 认 HTTP_PORT。
+#
+FROM repo.local.com/fs-voice:2.14
+COPY app/ /opt/voice/app/
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+LABEL org.opencontainers.image.version=$BUILD_ID \
+      org.opencontainers.image.revision=$BUILD_COMMIT \
+      org.opencontainers.image.created=$BUILD_TIME
+RUN printf '{"name":"fs-voice","version":"%s","commit":"%s","built":"%s"}\n' \
+      "$BUILD_ID" "$BUILD_COMMIT" "$BUILD_TIME" > /etc/voice-build.json \
+ && rm -f /opt/voice/app/darling/*.bak.* /opt/voice/app/*.bak.*

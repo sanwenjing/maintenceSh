@@ -63,7 +63,9 @@ def host_ok(host, hosts=None):
             return True
     return False
 
-TIMEOUT = float(os.environ.get("VOICE_CODE_TIMEOUT", "8"))
+import behave
+
+TIMEOUT = float(behave.get("code_timeout_sec"))
 MAX_OUT = 500
 
 # 会先停下来念一遍的动作：不可逆、影响系统、写满磁盘

@@ -1,0 +1,18 @@
+﻿# fs-voice 2.18 —— 2.14 底座 + 2026-12-10 一天的改动（含当天两次真机修正）
+#
+# 相对 2.17：
+#   * rcs.save：data/inbox 不存在就自己建（原来是直接返回空路径，收图必念"没看清"）
+#   * 启动时把 data 下的 inbox/rec/img/jobs/skills 等子目录建齐
+#   * Linphone 重发的同一条消息，90 秒内只处理一次
+#
+FROM repo.local.com/fs-voice:2.14
+COPY app/ /opt/voice/app/
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+LABEL org.opencontainers.image.version=$BUILD_ID \
+      org.opencontainers.image.revision=$BUILD_COMMIT \
+      org.opencontainers.image.created=$BUILD_TIME
+RUN printf '{"name":"fs-voice","version":"%s","commit":"%s","built":"%s"}\n' \
+      "$BUILD_ID" "$BUILD_COMMIT" "$BUILD_TIME" > /etc/voice-build.json \
+ && rm -f /opt/voice/app/darling/*.bak.* /opt/voice/app/*.bak.*

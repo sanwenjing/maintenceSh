@@ -10,7 +10,7 @@
 
 services:
   fs-voice:
-    image: repo.local.com/fs-voice:2.17
+    image: repo.local.com/fs-voice:2.18
     container_name: fs-voice
     restart: unless-stopped
     network_mode: host

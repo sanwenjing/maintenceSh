@@ -70,5 +70,7 @@ services:
       VOICE_TTS_VOICE: ${VOICE_TTS_VOICE:-}
       VOICE_TTS_TIMEOUT: ${VOICE_TTS_TIMEOUT:-8}
 
+      # agent 模式：模型在前、代码只当执行器。以前是"名字叫小丽/小明就开"，改名字会静默退回老协议。
+      VOICE_AGENT_LOOP: ${VOICE_AGENT_LOOP:-1}
       # 原生工具调用：1 开，0 回老协议
       VOICE_TOOL_MODE: ${VOICE_TOOL_MODE:-1}

@@ -25,7 +25,8 @@ import onnxruntime as ort
 MODEL = os.environ.get("FPBX_TTS_MODEL", "/opt/voice/models/piper-zh.onnx")
 WHISPER = "/opt/voice/bin/whisper-cli"
 WHISPER_MODEL = "/opt/voice/models/ggml-tiny-q5_1.bin"
-PORT = int(os.environ.get("VOICE_PORT", "18090"))
+# 老入口：原来读 VOICE_PORT，跟 HTTP_PORT 是两个名字一回事，现在统一认 HTTP_PORT。
+PORT = int(os.environ.get("HTTP_PORT") or os.environ.get("VOICE_PORT") or "18090")
 TMP = os.environ.get("VOICE_TMP", "/opt/voice/tmp")
 
 _cfg = json.load(open(MODEL + ".json"))

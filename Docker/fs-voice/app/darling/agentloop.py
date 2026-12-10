@@ -16,6 +16,8 @@ import json
 import time
 import re
 
+import behave
+
 from . import toolbox, toolmind
 
 FABRICATE = re.compile(r"查(到|完|好了|出来)|在(路上|途中|转运)|已经(到|送|发)|中转站|派送|显示")
@@ -95,7 +97,7 @@ RULES = """硬规矩：
 
 
 class PhoneAgent:
-    MAX_TOOL = 2          # 一轮里最多查两次，再多就是它在原地打转
+    MAX_TOOL = 2          # 默认值；真正的上限在 __init__ 里按 behave 覆盖
 
     def __init__(self, voice, brief_text, ask, run_skill, save_task,
                  save_callback=None, save_fact=None, skill_names="", log=None,
@@ -111,6 +113,10 @@ class PhoneAgent:
         # 挂着的"请按键"：按 1 就去办，按 2 改，按 0 不记
         self.keys_wait = None
         self.run_skill = run_skill           # run_skill(name, arg, question) -> str
+        try:                                 # 一轮里最多查几次工具，见 data/tune.json
+            self.MAX_TOOL = max(0, int(behave.get("max_tool_rounds")))
+        except Exception:
+            pass
         self.save_task = save_task           # save_task(text, due) -> dict
         self.save_callback = save_callback or save_task
         self.save_fact = save_fact
@@ -159,7 +165,8 @@ class PhoneAgent:
         return "\n\n".join(L)
 
     def messages(self):
-        return self.history[-10:]
+        n = max(2, int(behave.get("history_len")))
+        return self.history[-n:]
 
     # ---------- 一轮 ----------
 

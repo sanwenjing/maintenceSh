@@ -32,7 +32,7 @@ def _path():
     try:
         return store.path(FILE)
     except Exception:
-        return os.path.join(os.environ.get("VOICE_DATA", "/opt/voice/data"), FILE)
+        return os.path.join((os.environ.get("VOICE_DATA_DIR") or "/opt/voice/data"), FILE)
 
 
 def _chain(text):

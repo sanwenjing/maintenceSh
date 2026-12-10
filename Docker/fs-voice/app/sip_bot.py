@@ -41,6 +41,7 @@ import rcs
 import vision
 import zh
 import voice_core as vc
+import behave
 
 # 语音转写等确认：号码 -> 转出来的话
 _SMS_PENDING = {}
@@ -532,7 +533,8 @@ TASK_HINT = re.compile(r"帮我|帮个|记一?下|记下|记住|记录|提醒|�
 
 # ---------------- 到点兑现：时间、通道、免打扰 ----------------
 
-QUIET_HOURS = (os.environ.get("VOICE_QUIET_HOURS", "22:00-08:00,12:00-14:00") or "").strip()
+# 免打扰时段放在 data/tune.json（键 quiet_hours），这里只是老名字的兼容壳。
+QUIET_HOURS = (behave.get("quiet_hours") or "").strip()
 
 # 容器里 TZ 没真正生效，date 仍是 UTC；对外说的时间一律按北京时间，别用容器本地时间
 CST = datetime.timezone(datetime.timedelta(hours=8))
@@ -718,7 +720,7 @@ def _hhmm(s):
 
 def _quiet_ranges():
     out = []
-    for seg in (QUIET_HOURS or "").split(","):
+    for seg in (behave.get("quiet_hours") or "").split(","):
         seg = seg.strip()
         if "-" not in seg:
             continue
@@ -1085,9 +1087,10 @@ def _ground(reply, brief):
 
 # 换脑子的开关：开了就由模型每轮自己决定说什么、办什么；不开还是老路。
 # 先只在小丽（fs-voice）上开，听完效果再给小明。
-AGENT_LOOP = (os.environ.get("VOICE_AGENT_LOOP", "") == "1"
-              or (os.environ.get("VOICE_AGENT_LOOP", "") != "0"
-                  and VOICE_NAME in ("小丽", "小明")))
+# 开不开 agent 模式只看显式配置。以前是"VOICE_NAME 是小丽/小明就开"，
+# 改个名字整个脑子会静默退回老协议——那是最难查的一类故障。
+# 优先级：环境变量 > data/tune.json 的 agent_loop > 默认开。
+AGENT_LOOP = bool(behave.get("agent_loop"))
 
 
 def llm_chat(messages, system, timeout=8, max_tokens=200):
@@ -1257,8 +1260,10 @@ SMS_RATE_WINDOW = 60
 SMS_RATE_MAX = 6         # 一分钟最多答 6 条，防连发把模型打满
 
 # 机器人自己的分机：它们之间互发只留痕、不自动回，否则两边会互相回成一串。
+# 机器人自己的分机：VOICE_ROBOT_EXTS 为准，老的 VOICE_BOT_EXTS 继续认（两个名字以前是重复的）。
 BOT_EXTS = set(x.strip() for x in
-               os.environ.get("VOICE_BOT_EXTS", "1004,1005").split(",") if x.strip())
+               (os.environ.get("VOICE_ROBOT_EXTS")
+                or os.environ.get("VOICE_BOT_EXTS", "1004,1005")).split(",") if x.strip())
 
 # 短信记录落 SQLite，一个实例一个库；老的 jsonl 在启动时自动搬进来
 SMS_DB = store_path("sms.db")
@@ -2046,7 +2051,7 @@ def _register_tools():
 
 def kg_agent(num, brief_dict=None, channel="call"):
     """造一个脑子。电话、短信共用一套，别再各写一套规则。"""
-    if os.environ.get("VOICE_RELOAD_AGENT", "1") == "1":
+    if behave.get("reload_agent"):
         _fresh_skills()
     b = brief_dict if brief_dict is not None else build_brief(num, incoming=True)
     if TOOL_MODE:
@@ -2111,7 +2116,7 @@ def sms_agent_answer(num, body):
         return None
     try:
         ag = kg_agent(num, channel="sms")
-        for r in (memory.recent(MEM_DB, peer=num, limit=8) or []):
+        for r in (memory.recent(MEM_DB, peer=num, limit=int(behave.get("memory_recent"))) or []):
             # 电话里的对话不能当短信的上下文：上一通结尾的"那我先挂了"会把脑子带沟里，
             # 真机回过一句"好的，明白。那我现在挂断。"——它以为还在打电话。
             if str(r.get("channel") or "") == "call":
@@ -3442,7 +3447,7 @@ class Talker(threading.Thread):
         started = False
         threading.Thread(target=self._hold_loop, daemon=True).start()
         threading.Thread(target=self._work, daemon=True).start()
-        peer_fuse = float(os.environ.get("VOICE_PEER_MAX_SEC", "300"))
+        peer_fuse = float(behave.get("peer_max_sec"))
         t_conn = time.time()
         while self.alive:
             # 两个机器人客气起来能一直聊：只给一根时间保险丝，不是规矩，是防跑飞
@@ -3619,7 +3624,7 @@ class Talker(threading.Thread):
                 return
             # 互打是验线，不是陪聊：来回够数就自己收线
             self.bot_turns = getattr(self, "bot_turns", 0) + 1
-            cap = int(os.environ.get("VOICE_PEER_MAX_TURNS", "3"))
+            cap = int(behave.get("peer_max_turns"))
             log("机器人互答第 %d 轮（上限 %d）" % (self.bot_turns, cap))
             if self.bot_turns > cap:
                 self.say("好，这边都清楚了，先挂了啊。")
@@ -4369,7 +4374,7 @@ class BotAccount(pj.Account):
             # 真机上出过"两条一模一样"，先把重复挡在这一层。
             key = (str(num), str(reply)[:200])
             now = time.time()
-            if _SMS_OUT_SEEN.get(key, 0) > now - 20:
+            if _SMS_OUT_SEEN.get(key, 0) > now - float(behave.get("send_dedupe_sec")):
                 log("同一条刚要发过，不再重发：", str(reply)[:20])
                 return
             _SMS_OUT_SEEN[key] = now
@@ -4392,7 +4397,7 @@ class BotAccount(pj.Account):
             try:
                 _k = (num, hash(body[:400]))
                 _now = time.time()
-                if _now - _SMS_SEEN.get(_k, 0) < 90:
+                if _now - _SMS_SEEN.get(_k, 0) < float(behave.get("sms_dedupe_sec")):
                     log("重复消息，忽略：", num)
                     return
                 _SMS_SEEN[_k] = _now
@@ -4573,7 +4578,7 @@ class Bot:
         # 一通电话两本账。这个账号只拿来互相打，不注册、不走公网。
         self.peer_acc = None
         try:
-            if str(os.environ.get("VOICE_PEER_LOCAL", "1")).lower() not in ("0", "off", "false", ""):
+            if bool(behave.get("peer_local")):
                 _local = "127.0.0.1:%s" % os.environ.get("SIP_PORT", "5070")
                 acfg2 = pj.AccountConfig()
                 acfg2.idUri = "sip:%s@%s" % (EXT, _local)
@@ -4769,13 +4774,13 @@ class Bot:
         call.makeCall(_target_uri(to), prm)
         # 播完之后留一段时间给对方说话（对方可能要交代事情），
         # 连续 HANGUP_SILENCE 秒完全没声音才挂断，避免"念完就掐线"
-        HANGUP_SILENCE = float(os.environ.get("SIP_HANGUP_SILENCE", "10"))
+        HANGUP_SILENCE = float(behave.get("hangup_silence_sec"))
 
         def watch():
             t0 = time.time()
             # 对方挂断的 BYE 可能根本收不到：NAT 换过公网地址时，PBX 还往旧地址发。
             # 信令断了媒体必停，所以按"多久没收到 RTP 包"兜底，别等到 180 秒上限。
-            RTP_SILENCE = float(os.environ.get("SIP_RTP_TIMEOUT", "20"))
+            RTP_SILENCE = float(behave.get("rtp_timeout_sec"))
             while time.time() - t0 < 180:
                 if call.talker and getattr(call.talker, "hangup_requested", False):
                     log("按对话结束主动挂断")
@@ -5010,7 +5015,7 @@ def _after_unreachable(to, reason, text, job_id, seconds=0):
 # 每轮自己扫一遍：有现成结果的直接播，有技能的就地查，都没有的标 needs_agent 留给主 Agent。
 # 不重写限流：一律打自己的 /notify，免打扰和频率全按那儿算。
 
-TASK_TICK = float(os.environ.get("TASK_TICK", "60"))
+TASK_TICK = float(behave.get("task_tick_sec"))
 _task_seen = set()
 
 
@@ -5159,7 +5164,7 @@ CONFIRM_DB = store_path("confirm.jsonl")
 
 
 def _confirm_on():
-    return str(os.environ.get("VOICE_CONFIRM_SMS", "1")).lower() not in ("0", "off", "false", "")
+    return bool(behave.get("confirm_sms"))
 
 
 def _open_confirms(call):
@@ -5375,8 +5380,8 @@ def _self_learn_loop():
     为什么放在线程里而不是电话里：学一个要 20–60 秒，电话里等不起；
     而"最近老有人问我什么、我不会"这件事，只有攒着看才看得出来。
     """
-    time.sleep(float(os.environ.get("VOICE_LEARN_DELAY", "300")))
-    gap = float(os.environ.get("VOICE_LEARN_GAP", "1200"))
+    time.sleep(float(behave.get("learn_delay_sec")))
+    gap = float(behave.get("learn_gap_sec"))
     while True:
         try:
             r = learn.auto(max_new=1, min_count=3)
@@ -5413,7 +5418,7 @@ def _task_watch_loop():
                 # 通话对象就一直挂在 BOT.calls 上，/status 永远 busy、也拨不出去。
                 # 按创建时间兜底：超 CAP 秒还没收尾，强制挂断并清位。
                 try:
-                    CAP = float(os.environ.get("SIP_CALL_HARD_MAX", "900"))
+                    CAP = float(behave.get("call_hard_max_sec"))
                     age = time.time() - getattr(c, "created_at", time.time())
                     if age > CAP:
                         log("通话 %0.0f 秒未收尾，强制收线清位" % age)
@@ -5506,7 +5511,7 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     continue
                 all_mb += st.st_size / 1048576.0
-                if st.st_mtime > now - 86400:
+                if st.st_mtime > now - float(behave.get("rec_keep_hours")) * 3600:
                     continue
                 day = time.strftime("%Y-%m-%d", time.localtime(st.st_mtime))
                 g = days.setdefault(day, {"day": day, "n": 0, "mb": 0.0, "peers": [],
@@ -5875,6 +5880,12 @@ class Handler(BaseHTTPRequestHandler):
                 "queue_max": 3,
                 "last_call_at": int(BOT.last_call_at or 0),
             }, ensure_ascii=False), "application/json; charset=utf-8")
+        elif self.path.startswith("/tune"):
+            if not self._key_ok():
+                self._err(401, "invalid_key", "凭据无效")
+                return
+            self._send(200, json.dumps(behave.report(), ensure_ascii=False),
+                       "application/json; charset=utf-8")
         elif self.path.startswith("/model"):
             if not self._key_ok():
                 self._err(401, "invalid_key", "凭据无效")
@@ -5887,7 +5898,8 @@ class Handler(BaseHTTPRequestHandler):
             out = {"tool_mode": TOOL_MODE, "model": LLM_MODEL,
                    "tools": d_toolbox.names(),
                    "vision": bool(vision.available()),
-                   "asr": sp["asr"], "tts": sp["tts"]}
+                   "asr": sp["asr"], "tts": sp["tts"],
+                   "tune": behave.report()}
             out.update(r)
             self._send(200, json.dumps(out, ensure_ascii=False),
                        "application/json; charset=utf-8")
@@ -6204,6 +6216,33 @@ class Handler(BaseHTTPRequestHandler):
                 return
             jobstore.mark_running(job["job_id"])
             self._ok(jobstore.public(jobstore.get(job["job_id"])), 202)
+        elif self.path.startswith("/tune"):
+            if not self._key_ok():
+                self._err(401, "invalid_key", "凭据无效")
+                return
+            if (self.command or "").upper() == "POST":
+                try:
+                    d = json.loads(raw.decode() or "{}")
+                except Exception as e:
+                    self._send(400, "看不懂的 JSON：%s" % e)
+                    return
+                if not isinstance(d, dict) or not d:
+                    self._send(400, "要一个非空对象，比如 {\"hangup_silence_sec\": 15}")
+                    return
+                try:
+                    behave.set_many(d)
+                except KeyError as e:
+                    self._send(422, str(e).strip("'\""))
+                    return
+                except Exception as e:
+                    self._send(500, "写不进去：%s" % e)
+                    return
+                log("tune 改了：", json.dumps(d, ensure_ascii=False)[:150])
+                self._send(200, json.dumps(behave.report(), ensure_ascii=False),
+                           "application/json; charset=utf-8")
+                return
+            self._send(200, json.dumps(behave.report(), ensure_ascii=False),
+                       "application/json; charset=utf-8")
         elif self.path.startswith("/call"):
             try:
                 d = json.loads(raw.decode())

@@ -122,3 +122,18 @@ POST /tts  /asr                                语音合成/识别
   所以媒体链路没问题，故障只在 ATA 被叫那一侧。
 - whisper 在这台机器上受 CPU 抢占影响，一句话识别从 3 秒到 50 秒不等；已经用 `-t 4 -bs 1` 压过一次，
   真要稳定还得把 voice 搬到独立的机器上。
+
+## 行为参数（data/tune.json）
+
+部署身份和地址在 compose/.env（分机号、密码、语音服务地址、大模型）。
+"这台机器现场该怎么表现"在 `data/tune.json`：免打扰时段 `quiet_hours`、
+通话硬上限 `call_hard_max_sec`、静默挂断 `hangup_silence_sec`、录音保留
+`rec_keep_hours`、收发去重 `sms_dedupe_sec`/`send_dedupe_sec`、记忆条数
+`memory_recent`/`history_len`、工具轮数 `max_tool_rounds`、互打 `peer_*`、
+自学节奏 `learn_*`、agent 模式 `agent_loop` 等，共 23 个键。
+
+优先级：环境变量 > tune.json > 代码默认（behave.DEFAULT）。
+读：`GET /tune`（带 api_key），会同时告诉你每个值来自 env、tune.json 还是默认。
+改：`POST /tune {"hangup_silence_sec":15}`，只收认识的键，不认识返回 422。
+`agent_loop`、`task_tick_sec` 是开机读的，改完要 `POST /reload?force=1`；
+其余下一次调用即生效。`/model` 里的 `tune` 段就是这一份。

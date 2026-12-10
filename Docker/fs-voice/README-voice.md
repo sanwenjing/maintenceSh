@@ -97,6 +97,24 @@ POST /call            {"to":"1001","text":"...","priority":"normal"}    外呼�
 POST /tts  /asr                                语音合成/识别
 ```
 
+
+## 2.17（2026-12-10）：按键、看图、不再掉兜底
+
+- **带内按键**：网关不把 DTMF 转成 RFC2833 时（真机实测 pjsua 的 `onDtmfDigit` 一次都没响过），
+  从音频里自己认双音（`DTMFDetect`）：两路音同时占优、连着 60 毫秒算一个键，松开才能按下一个。
+  真机 1/2/0 全认对；拿真人说话录音做反向测试，零误报。
+- **呼出时可带按键表**：`POST /call {"to","text","keys":{"0":{"event","tag","say","hangup"}},"callback"}`。
+  按下键 → 写 `data/keyevents.jsonl` → POST 回调用方 → 念 `say` 那句 → `hangup` 为真则念完再挂。
+  也可 `GET /keyevents?limit=20` 轮询。
+- **账本里请他按键**：模型拿不准时调 `ask_keys`，念一遍要记的事，按 1 才真去记账、按 2 改、按 0 不记；
+  不按一律不记。
+- **看图**：`vision.py` 默认跟主模型走（`VOICE_LLM_URL/MODEL/KEY`），启动自检一次"收不收图"，
+  收就把图交给同一个脑子回话；`/model` 里能看 `vision: true`。
+- **空回合不再掉兜底**：模型某轮什么有效内容都不给时先催一次，连着两次才说"刚才这句我没接住"，
+  不再冒出"这个我查了，没找到可靠的说法，就不瞎猜了"。
+- 修：`_rec_groom` 过去在自省循环里调的是 HTTP 处理器上的方法，每天都报
+  `'Bot' object has no attribute '_rec_groom'`，等于录音清理从没真跑过。
+
 ## 已知问题
 
 - 被叫是那台 FlyingVoice ATA（1001/1002）时，PBX 在接听瞬间返回 `500 No session set by user`；

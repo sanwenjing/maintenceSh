@@ -1,9 +1,10 @@
+version: "2.4"
+
 services:
   llama-server:
     image: repo.local.com/llamacpp:0.1
     container_name: serv-llama-server
     restart: always
-    network_mode: bridge
 
     ports:
       - "18181:18181"
@@ -11,6 +12,11 @@ services:
     # 模型永远不进镜像，只读挂载
     volumes:
       - /opt/models:/models:ro
+
+    # 注意：31.33 上只有 docker-compose 1.29（v1），不认 deploy.resources.devices，
+    # 所以 GPU 用 runtime: nvidia + NVIDIA_VISIBLE_DEVICES。换成 compose v2 后可改为
+    # deploy.resources.reservations.devices（driver: nvidia, capabilities: [gpu]）。
+    runtime: nvidia
 
     # 参数与线上 systemd 版本逐项对齐（LLAMA_ARG_REASONING 走 environment，见下）
     command:
@@ -41,16 +47,11 @@ services:
 
     environment:
       LLAMA_ARG_REASONING: "off"
+      NVIDIA_VISIBLE_DEVICES: "all"
+      NVIDIA_DRIVER_CAPABILITIES: "compute,utility"
 
     # 显存只剩 ~2.8G 余量的卡，冒烟必须串行；这个 12G 是给 65536 ctx + 视觉留的，
     # 不是照抄原 systemd 的 MemoryMax=8G（那个上限历史峰值就已经顶到了）。
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: ["gpu"]
     mem_limit: 12g
     mem_reservation: 6g
 

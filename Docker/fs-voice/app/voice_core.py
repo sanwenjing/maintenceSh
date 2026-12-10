@@ -76,9 +76,14 @@ def _cn_num(txt):
 
 def _http_tts(text, out_wav, timeout=8.0):
     """远端 MeloTTS（sherpa-onnx 的 OpenAI 兼容接口），给的是 44.1k wav。"""
+    payload = {"input": text, "response_format": "wav"}
+    if TTS_REMOTE_MODEL:
+        payload["model"] = TTS_REMOTE_MODEL
+    if TTS_REMOTE_VOICE:
+        payload["voice"] = TTS_REMOTE_VOICE
     req = urllib.request.Request(
         TTS_URL, method="POST", headers={"Content-Type": "application/json"},
-        data=json.dumps({"input": text, "response_format": "wav"}).encode("utf-8"))
+        data=json.dumps(payload).encode("utf-8"))
     with urllib.request.urlopen(req, timeout=timeout) as r:
         data = r.read()
     if len(data) < 1000:
@@ -106,6 +111,36 @@ ASR_REMOTE_TIMEOUT = float(os.environ.get("VOICE_ASR_REMOTE_TIMEOUT", "5"))
 # 不通就回落本机 piper，模型放 data/models 挂着，不进镜像。
 TTS_URL = os.environ.get("VOICE_TTS_URL", "http://192.168.31.33:9100/v1/audio/speech")
 TTS_TIMEOUT = float(os.environ.get("VOICE_TTS_TIMEOUT", "8"))
+# 远端那两个模型名：默认就是 9100 上现成的，改这里不用动代码。
+# 注意 VOICE_ASR_MODEL 早有主人了（本地 whisper 的模型文件），所以远端另起名。
+ASR_REMOTE_MODEL = os.environ.get("VOICE_ASR_REMOTE_MODEL", "sensevoice-small")
+TTS_REMOTE_MODEL = os.environ.get("VOICE_TTS_MODEL", "")
+TTS_REMOTE_VOICE = os.environ.get("VOICE_TTS_VOICE", "")
+# 最近一次实际走的路：remote 还是 local。降级是静默发生的，得留下痕迹。
+_LAST = {"asr": "", "asr_at": 0.0, "tts": "", "tts_at": 0.0}
+
+
+def status():
+    """现在配的是什么、上次实际走的哪条。给 /model 用。"""
+    return {
+        "asr": {
+            "url": ASR_URL or "（未配，只走本机）",
+            "model": ASR_REMOTE_MODEL,
+            "timeout": ASR_REMOTE_TIMEOUT,
+            "local_ready": bool(_HAS_LOCAL_ASR),
+            "local_model": os.path.basename(WHISPER_MODEL or ""),
+            "last": _LAST["asr"] or "（还没转过）",
+        },
+        "tts": {
+            "url": TTS_URL or "（未配，只走本机）",
+            "model": TTS_REMOTE_MODEL or "（用服务端默认）",
+            "voice": TTS_REMOTE_VOICE or "（用服务端默认）",
+            "timeout": TTS_TIMEOUT,
+            "local_ready": bool(os.path.exists(MODEL) and os.path.exists(MODEL + ".json")),
+            "local_model": os.path.basename(MODEL or ""),
+            "last": _LAST["tts"] or "（还没合成过）",
+        },
+    }
 
 _PIPER = {}
 
@@ -165,6 +200,8 @@ def synthesize(text, rate=8000):
             with open(out, "rb") as f:
                 data = f.read()
             if data:
+                _LAST.update(tts="remote:%s" % (TTS_REMOTE_MODEL or "服务端默认"),
+                             tts_at=time.time())
                 return data
         except Exception as e:
             print("[voice] 远端 TTS 不通（%s），回落本机 piper" % str(e)[:60], flush=True)
@@ -174,7 +211,9 @@ def synthesize(text, rate=8000):
             except Exception:
                 pass
         if _piper_ready() is None:
+            _LAST.update(tts="none:远端不通且本机无 piper", tts_at=time.time())
             raise RuntimeError("远端 TTS 不通，本机没有 piper 兜底")
+        _LAST.update(tts="local:piper", tts_at=time.time())
         return _piper(text, rate)
     finally:
         try:
@@ -252,7 +291,7 @@ def _remote_asr(wav, timeout):
     """发给远端 SenseVoice。返回文本；连不上/超时抛异常，让上层回落本地。"""
     boundary = "----vcb%s" % uuid.uuid4().hex
     parts = []
-    for k, v in (("model", "sensevoice-small"), ("language", "zh"), ("response_format", "json")):
+    for k, v in (("model", ASR_REMOTE_MODEL), ("language", "zh"), ("response_format", "json")):
         parts.append(("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n"
                       % (boundary, k, v)).encode())
     parts.append(("--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n"
@@ -276,9 +315,12 @@ def transcribe(wav_bytes):
         try:
             txt = _tidy(_remote_asr(wav_bytes, ASR_REMOTE_TIMEOUT))
             print("[voice] [asr] 远端 %0.2fs -> %r" % (time.time() - t0, txt), flush=True)
+            _LAST.update(asr="remote:%s" % ASR_REMOTE_MODEL, asr_at=time.time())
             return txt
         except Exception as e:
             print("[voice] [asr] 远端不可用（%s），回落本地 whisper" % e, flush=True)
+    _LAST.update(asr="local:%s" % os.path.basename(WHISPER_MODEL or "无"),
+                 asr_at=time.time())
     return _local_transcribe(wav_bytes)
 
 

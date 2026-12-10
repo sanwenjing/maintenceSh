@@ -1,0 +1,19 @@
+# fs-voice 2.20 —— 2.14 底座 + 语音地址参数化与自述
+#
+# 相对 2.19：
+#   * 语音识别/合成的地址、模型名从"只藏在代码默认值里"搬到 compose：
+#     VOICE_ASR_URL / VOICE_ASR_REMOTE_MODEL / VOICE_TTS_URL / VOICE_TTS_MODEL / VOICE_TTS_VOICE。
+#     代码里仍留同样的默认值兜底，.env 不写也能跑。
+#   * /model 新增 asr / tts 两段：配的是谁、上次实际走 remote 还是回落 local。
+#
+FROM repo.local.com/fs-voice:2.14
+COPY app/ /opt/voice/app/
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+LABEL org.opencontainers.image.version=$BUILD_ID \
+      org.opencontainers.image.revision=$BUILD_COMMIT \
+      org.opencontainers.image.created=$BUILD_TIME
+RUN printf '{"name":"fs-voice","version":"%s","commit":"%s","built":"%s"}\n' \
+      "$BUILD_ID" "$BUILD_COMMIT" "$BUILD_TIME" > /etc/voice-build.json \
+ && rm -f /opt/voice/app/darling/*.bak.* /opt/voice/app/*.bak.*

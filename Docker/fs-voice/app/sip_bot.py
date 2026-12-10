@@ -5883,9 +5883,11 @@ class Handler(BaseHTTPRequestHandler):
             tools = d_toolbox.specs()
             r = d_cap.report(
                 lambda m, sp: llm_tools(m, sp, tools=tools), tools, log)
+            sp = vc.status()
             out = {"tool_mode": TOOL_MODE, "model": LLM_MODEL,
                    "tools": d_toolbox.names(),
-                   "vision": bool(vision.available())}
+                   "vision": bool(vision.available()),
+                   "asr": sp["asr"], "tts": sp["tts"]}
             out.update(r)
             self._send(200, json.dumps(out, ensure_ascii=False),
                        "application/json; charset=utf-8")

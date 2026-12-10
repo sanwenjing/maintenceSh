@@ -133,7 +133,11 @@ class PhoneAgent:
     def system(self):
         if self.channel == "sms":
             L = ["你叫%s，正在用短信跟对方聊。对方是自己人，别客套；"
-                 "一条说完，最多一百来字，不要列表、不要表情。" % self.voice]
+                 "一条说完，最多一百来字，不要列表、不要表情。"
+                 "这是短信，不是电话：不要道别、不要说挂断、不要说您接着说；"
+                 "他发图片给你，就是要你替他看一眼、告诉他这是什么东西——"
+                 "直接把图里是什么、有什么、写了什么说清楚，别反问他想了解哪部分；"
+                 "实在看不清才说看不清、让他重发。" % self.voice]
         else:
             L = ["你叫%s，正在讲电话。对方是自己人，别客套。" % self.voice]
         if self.brief:
@@ -232,10 +236,22 @@ class PhoneAgent:
         return ""
 
     def handle(self, text):
-        text = (text or "").strip()
+        # text 也可以是内容块列表（[{"type":"text"...},{"type":"image_url"...}]）：
+        # 图直接给模型看，不再由我先写一份"我看到的"的描述，那样它会当成汇报回一句"收到"。
+        if isinstance(text, (list, tuple)):
+            content = list(text)
+            text = ""
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "text":
+                    text = str(part.get("text") or "")
+                    break
+            text = (text or "").strip() or "（他发来一张图片）"
+        else:
+            text = (text or "").strip()
+            content = text
         if not text:
             return None
-        self.history.append({"role": "user", "content": text})
+        self.history.append({"role": "user", "content": content})
         self.turns.append(text)
         self.used_tool = False
         self.repaired = False

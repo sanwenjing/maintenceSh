@@ -78,6 +78,13 @@ class UAC:
             cid, br, tag, pkt = self._msg(to_user, body, ctype)
             sock.sendto(pkt, (self.ip, self.port))
             code, text = self._read(sock)
+            # 留痕：一条短信到底发了几个包、被谁挡、最后谁收下。
+            # 真机上对方收过两遍，得先分清是我们发了两次，还是服务器送了两遍。
+            try:
+                print("[sms] 首包 to=%s code=%s call-id=%s len=%d"
+                      % (to_user, code or "无", cid, len(body or "")), flush=True)
+            except Exception:
+                pass
             if code not in ("401", "407"):
                 return code, text
             chal = re.search(r'(WWW-Authenticate|Proxy-Authenticate):\s*Digest\s*(.+)', text, re.I)
@@ -105,7 +112,13 @@ class UAC:
             _, _, _, pkt2 = self._msg(to_user, body, ctype, cseq=2, call_id=cid,
                                       branch=br + "b", auth=hdr, tag=tag)
             sock.sendto(pkt2, (self.ip, self.port))
-            return self._read(sock)
+            code2, text2 = self._read(sock)
+            try:
+                print("[sms] 鉴权后 to=%s code=%s call-id=%s（共 2 个包，首包被挡）"
+                      % (to_user, code2 or "无", cid), flush=True)
+            except Exception:
+                pass
+            return code2, text2
         finally:
             sock.close()
 

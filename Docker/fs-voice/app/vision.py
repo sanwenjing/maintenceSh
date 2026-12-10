@@ -12,6 +12,7 @@
 哪天机器带得动了，改一个 json 就能开，不用重做镜像。
 """
 import base64
+import io
 import json
 import os
 import urllib.request
@@ -115,6 +116,25 @@ def available():
     if not (str(c.get("url") or "").strip() and str(c.get("model") or "").strip()):
         return False
     return probe()
+
+
+def data_url(path):
+    """把一张图变成模型能直接收的 data URL。"""
+    try:
+        raw = io.open(path, "rb").read()
+    except Exception:
+        return ""
+    mime = "image/png"
+    try:
+        if raw[:3] == b"\xff\xd8\xff":
+            mime = "image/jpeg"
+        elif raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+            mime = "image/webp"
+        elif raw[:4] == b"GIF8":
+            mime = "image/gif"
+    except Exception:
+        pass
+    return "data:%s;base64,%s" % (mime, base64.b64encode(raw).decode())
 
 
 def describe(path, question="", max_tokens=0):

@@ -44,7 +44,8 @@ import voice_core as vc
 
 # 语音转写等确认：号码 -> 转出来的话
 _SMS_PENDING = {}
-_SMS_SEEN = {}          # 同一条消息重发两遍时，别回两遍
+_SMS_SEEN = {}
+_SMS_OUT_SEEN = {}   # (收信人, 内容) -> 上次发的时间          # 同一条消息重发两遍时，别回两遍
 import sipmsg
 import jobs as jobstore
 from darling import auth as d_auth, intent
@@ -2075,13 +2076,46 @@ def kg_agent(num, brief_dict=None, channel="call"):
     )
 
 
+def describe_image(path):
+    """看一眼这张图。只如实描述，不推断。"""
+    return vision.describe(
+        path,
+        question=("这是别人发来的一张图。用两三句大白话说清：这是什么、"
+                  "上面有些什么字、关键的是什么。不要分点罗列、不要编号、"
+                  "不要写标题格式，就像随口告诉一个人你看见了什么。"
+                  "看不清的地方就说看不清，不要猜；"
+                  "只用你真在图上看见的东西说话，别拿你记得的常识补数字。"),
+        max_tokens=300)
+
+
+def image_message(path):
+    """一张图 + 一句请他看的话。图直接给模型看，它自己会看。"""
+    url = vision.data_url(path)
+    if not url:
+        return ""
+    return [
+        {"type": "text", "text": "（他发来一张图片。你看看这是什么，直接跟他说："
+                                 "是什么、上面有什么字、关键的是什么。别反问，别说收到。）"},
+        {"type": "image_url", "image_url": {"url": url}},
+    ]
+
+
+def image_body(desc):
+    """把"我看到的东西"交给脑子时的原话。"""
+    return "（他发来一张图片。我能看到的：%s）" % (desc or "")
+
+
 def sms_agent_answer(num, body):
     """短信也交给那个脑子：它自己决定回话、记事、约回电、托付别人。"""
     if not AGENT_LOOP:
         return None
     try:
         ag = kg_agent(num, channel="sms")
-        for r in (memory.recent(MEM_DB, peer=num, limit=6) or []):
+        for r in (memory.recent(MEM_DB, peer=num, limit=8) or []):
+            # 电话里的对话不能当短信的上下文：上一通结尾的"那我先挂了"会把脑子带沟里，
+            # 真机回过一句"好的，明白。那我现在挂断。"——它以为还在打电话。
+            if str(r.get("channel") or "") == "call":
+                continue
             role = "user" if str(r.get("direction")) == "in" else "assistant"
             txt = str(r.get("body") or "").strip()
             if txt:
@@ -4293,9 +4327,18 @@ class BotAccount(pj.Account):
         # 视觉模型是可插拔的：data/vision_cfg.json 里 url/model 填了才启用。
         # 没配就走下面那句老实话——看不了就看不了，绝不假装看过。
         if vision.available():
+            # 模型自己会看图：把图原样递过去，别再我先写一份"我看到的"——
+            # 那样它拿到的是一份汇报，真机上就回过"好的，明白了""好的，收到"。
+            mm = image_message(p)
+            if mm:
+                pid, _why = identity.resolve(num)
+                if pid:
+                    identity.add_entry(pid, "event", "image", "（收到一张图片）",
+                                       source="rcs:%s" % num)
+                self._sms_answer(num, mm, "text/plain")
+                return
             d = vision.describe(
-                p, question=("把这张图里的内容如实说清楚：里面有什么、写了什么字、是什么东西。"
-                             "看不清的地方就说看不清，不要猜。"), max_tokens=500)
+                p)
             if d:
                 log("看图：", d[:60])
                 pid, _why = identity.resolve(num)
@@ -4304,7 +4347,7 @@ class BotAccount(pj.Account):
                                        source="rcs:%s" % num)
                 # 看没看见由模型说，看到之后怎么办也交给同一个脑子：
                 # 它可以直接回一句、可以记账、可以回电话，不写死。
-                self._sms_answer(num, "（他发来一张图片，我看到的：%s）" % d, "text/plain")
+                self._sms_answer(num, image_body(d), "text/plain")
                 return
             tell("图收到了，可我没看清。您用一句话说说图里是什么？")
             return
@@ -4315,13 +4358,21 @@ class BotAccount(pj.Account):
         try:
             if not num:
                 return
-            if _sms_binary(body, ctype):
+            if isinstance(body, str) and _sms_binary(body, ctype):
                 reply = ("图我收到了，但短信这条道只把开头几个字节送过来，看不全。"
                          "你拿文字说一句图里是啥，或者从电脑上传给我。")
             else:
                 reply = sms_answer_text(num, body, voice=voice)
             if not reply:
                 return
+            # 同一个人 20 秒内收到过一模一样的一条，就不再重复发：
+            # 真机上出过"两条一模一样"，先把重复挡在这一层。
+            key = (str(num), str(reply)[:200])
+            now = time.time()
+            if _SMS_OUT_SEEN.get(key, 0) > now - 20:
+                log("同一条刚要发过，不再重发：", str(reply)[:20])
+                return
+            _SMS_OUT_SEEN[key] = now
             code, _ = sipmsg.send_text(num, reply)
             log("回短信 %s：%s -> %s" % (num, reply[:40], code or "无响应"))
             smsstore.add(SMS_DB, EXT, "out", peer=num, ctype="text/plain",

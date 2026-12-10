@@ -1,0 +1,21 @@
+# fs-voice 2.19 —— 2.14 底座 + 2026-12-10 晚间的看图与短信修正
+#
+# 相对 2.18：
+#   * 图片短信：图不再由代码先写一份"我看到的"再交给脑子（那样它只会回"好的，收到"），
+#     改成把图片原样递给模型自己看；模型看不了才退回"先看再说"。
+#   * 短信不道别：电话通道的历史不再混进短信上下文；短信系统提示写明"这是短信、不许说挂断"。
+#   * 图片只看真看见的：识图问句要求只描述图上真有的东西，不拿常识补数字。
+#   * 发短信留痕：每包记 code / call-id，能分清"我们发两次"还是"服务器送两遍"。
+#   * 同一个人 20 秒内不重复发同一条短信。
+#
+FROM repo.local.com/fs-voice:2.14
+COPY app/ /opt/voice/app/
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+LABEL org.opencontainers.image.version=$BUILD_ID \
+      org.opencontainers.image.revision=$BUILD_COMMIT \
+      org.opencontainers.image.created=$BUILD_TIME
+RUN printf '{"name":"fs-voice","version":"%s","commit":"%s","built":"%s"}\n' \
+      "$BUILD_ID" "$BUILD_COMMIT" "$BUILD_TIME" > /etc/voice-build.json \
+ && rm -f /opt/voice/app/darling/*.bak.* /opt/voice/app/*.bak.*

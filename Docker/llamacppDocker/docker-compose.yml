@@ -1,0 +1,58 @@
+services:
+  llama-server:
+    image: repo.local.com/llamacpp:0.1
+    container_name: serv-llama-server
+    restart: always
+    network_mode: bridge
+
+    ports:
+      - "18181:18181"
+
+    # 模型永远不进镜像，只读挂载
+    volumes:
+      - /opt/models:/models:ro
+
+    # 参数与线上 systemd 版本逐项对齐（LLAMA_ARG_REASONING 走 environment，见下）
+    command:
+      - --host
+      - 0.0.0.0
+      - --port
+      - "18181"
+      - --model
+      - /models/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-GGUF/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic.Q4_K_M.gguf
+      - --mmproj
+      - /models/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-GGUF/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic.mmproj-Q8_0.gguf
+      - --alias
+      - deepseek-v4-pro-9b-heretic
+      - --jinja
+      - --n-gpu-layers
+      - "999"
+      - --ctx-size
+      - "65536"
+      - --parallel
+      - "1"
+      - --kv-unified
+      - --cache-ram
+      - "2048"
+      - --cache-type-k
+      - q8_0
+      - --cache-type-v
+      - q8_0
+
+    environment:
+      LLAMA_ARG_REASONING: "off"
+
+    # 显存只剩 ~2.8G 余量的卡，冒烟必须串行；这个 12G 是给 65536 ctx + 视觉留的，
+    # 不是照抄原 systemd 的 MemoryMax=8G（那个上限历史峰值就已经顶到了）。
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: ["gpu"]
+    mem_limit: 12g
+    mem_reservation: 6g
+
+    security_opt:
+      - no-new-privileges:true

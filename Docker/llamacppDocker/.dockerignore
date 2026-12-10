@@ -1,0 +1,5 @@
+llama.cpp-src/
+*.log
+.env
+.env.*
+!.env.example

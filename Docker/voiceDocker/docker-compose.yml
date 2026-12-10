@@ -1,0 +1,36 @@
+version: "2.4"
+
+services:
+  voice:
+    image: repo.local.com/sensevoice:0.1
+    container_name: serv-voice
+    restart: always
+
+    # 用 host 网络的两个理由，都是硬需求：
+    #   1) asr_app.py 的 LLM_BASE 默认是 http://127.0.0.1:18181/v1（chat 端口要连 llama 容器），
+    #      容器里 127.0.0.1 会指向自己 -> 502；
+    #   2) 小丽/小明在 31.150 上直接打 192.168.31.33:9100，host 网络天然满足。
+    network_mode: host
+
+    # 模型永远不进镜像，405MB 只读挂进来；换模型只改挂载和 env，不重建镜像
+    volumes:
+      - /opt/sensevoice/models:/opt/sensevoice/models:ro
+
+    # 这 8 个 env 是 systemd unit + drop-in 两层合并后的最终值，一个都不能少：
+    # 少了 ASR_THREADS/OMP_NUM_THREADS 会悄悄退成默认值，延迟变了没人知道。
+    environment:
+      ASR_MODEL_DIR: "/opt/sensevoice/models/sense-voice"
+      ASR_VAD_MODEL: "/opt/sensevoice/models/vad/silero_vad.onnx"
+      ASR_THREADS: "8"
+      TTS_THREADS: "4"
+      TTS_MODEL_DIR: "/opt/sensevoice/models/tts"
+      OMP_NUM_THREADS: "8"
+      LLM_BASE: "http://127.0.0.1:18181/v1"
+      LLM_MODEL: "deepseek-v4-pro-9b-heretic"
+
+    # 原 systemd 是 MemoryMax=4G，实测占用约 590MB，这里留足余量
+    mem_limit: 4g
+    mem_reservation: 1g
+
+    security_opt:
+      - no-new-privileges:true

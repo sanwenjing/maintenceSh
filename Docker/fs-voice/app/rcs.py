@@ -211,7 +211,15 @@ def save(raw, name="", sub="inbox"):
     对方给的可以是 ../../etc/passwd，照用就是路径穿越。
     """
     d = os.path.join(os.environ.get("VOICE_DATA_DIR", ""), sub)
-    if not d or not os.path.isdir(d):
+    if not d:
+        return ""
+    try:
+        # 目录没建过就直接返回空串，上层只能念"没看清"——2026-12-10 真机踩到：
+        # 1002 发来一张图，日志里"图片存到 "后面空空，图根本没落盘。
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        return ""
+    if not os.path.isdir(d):
         return ""
     ext = os.path.splitext(name or "")[1].lower()
     if not re.match(r"^\.[a-z0-9]{1,5}$", ext):

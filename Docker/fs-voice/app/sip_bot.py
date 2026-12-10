@@ -44,6 +44,7 @@ import voice_core as vc
 
 # 语音转写等确认：号码 -> 转出来的话
 _SMS_PENDING = {}
+_SMS_SEEN = {}          # 同一条消息重发两遍时，别回两遍
 import sipmsg
 import jobs as jobstore
 from darling import auth as d_auth, intent
@@ -449,12 +450,30 @@ SYSTEM_PROMPT = (
 ) % {"name": VOICE_NAME, "ability": _ability_line()}
 
 
-def store_path(name):
-    """任务/消息都落在数据目录里，主 Agent 直接读这些文件就能看到。"""
+_DATA_SUBS = ("inbox", "rec", "img", "jobs", "skills", "sms", "calls",
+              "org", "profiles")
+
+
+def _ensure_data_dirs():
+    """数据目录整个是挂进来的，镜像里没有——所以每次启动自己把要用的子目录建好。
+
+    2026-12-10 踩过：data/inbox 不存在，收图那一步只会返回空路径，
+    上层只能念"没看清"，图和"没看清"其实毫无关系。
+    """
     try:
         os.makedirs(DATA_DIR, exist_ok=True)
     except Exception:
         pass
+    for sub in _DATA_SUBS:
+        try:
+            os.makedirs(os.path.join(DATA_DIR, sub), exist_ok=True)
+        except Exception:
+            pass
+
+
+def store_path(name):
+    """任务/消息都落在数据目录里，主 Agent 直接读这些文件就能看到。"""
+    _ensure_data_dirs()
     return os.path.join(DATA_DIR, name)
 
 
@@ -4317,6 +4336,19 @@ class BotAccount(pj.Account):
             frm = prm.fromUri or ""
             num = identity.digits_of(frm)
             body = prm.msgBody or ""
+            # 同一条消息重发两遍是常事（真机日志里一模一样的收了两条），
+            # 不挡的话会回两条短信、调两遍模型。
+            try:
+                _k = (num, hash(body[:400]))
+                _now = time.time()
+                if _now - _SMS_SEEN.get(_k, 0) < 90:
+                    log("重复消息，忽略：", num)
+                    return
+                _SMS_SEEN[_k] = _now
+                for _kk in [x for x in _SMS_SEEN if _now - _SMS_SEEN[x] > 600]:
+                    _SMS_SEEN.pop(_kk, None)
+            except Exception:
+                pass
             ctype = (prm.contentType or "").strip()
             binary = _sms_binary(body, ctype)
             receipt = _sms_is_receipt(ctype, body)
@@ -6151,6 +6183,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    _ensure_data_dirs()          # 先把数据目录里该有的子目录建齐，再起服务
     # 卡住时给个看现场的入口：docker exec fs-voice kill -USR1 1
     try:
         import faulthandler

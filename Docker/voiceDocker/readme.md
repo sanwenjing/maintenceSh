@@ -2,6 +2,8 @@
 
 把 31.33 上 `9100` 那个 FastAPI 服务（`/opt/sensevoice`）打成镜像，2026-12-11 已在真机切换上线。
 
+镜像：内网 `repo.local.com/sensevoice:0.1` / `:0.1-39ba603979d5`；阿里云 `registry.cn-hangzhou.aliyuncs.com/sanwenjing/sensevoice:0.1`（同 digest `sha256:12e8726d…`，2026-12-11 由内网仓库转推）
+
 ## 一、设计取舍
 
 | 决策 | 选择 | 理由 |

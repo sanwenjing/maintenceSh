@@ -7,7 +7,8 @@
 
 | 项 | 值 |
 |---|---|
-| 镜像 | `repo.local.com/llamacpp:0.1` / `:0.1-9a278b02b` |
+| 镜像（内网） | `repo.local.com/llamacpp:0.1` / `:0.1-9a278b02b` |
+| 镜像（阿里云） | `registry.cn-hangzhou.aliyuncs.com/sanwenjing/llamacpp:0.1`，同 digest `sha256:a6294b06…`（2026-12-11 由内网转推） |
 | 体积 | 946 MB |
 | 其中 llama-server 本体 | **65.6 MB**（只编 sm_61） |
 | 其中 NVIDIA GEMM 库 | **828 MB**（cublas 111 MB + cublasLt 717 MB） |

@@ -124,20 +124,16 @@ func newAgent() (*agent, error) {
 
 	if o.apiURL == "" || o.apiKey == "" {
 		log.Printf("[i] 未配置中心（FRP_API_URL / FRP_API_KEY 为空），只做纯转发，不上报")
+	} else if hn, _ := os.Hostname(); o.hostname != hn {
+		// 绑定不一致时报上去必然 403，与其沉默失败，不如先在本地喊出来
+		log.Printf("[!] FRP_HOSTNAME=%s 与容器 hostname=%s 不一致，本次不上报（检查签发包）", o.hostname, hn)
 	} else {
-		// 身份由 Key 说了算（后台按 主机名@服务端 绑，认不认是后台判的），hostname 只是自报字段。
-		// 早先这里要求 FRP_HOSTNAME 必须等于容器 hostname，不然就不上报 —— 机器一改名，
-		// 隧道照样通、页面永远离线，故障藏在日志里没人看得见。现在只提示，不拦。
-		if hn, _ := os.Hostname(); o.hostname != hn {
-			log.Printf("[!] FRP_HOSTNAME=%s 与容器 hostname=%s 不同，按 FRP_HOSTNAME 上报（后台认不认由 Key 决定）", o.hostname, hn)
-		}
 		a.api = newAPIClient(o.apiURL, o.apiKey)
 		log.Printf("[i] 上报目标 %s，身份 %s，间隔 %s", o.apiURL, o.hostname, o.interval)
 	}
 
 	a.proc = &frpcProc{bin: o.binPath, conf: a.confPath(), webPort: o.webPort}
-	return a, nil
-}
+	return a, nil}
 
 func (a *agent) bootstrapToken() error {
 	if raw, err := os.ReadFile(a.tokenPath()); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
@@ -171,6 +167,10 @@ func (a *agent) bootstrapConf() error {
 }
 
 func (a *agent) run() error {
+	bi := loadBuildInfo()
+	log.Printf("[i] 自检 frpc_version=%s frpc_image=%s build_commit=%s built_at=%s",
+		frpcVersion(a.o.binPath, bi.Frp), bi.Image, bi.BuildCommit, bi.BuiltAt)
+
 	if err := a.proc.Start(); err != nil {
 		return errf("frpc 启动失败: %v", err)
 	}
@@ -216,11 +216,18 @@ func (a *agent) tick() {
 		}
 	}()
 
+	bi := loadBuildInfo()
 	resp, err := a.api.state(map[string]string{
 		"hostname":      a.o.hostname,
 		"client_type":   "frp",
 		"agent_version": agentVersion,
-		"frp_version":   frpVersion(a.o.binPath),
+		// frpc_version 每次心跳现读 frpc -v，不在 agent 里写死；
+		// 读不到就退到 build.json 里构建期记录的值，再读不到就留空字符串。
+		"frpc_version":  frpcVersion(a.o.binPath, bi.Frp),
+		"frpc_image":    bi.Image,
+		"image_version": bi.ImageVersion,
+		"build_commit":  bi.BuildCommit,
+		"built_at":      bi.BuiltAt,
 		"applied_rev":   itoa(a.currentRev()),
 		"server_id":     itoa(a.o.serverID),
 		"tunnels":       tunnelsJSON(a.proc.Tunnels()),
@@ -476,25 +483,32 @@ func proxyNamesFromTOML(s string) []string {
 	return out
 }
 
-var (
-	verOnce  sync.Once
-	verCache string
-)
-
-func frpVersion(bin string) string {
-	verOnce.Do(func() {
-		verCache = "unknown"
-		out, err := exec.Command(bin, "--version").Output()
+// frpcVersion 每次调用都真去执行 frpc -v，不用缓存：
+// 一次进程启动 ~5ms，60 秒一次可以忽略；换来的是"镜像里换了二进制也能立刻看到"。
+// 失败时依次退到 -v 之外的 --version、build.json 里的构建期值，最后留空字符串 ——
+// 绝不返回 "unknown"，也不让版本字段影响心跳。
+func frpcVersion(bin, fallback string) string {
+	for _, flag := range []string{"-v", "--version"} {
+		out, err := exec.Command(bin, flag).Output()
 		if err != nil {
-			return
+			continue
 		}
-		for _, f := range strings.Fields(string(out)) {
-			if f != "" && f[0] >= '0' && f[0] <= '9' {
-				verCache = f
-				return
-			}
+		if v := firstVersionToken(string(out)); v != "" {
+			return v
 		}
-	})
-	return verCache
+	}
+	return fallback
+}
+
+// firstVersionToken 从 "0.69.1" / "frpc version 0.69.1" / "v0.69.1" 里取出纯版本号
+func firstVersionToken(s string) string {
+	for _, f := range strings.Fields(s) {
+		f = strings.TrimPrefix(f, "v")
+		if f == "" || f[0] < '0' || f[0] > '9' {
+			continue
+		}
+		return f
+	}
+	return ""
 }
 

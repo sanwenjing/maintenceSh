@@ -25,12 +25,15 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet ./... \
 FROM repo.local.com/alpine:v3.23
 
 ARG FRP_VERSION=0.69.1
-# AGENT_VERSION 在 builder 阶段声明过一次，作用域只到那段结束；这里的 RUN 要写进
-# /etc/frp-build.txt，得在本阶段重新声明一次，否则镜像自述里 agent= 永远是空。
-ARG AGENT_VERSION=dev
 ARG BUILD_ID=dev
 ARG BUILD_COMMIT=unknown
 ARG BUILD_TIME=unknown
+# IMAGE_REF 是这张镜像的规范名（含发布 tag），构建期写进 build.json。
+# 容器里拿不到自己的 tag，只能在这里给；给空就上报空字符串。
+ARG IMAGE_REF=
+ARG IMAGE_VERSION=
+# builder 阶段的 ARG 不会自动带到这个阶段，必须重新声明（否则 build.json 里 agent 是空的）
+ARG AGENT_VERSION=dev
 
 LABEL org.opencontainers.image.title="frpc" \
       org.opencontainers.image.description="frp 客户端 + 上报 agent，只出站；隧道由中心下发到 /data/frpc.toml" \
@@ -51,8 +54,11 @@ COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY --chmod=0755 healthcheck.sh /usr/local/bin/healthcheck.sh
 
 RUN mkdir -p /data/logs /data/dots \
- && frpc --version > /etc/frp-build.txt \
- && printf 'agent=%s\nbuild_id=%s commit=%s time=%s\n' "${AGENT_VERSION}" "${BUILD_ID}" "${BUILD_COMMIT}" "${BUILD_TIME}" >> /etc/frp-build.txt
+ && FRPC_VER="$(frpc -v)" \
+ && IMG_VER="${IMAGE_VERSION:-${IMAGE_REF##*:}}" \
+ && printf '{\n  "agent": "%s",\n  "frpc": "%s",\n  "image": "%s",\n  "image_version": "%s",\n  "build_commit": "%s",\n  "built_at": "%s"\n}\n' \
+      "$AGENT_VERSION" "$FRPC_VER" "$IMAGE_REF" "$IMG_VER" "$BUILD_COMMIT" "$BUILD_TIME" > /etc/frp/build.json \
+ && cat /etc/frp/build.json
 
 ENV TZ=Asia/Shanghai \
     FRP_SERVER_PORT=7000 \

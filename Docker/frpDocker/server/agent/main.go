@@ -115,6 +115,10 @@ func newAgent() (*agent, error) {
 }
 
 func (a *agent) run() error {
+	bi := loadBuildInfo()
+	log.Printf("[i] 自检 frps_version=%s frps_image=%s build_commit=%s built_at=%s",
+		frpsVersion(a.o.binPath, bi.Frp), bi.Image, bi.BuildCommit, bi.BuiltAt)
+
 	if err := a.proc.Start(); err != nil {
 		return errf("frps 启动失败: %v", err)
 	}
@@ -159,22 +163,30 @@ func (a *agent) tick() {
 	d := a.dash()
 	info, ierr := d.info()
 	proxies, perr := d.proxies()
+	bi := loadBuildInfo()
 	if ierr != nil || perr != nil {
 		// dashboard 读不到就退化成"只报活"：字段用配置文件里的值兜底
-		info = serverInfo{Version: frpsVersion(a.o.binPath), BindPort: a.conf.BindPort, AllowPortsStr: a.conf.AllowPorts}
+		info = serverInfo{Version: frpsVersion(a.o.binPath, bi.Frp), BindPort: a.conf.BindPort, AllowPortsStr: a.conf.AllowPorts}
 		proxies = nil
+	}
+	if strings.TrimSpace(info.Version) == "" {
+		info.Version = frpsVersion(a.o.binPath, bi.Frp)
 	}
 
 	resp, err := a.api.post(map[string]string{
-		"action":       "frps_state",
-		"name":         a.o.name,
-		"token_fp":     a.tokenFingerprint(),
-		"frps_version": info.Version,
-		"bind_port":    itoa(info.BindPort),
-		"allow_ports":  info.AllowPortsStr,
-		"uptime":       itoa(a.proc.Uptime()),
-		"proxies":      proxiesJSON(proxies),
-		"applied_rev":  itoa(a.currentRev()),
+		"action":        "frps_state",
+		"name":          a.o.name,
+		"token_fp":      a.tokenFingerprint(),
+		"frps_version":  info.Version,
+		"frps_image":    bi.Image,
+		"image_version": bi.ImageVersion,
+		"build_commit":  bi.BuildCommit,
+		"built_at":      bi.BuiltAt,
+		"bind_port":     itoa(info.BindPort),
+		"allow_ports":   info.AllowPortsStr,
+		"uptime":        itoa(a.proc.Uptime()),
+		"proxies":       proxiesJSON(proxies),
+		"applied_rev":   itoa(a.currentRev()),
 	})
 	if err != nil {
 		log.Printf("[x] 上报失败: %v", err)
@@ -387,26 +399,30 @@ func atoiE(s string) (int, error) {
 
 // ---- 版本与状态文件 ----
 
-var (
-	verOnce  sync.Once
-	verCache string
-)
-
-func frpsVersion(bin string) string {
-	verOnce.Do(func() {
-		verCache = "unknown"
-		out, err := exec.Command(bin, "--version").Output()
+// frpsVersion 每次调用都现读 frps -v（60 秒一次、一次 ~5ms，可以忽略），
+// 失败退到 --version、再退到 build.json 的构建期值，最后留空字符串。
+func frpsVersion(bin, fallback string) string {
+	for _, flag := range []string{"-v", "--version"} {
+		out, err := exec.Command(bin, flag).Output()
 		if err != nil {
-			return
+			continue
 		}
-		for _, f := range strings.Fields(string(out)) {
-			if f != "" && f[0] >= '0' && f[0] <= '9' {
-				verCache = f
-				return
-			}
+		if v := firstVersionToken(string(out)); v != "" {
+			return v
 		}
-	})
-	return verCache
+	}
+	return fallback
+}
+
+func firstVersionToken(s string) string {
+	for _, f := range strings.Fields(s) {
+		f = strings.TrimPrefix(f, "v")
+		if f == "" || f[0] < '0' || f[0] > '9' {
+			continue
+		}
+		return f
+	}
+	return ""
 }
 
 func loadRev(path string) int {

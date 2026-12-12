@@ -1,9 +1,74 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestFirstVersionToken(t *testing.T) {
+	cases := map[string]string{
+		"0.69.1\n":                 "0.69.1",
+		"frpc version 0.69.1\n":    "0.69.1",
+		"v0.69.1\n":                "0.69.1",
+		"":                         "",
+		"command not found\n":      "",
+	}
+	for in, want := range cases {
+		if got := firstVersionToken(in); got != want {
+			t.Fatalf("firstVersionToken(%q) = %q，期望 %q", in, got, want)
+		}
+	}
+}
+
+func TestBuildInfoParses(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "build.json")
+	raw := `{
+  "agent": "0.2.0",
+  "frpc": "0.69.1",
+  "image": "repo.local.com/alpine-frp:1.0.0",
+  "image_version": "1.0.0",
+  "build_commit": "a1b2c3d",
+  "built_at": "2026-12-13T14:22:31+08:00"
+}`
+	if err := os.WriteFile(p, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	os.Setenv("FRP_BUILD_INFO", p)
+	resetBuildInfoCache()
+	bi := loadBuildInfo()
+	if bi.Agent != "0.2.0" || bi.Frp != "0.69.1" || bi.ImageVersion != "1.0.0" {
+		t.Fatalf("解析结果不对: %+v", bi)
+	}
+	if bi.Image != "repo.local.com/alpine-frp:1.0.0" || bi.BuildCommit != "a1b2c3d" {
+		t.Fatalf("镜像/commit 不对: %+v", bi)
+	}
+}
+
+// 文件缺失必须留空字符串，不能退化成 unknown，更不能让调用方崩
+func TestBuildInfoMissingLeavesEmpty(t *testing.T) {
+	os.Setenv("FRP_BUILD_INFO", filepath.Join(t.TempDir(), "nope.json"))
+	resetBuildInfoCache()
+	bi := loadBuildInfo()
+	if bi.Image != "" || bi.Frp != "" || bi.ImageVersion != "" || bi.BuildCommit != "" || bi.BuiltAt != "" {
+		t.Fatalf("缺文件时应全部为空: %+v", bi)
+	}
+}
+
+// 坏 JSON 同理：留空，不 panic
+func TestBuildInfoBrokenJSONLeavesEmpty(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "build.json")
+	if err := os.WriteFile(p, []byte("{not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	os.Setenv("FRP_BUILD_INFO", p)
+	resetBuildInfoCache()
+	if bi := loadBuildInfo(); bi.Image != "" {
+		t.Fatalf("坏 JSON 应留空，实得 %+v", bi)
+	}
+}
 
 func TestRenderTOMLRootKeysBeforeProxies(t *testing.T) {
 	d := desired{

@@ -27,6 +27,11 @@ ARG FRP_VERSION=0.69.1
 ARG BUILD_ID=dev
 ARG BUILD_COMMIT=unknown
 ARG BUILD_TIME=unknown
+# 镜像规范名（含发布 tag）在构建期写进 build.json：容器内看不到自己的 tag
+ARG IMAGE_REF=
+ARG IMAGE_VERSION=
+# builder 阶段的 ARG 不会带到这个阶段，必须重新声明
+ARG AGENT_VERSION=dev
 
 LABEL org.opencontainers.image.title="frps" \
       org.opencontainers.image.description="frp 服务端 + 上报 agent；端口池由 allowPorts 放行，dashboard 只绑回环" \
@@ -49,8 +54,11 @@ COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY --chmod=0755 healthcheck.sh /usr/local/bin/healthcheck.sh
 
 RUN mkdir -p /data/logs \
- && frps --version > /etc/frp-build.txt \
- && printf 'agent=%s\nbuild_id=%s commit=%s time=%s\n' "${AGENT_VERSION}" "${BUILD_ID}" "${BUILD_COMMIT}" "${BUILD_TIME}" >> /etc/frp-build.txt
+ && FRPS_VER="$(frps -v)" \
+ && IMG_VER="${IMAGE_VERSION:-${IMAGE_REF##*:}}" \
+ && printf '{\n  "agent": "%s",\n  "frps": "%s",\n  "image": "%s",\n  "image_version": "%s",\n  "build_commit": "%s",\n  "built_at": "%s"\n}\n' \
+      "$AGENT_VERSION" "$FRPS_VER" "$IMAGE_REF" "$IMG_VER" "$BUILD_COMMIT" "$BUILD_TIME" > /etc/frp/build.json \
+ && cat /etc/frp/build.json
 
 ENV TZ=Asia/Shanghai \
     FRP_BIND_PORT=7000 \

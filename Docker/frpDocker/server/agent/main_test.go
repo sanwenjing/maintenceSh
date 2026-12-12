@@ -4,11 +4,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
-const sample = `# 打包端写的配置
-bindAddr = "0.0.0.0"
+const sample = `# 打包端写的配置bindAddr = "0.0.0.0"
 bindPort = 7000
 
 auth.token = "inline-abc"
@@ -174,5 +174,55 @@ func TestProxiesJSON(t *testing.T) {
 	}
 	if proxiesJSON(nil) != "[]" {
 		t.Fatalf("空列表应该输出 []")
+	}
+}
+
+func TestFirstVersionToken(t *testing.T) {
+	cases := map[string]string{
+		"0.69.1\n":              "0.69.1",
+		"frps version 0.69.1\n": "0.69.1",
+		"v0.69.1\n":             "0.69.1",
+		"":                      "",
+		"command not found\n":   "",
+	}
+	for in, want := range cases {
+		if got := firstVersionToken(in); got != want {
+			t.Fatalf("firstVersionToken(%q) = %q，期望 %q", in, got, want)
+		}
+	}
+}
+
+func TestBuildInfoParses(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "build.json")
+	raw := `{"agent":"0.2.0","frps":"0.69.1","image":"repo.local.com/alpine-frp-server:1.0.0","image_version":"1.0.0","build_commit":"a1b2c3d","built_at":"2026-12-13T14:22:31+08:00"}`
+	if err := os.WriteFile(p, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	os.Setenv("FRPS_BUILD_INFO", p)
+	biOnce, biCache = sync.Once{}, buildInfo{}
+	bi := loadBuildInfo()
+	if bi.Image != "repo.local.com/alpine-frp-server:1.0.0" || bi.Frp != "0.69.1" || bi.ImageVersion != "1.0.0" {
+		t.Fatalf("解析结果不对: %+v", bi)
+	}
+	if bi.Agent != "0.2.0" || bi.BuildCommit != "a1b2c3d" || bi.BuiltAt == "" {
+		t.Fatalf("agent/commit/time 不对: %+v", bi)
+	}
+}
+
+// 缺文件或坏 JSON 一律留空字符串，不许退回 unknown
+func TestBuildInfoMissingOrBrokenLeavesEmpty(t *testing.T) {
+	os.Setenv("FRPS_BUILD_INFO", filepath.Join(t.TempDir(), "nope.json"))
+	biOnce, biCache = sync.Once{}, buildInfo{}
+	if bi := loadBuildInfo(); bi.Image != "" || bi.Frp != "" {
+		t.Fatalf("缺文件应留空: %+v", bi)
+	}
+	p := filepath.Join(t.TempDir(), "build.json")
+	if err := os.WriteFile(p, []byte("{oops"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	os.Setenv("FRPS_BUILD_INFO", p)
+	biOnce, biCache = sync.Once{}, buildInfo{}
+	if bi := loadBuildInfo(); bi.Image != "" || bi.ImageVersion != "" {
+		t.Fatalf("坏 JSON 应留空: %+v", bi)
 	}
 }

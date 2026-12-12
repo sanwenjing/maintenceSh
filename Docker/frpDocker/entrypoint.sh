@@ -21,4 +21,11 @@ if [ ! -s /data/token ]; then
   exit 1
 fi
 
+# 自检行：装完 docker logs 就能一眼核对版本与镜像（与心跳上报的是同一来源）
+BUILD_JSON=/etc/frp/build.json
+IMG=$(sed -n 's/.*"image"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$BUILD_JSON" 2>/dev/null || true)
+CMT=$(sed -n 's/.*"build_commit"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$BUILD_JSON" 2>/dev/null || true)
+AT=$(sed -n 's/.*"built_at"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$BUILD_JSON" 2>/dev/null || true)
+echo "[i] 自检 frpc_version=$(frpc -v 2>/dev/null || true) frpc_image=${IMG} build_commit=${CMT} built_at=${AT}"
+
 exec /usr/local/bin/frpc-agent

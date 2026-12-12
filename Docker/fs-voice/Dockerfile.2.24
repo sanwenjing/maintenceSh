@@ -1,0 +1,24 @@
+# fs-voice 2.24 —— 2.14 底座 + 按键态（只认键，不听人）
+#
+# 相对 2.23：
+#   * 2026-12-13 真机：到点提醒播报念"吃了按一，退订请按零"，可这通根本没挂按键；
+#     他按 1，键落到空处，按键音又被当成说话喂给识别，三次"没听清"自己挂了。
+#   * 加"按键态"：进态先挂键、再念提示，然后只听双音——不进 VAD、不切句、不识别，
+#     你说什么它都当没听见。按了就停播报、当场回执、回语音态。
+#   * 需要他回报的待办用 menu（{"1":"吃了","2":"没吃"}）：到点这通挂按键、播报由菜单生成，
+#     9 是重听（重放一次），等不到键就重放一次，再没有记"未确认"并挂断——
+#     宁可记未确认，也不默认成他做了。
+#   * 播报里出现"按 X"却没挂菜单的，那几句直接剪掉，不许许空诺。
+#   * 按键音不进语音通路：不再有"按了键它说你没听清"。
+#
+FROM repo.local.com/fs-voice:2.14
+COPY app/ /opt/voice/app/
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+LABEL org.opencontainers.image.version=$BUILD_ID \
+      org.opencontainers.image.revision=$BUILD_COMMIT \
+      org.opencontainers.image.created=$BUILD_TIME
+RUN printf '{"name":"fs-voice","version":"%s","commit":"%s","built":"%s"}\n' \
+      "$BUILD_ID" "$BUILD_COMMIT" "$BUILD_TIME" > /etc/voice-build.json \
+ && rm -f /opt/voice/app/darling/*.bak.* /opt/voice/app/*.bak.*

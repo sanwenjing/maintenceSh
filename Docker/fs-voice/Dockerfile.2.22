@@ -1,0 +1,20 @@
+# fs-voice 2.22 —— 2.14 底座 + 取消待办要证据
+#
+# 相对 2.21：
+#   * 2026-12-12 真机：他说"好的，谢谢"，模型把十分钟后要响的煮饭提醒取消了，结果没提醒。
+#   * 提示词：道谢/确认（好的、谢谢、知道了、嗯、行）不是取消，这几句后面不许动账。
+#   * 工具层护栏：task_cancel 必须带 quote（他明确说不要的原话），代码核两件事——
+#     这句他确实说过、且这句话本身带取消意思；"好的，谢谢"当原话会被挡回。
+#     什么时候该取消仍然由模型判断，代码只不放行"凭感觉动账"。
+#
+FROM repo.local.com/fs-voice:2.14
+COPY app/ /opt/voice/app/
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+LABEL org.opencontainers.image.version=$BUILD_ID \
+      org.opencontainers.image.revision=$BUILD_COMMIT \
+      org.opencontainers.image.created=$BUILD_TIME
+RUN printf '{"name":"fs-voice","version":"%s","commit":"%s","built":"%s"}\n' \
+      "$BUILD_ID" "$BUILD_COMMIT" "$BUILD_TIME" > /etc/voice-build.json \
+ && rm -f /opt/voice/app/darling/*.bak.* /opt/voice/app/*.bak.*

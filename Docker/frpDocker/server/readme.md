@@ -3,8 +3,10 @@
 给"从公网访问内网端口"这件事一个可管理的落点：客户端连上来，把各自的本地端口挂到本机的远端端口上。
 本镜像做转发 + 报活，不存台账（台账在 Host 后台），不认知业务。
 
-镜像 `repo.local.com/alpine-frp-server:0.69.1`（别名 `alpine-frps:0.69.1`，同一个 digest），
+镜像 `repo.local.com/alpine-frp-server:1.0.0`（别名 `alpine-frps:1.0.0`，同一个 digest），
 目录 `/root/git/maintenceSh/Docker/frpDocker/server/`。
+
+> **tag 语义**：`1.0.0` 是发布版本（我们自己的号），不是 frp 版本；里面装的 frps 版本由 `frps -v` 现读后上报。
 
 ## 结构
 
@@ -37,6 +39,33 @@ PID 1  entrypoint.sh
 | GET | `/api/traffic/{name}` | 单条隧道流量 |
 
 写方法（PUT/DELETE）在 0.69 里不再用于创建隧道——隧道由客户端声明，别依赖它。
+
+## 版本与构建信息（build.json）
+
+`/etc/frp/build.json` 构建期写入，agent 只读：
+
+```json
+{
+  "agent": "0.2.0",
+  "frps": "0.69.1",
+  "image": "repo.local.com/alpine-frp-server:1.0.0",
+  "image_version": "1.0.0",
+  "build_commit": "a542aa3",
+  "built_at": "2026-12-13T06:43:00+08:00"
+}
+```
+
+心跳（`action=frps_state`）里带 `frps_version`（运行时 `frps -v` 现读）、`frps_image`、`image_version`、`build_commit`、`built_at`。
+`frps_image` 报**规范名**；别名 `alpine-frps` 只做兼容，不进 build.json（同一个 digest 挂两个名字，报哪个都可能，规范名才可预期）。
+文件缺失/坏 JSON：字段留空，心跳照常，不填 `unknown`。
+
+启动日志自检行：
+
+```
+[i] 自检 frps_version=0.69.1 frps_image=repo.local.com/alpine-frp-server:1.0.0 build_commit=a542aa3 built_at=2026-12-13T06:43:00+08:00
+```
+
+构建参数与客户端镜像一致（`IMAGE_REF` / `IMAGE_VERSION` / `BUILD_COMMIT` / `BUILD_TIME` / `AGENT_VERSION`），只是 `IMAGE_REF` 换成 `alpine-frp-server`。
 
 ## 目录与挂载
 

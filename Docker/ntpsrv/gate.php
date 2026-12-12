@@ -168,22 +168,12 @@ function shift_packet(string $p, float $delta): string
 
 function shift_ts(string $ts8, float $delta): string
 {
-    $u = unpack('Nsec/Nfrac', $ts8);
-    $sec  = (float) $u['sec'];
-    $frac = (float) $u['frac'];
-    $dsec = floor($delta);
+    [$shi, $slo, $fhi, $flo] = ts_words($ts8);
+    $sec  = $shi * 65536.0 + $slo;          // 浮点：3.9e9 量级，别用整数
+    $frac = $fhi * 65536.0 + $flo;
+    $dsec  = floor($delta);
     $dfrac = ($delta - $dsec) * 4294967296.0;
-    $frac += $dfrac;
-    $sec  += $dsec;
-    while ($frac >= 4294967296.0) {
-        $frac -= 4294967296.0;
-        $sec  += 1.0;
-    }
-    while ($frac < 0) {
-        $frac += 4294967296.0;
-        $sec  -= 1.0;
-    }
-    return pack('N2', (int) $sec & 0xFFFFFFFF, (int) round($frac) & 0xFFFFFFFF);
+    return ts_pack($sec + $dsec, $frac + $dfrac);
 }
 
 function upstream_keys(): array
@@ -323,12 +313,48 @@ function chrony(string $args): string
     return trim((string) @shell_exec(CHRONYC . ' ' . $args . ' 2>&1'));
 }
 
+/**
+ * NTP 时间戳（1900 年起的 64 位定点秒）在这台机器上怎么算，是这文件最容易踩空的地方：
+ * 现在约 3.9×10⁹ 秒，已经越过 32 位有符号整数上限（2.1×10⁹）。armv7（玩客云）上的 PHP
+ * 整数就是 32 位，(int) 转换与 unpack('N') 都会溢出，算出来的时间戳是错的。
+ * 所以全程只用 < 2^16 的整数做拼装：时间戳拆成 4 个 16 位字，需要加减时才升成浮点。
+ * 浮点在 3.9e9 量级仍有约 1 微秒分辨率，远超本项目的毫秒级需求。
+ */
+
+/** 8 字节时间戳 → [sec_hi, sec_lo, frac_hi, frac_lo]，每个都 < 2^16 */
+function ts_words(string $ts8): array
+{
+    $w = unpack('n4', substr($ts8, 0, 8));
+    return [(int) $w[1], (int) $w[2], (int) $w[3], (int) $w[4]];
+}
+
+/** [秒, 小数部分(0..2^32)] → 8 字节时间戳 */
+function ts_pack(float $sec, float $frac): string
+{
+    while ($frac >= 4294967296.0) { $frac -= 4294967296.0; $sec += 1.0; }
+    while ($frac < 0.0)           { $frac += 4294967296.0; $sec -= 1.0; }
+
+    $shi = (int) floor($sec / 65536.0);
+    $slo = (int) round($sec - $shi * 65536.0);
+    if ($slo >= 65536) { $shi += 1; $slo -= 65536; }
+
+    $fhi = (int) floor($frac / 65536.0);
+    $flo = (int) round($frac - $fhi * 65536.0);
+    if ($flo >= 65536) { $fhi += 1; $flo -= 65536; }
+    if ($fhi >= 65536) {                                  // 小数进位到秒
+        $fhi -= 65536; $slo += 1;
+        if ($slo >= 65536) { $slo -= 65536; $shi += 1; }
+    }
+
+    return pack('n4', $shi & 0xFFFF, $slo & 0xFFFF, $fhi & 0xFFFF, $flo & 0xFFFF);
+}
+
 function ntp_ts(): string
 {
-    $t   = microtime(true) + 2208988800.0;
-    $sec = (int) floor($t);
-    $fr  = (int) round(($t - $sec) * 4294967296.0);
-    return pack('N2', $sec, $fr);
+    $t    = microtime(true) + 2208988800.0;
+    $sec  = floor($t);
+    $frac = ($t - $sec) * 4294967296.0;
+    return ts_pack($sec, $frac);
 }
 
 /**

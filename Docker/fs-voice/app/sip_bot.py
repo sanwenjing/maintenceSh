@@ -1717,7 +1717,7 @@ def _sms_callback(num, body):
 _BOT_BY_NAME = {"小丽": "1004", "小明": "1005"}
 
 
-def _agent_add_task(num, body, due=None, to=None):
+def _agent_add_task(num, body, due=None, to=None, menu=None):
     # 同一件事、同一个点，账上已经有了就不再记一条。
     # 2026-12-06：一次通话里同一句被记了两遍（T031/T032），到点连打两通，
     # 主人以为它抽风。去重是执行层的事，不是替它判断这句话什么意思。
@@ -1737,7 +1737,8 @@ def _agent_add_task(num, body, due=None, to=None):
     except Exception as _e:
         log("查重出错：", _e)
     t = add_task(body, source="call", requester=num, due_text=(due or None),
-                 extra={"to": identity.digits_of(str(to or "")) or num})
+                 extra=dict({"to": identity.digits_of(str(to or "")) or num},
+                            **({"menu": menu} if menu else {})))
     try:
         d_hooks.emit("message.left", {
             "robot": VOICE_NAME, "from": str(num or ""),
@@ -1964,6 +1965,11 @@ def _t_task_add(args, ctx):
         _remember(ctx.get("num") or "", body, ctx.get("channel") or "call")
         return "这句话没时间点，我当话记下了，不当待办"
     to = identity.digits_of(str(args.get("to") or "")) or ctx.get("num")
+    # 要不要他按键回报结果（吃药这种）：菜单由他给，播报和按键都从这份菜单生成，
+    # 模型不再自己在话里写"按一"，那样说了没人接（2026-12-13 真机）。
+    menu = args.get("menu") if isinstance(args.get("menu"), dict) else {}
+    menu = {str(k).strip(): str(v).strip() for k, v in menu.items()
+            if str(k).strip() and str(v).strip() and str(k).strip() != "9"}
     # 同一件事模型换个说法就记成两条——让模型自己看账上有没有同一件（判断归模型）
     try:
         pend = [x for x in tasks_all() if x.get("status") == "pending"]
@@ -1979,9 +1985,13 @@ def _t_task_add(args, ctx):
                     keep, str(hit.get("due_at") or "不定时")[:16])
     except Exception as e:
         log("判重失败，照常记：", e)
-    t = _agent_add_task(ctx.get("num") or "", body, due, to)
+    t = _agent_add_task(ctx.get("num") or "", body, due, to, menu=menu or None)
     if not t:
         return "没记上"
+    if menu:
+        keys = "、".join("%s=%s" % (k, v) for k, v in sorted(menu.items()))
+        return "记下了：%s（%s）；到点会让他按键：%s、9=重听" % (
+            str(t.get("text") or body)[:40], str(t.get("due_at") or "不定时")[:16], keys)
     return "记下了：%s（%s）" % (str(t.get("text") or body)[:40], str(t.get("due_at") or "不定时")[:16])
 
 
@@ -2094,10 +2104,15 @@ def _register_tools():
         {"limit": {"type": "integer", "description": "最多几条，默认 8"}},
     )(_t_tasks_list)
     d_toolbox.tool(
-        "task_add", "记一件到点要办的事（打电话、提醒、通知）。时间要给绝对时刻。",
+        "task_add", "记一件到点要办的事（打电话、提醒、通知）。时间要给绝对时刻。"
+        "要他回报结果的（吃药吃了没、门窗关了没）就带 menu，到点这通会挂上按键菜单。"
+        "话里不许自己写“按 X 确认”——按键由 menu 生成。",
         {"text": {"type": "string", "description": "要办的事，一句话", "required": True},
          "due": {"type": "string", "description": "绝对时刻，如 2026-12-10 09:00；不定时空着"},
-         "to": {"type": "string", "description": "到点打给谁的分机号，如 1001"}},
+         "to": {"type": "string", "description": "到点打给谁的分机号，如 1001"},
+         "menu": {"type": "object",
+                  "description": "要他按键回报才给：{\"1\":\"吃了\",\"2\":\"没吃\"}。"
+                                 "9 固定是重听，不用写。"}},
     )(_t_task_add)
     d_toolbox.tool(
         "task_cancel", "把账上的一条待办取消掉（他改主意了、说别提醒了）。先 tasks_list 看清是哪条再给 id；"
@@ -3289,6 +3304,9 @@ class DTMFDetect:
         self.hi_fs = None
         self.run = 0
         self.held = None
+        # 这一帧像不像按键音（含差一点被挡下的）。按键态里靠它把双音从
+        # 语音通路里剔出去——不然按一下键就被当成"他说了句听不清的话"。
+        self.tone = False
 
     def _g(self, buf, f):
         w = 2.0 * 3.141592653589793 * f / SR
@@ -3300,9 +3318,15 @@ class DTMFDetect:
             s1 = s0
         return (s1 * s1 + s2 * s2 - c * s1 * s2) / len(buf)
 
-    def feed(self, pcm):
-        """喂一帧（20ms），认出来就返回那个键。"""
+    def feed(self, pcm, strict=False):
+        """喂一帧（20ms），认出来就返回那个键。
+
+        strict=True 用在按键态：那时说话不算数，只等键，所以可以更松一点
+        （连着两帧就算），反应快些；代价是偶尔把一段乐音认成键，但按键态
+        本来就要求对面别放音乐。
+        """
         n = len(pcm) // 2
+        self.tone = False
         if n < 80:
             return None
         import struct as _st
@@ -3326,15 +3350,18 @@ class DTMFDetect:
         # 所以低音门槛放宽到 0.25，再要求这两个音合起来占掉大半能量，别的频率没有戏。
         if rl < 0.25 or rh < 0.42 or (e[lo] + e[hi]) / tot < 0.55:
             # 差一点点的那些也报一句，好知道到底是没声音、还是频率不对
-            if rl > 0.18 and rh > 0.18 and not getattr(self, "quiet", 0):
-                import time as _t
-                _now = _t.time()
-                if _now - getattr(self, "last_dbg", 0) > 1.0:
-                    self.last_dbg = _now
-                    log("按键候选：%d/%d rms=%d r=%.2f/%.2f"
-                        % (lo, hi, int(rms), rl, rh))
+            if rl > 0.18 and rh > 0.18:
+                self.tone = True          # 像按键音，但没把握：别当说话
+                if not getattr(self, "quiet", 0):
+                    import time as _t
+                    _now = _t.time()
+                    if _now - getattr(self, "last_dbg", 0) > 1.0:
+                        self.last_dbg = _now
+                        log("按键候选：%d/%d rms=%d r=%.2f/%.2f"
+                            % (lo, hi, int(rms), rl, rh))
             self.run = 0
             return None
+        self.tone = True
         k = None
         for a, b, d in self.PAIRS:
             if a == lo and b == hi:
@@ -3347,7 +3374,7 @@ class DTMFDetect:
             self.run = 0
             return None
         self.run += 1
-        if self.run == 3:
+        if self.run >= (2 if strict else 3):
             self.held = k
             return k
         return None
@@ -3394,6 +3421,159 @@ class Talker(threading.Thread):
         # 这通的电平事实：结束交给模型看，增益它自己定
         self.audio = {"frames": 0, "loud": 0, "lv": 0.0, "lv2": 0.0,
                       "peak": 0, "asr": 0, "empty": 0}
+        # 按键态：一进来就只认键、不听话（见 enter_keys）。None 就是正常语音态。
+        self.key_mode = None
+        self.keys = DTMFDetect()   # 带内双音检测，按键态和正常态都用它
+        # 外呼就带菜单的通话：接通直接进按键态，不先寒暄再让人按键
+        self.key_phase_preset = None
+        self._flush = False       # 要清缓冲（切态时置上，采集循环看到就清）
+        self.tone_frames = 0      # 这一段里像按键音的帧数
+
+    # ---------- 按键态：只认键，不听话 ----------
+
+    def enter_keys(self, prompt, spec=None, on_digit=None, on_timeout=None,
+                   replay="9", timeout=8.0, max_replay=1, say_replay=True):
+        """进入按键态：先挂键、再念提示，然后只听双音。
+
+        进去以后说话一概不算数——不进 VAD、不切句、不识别，也就不会再有
+        "你按了键它说你没听清"这种事（2026-12-13 用户真机踩到）。
+        """
+        # 排队等着识别的那半句要丢掉，别等会儿插一句"没听清"
+        try:
+            while True:
+                self.jobs.get_nowait()
+        except Exception:
+            pass
+        if self.speaking or self.port.tx_len() > 0:
+            self.port.clear_tx()      # 提示要重念，别叠在旧话后面
+        self.early = None
+        self._flush = True
+        self.tone_frames = 0
+        self.miss = 0
+        self.key_mode = {"prompt": str(prompt or ""), "spec": spec or {},
+                         "on_digit": on_digit, "on_timeout": on_timeout,
+                         "replay": str(replay or ""), "timeout": float(timeout or 8.0),
+                         "max_replay": int(max_replay), "say_replay": say_replay,
+                         "tries": 0, "said": False, "spoke_at": 0.0,
+                         "drained_at": 0.0}
+        log("进按键态：%s" % "、".join(sorted((spec or {}).keys())) or "-")
+
+    def exit_keys(self, cut=False):
+        """回语音态。cut=True 表示把还没播完的提示掐掉。"""
+        if cut:
+            self.port.clear_tx()
+        self.key_mode = None
+        self._flush = True
+        self.tone_frames = 0
+        self.miss = 0
+        # 刚说出去的回执还在放，别急着把 speaking 清掉去听自己的回声
+        self.speaking = self.port.tx_len() > 0
+        log("回语音态")
+
+    def _push_text(self, text):
+        """只为按键态用：把一句提示合成好塞进播放缓冲，不阻塞等播完。"""
+        text = _clean_speech(text)
+        if not text:
+            return
+        try:
+            wav = vc.synthesize(text, rate=SR)
+            pcm, _ = vc.pcm_of_wav(wav) if wav else (b"", None)
+        except Exception as e:
+            log("按键提示合成失败：%s" % str(e)[:60])
+            return
+        if pcm:
+            self.port.push_tx(pcm)
+            self.speaking = True
+
+    def _keys_tick(self):
+        """按键态的心跳：没播完不管，播完开始数超时；重听次数到顶当超时。"""
+        kp = self.key_mode
+        if not kp:
+            return
+        if not kp["said"]:
+            kp["said"] = True
+            kp["spoke_at"] = time.time()
+            self._push_text(kp["prompt"])
+            return
+        if self.port.tx_len() > 0:
+            kp["drained_at"] = 0.0
+            return
+        if not kp["drained_at"]:
+            kp["drained_at"] = time.time()
+            return
+        if time.time() - kp["drained_at"] < kp["timeout"]:
+            return
+        if kp["tries"] < kp["max_replay"]:
+            kp["tries"] += 1
+            kp["drained_at"] = 0.0
+            kp["said"] = False
+            log("按键态没等到键，重放一遍（第 %d 次）" % kp["tries"])
+            return
+        log("按键态等到顶也没按键，按超时处理")
+        cb = kp.get("on_timeout")
+        self.exit_keys(cut=True)
+        if cb:
+            try:
+                cb()
+            except Exception as e:
+                log("按键超时回调出错：", e)
+
+    def _on_digit(self, d):
+        """一个键到了。按键态里由这一档的菜单说了算，语音态里走老路。"""
+        kp = self.key_mode
+        if kp:
+            log("按键态收到 %s" % d)
+            if kp["replay"] and str(d) == kp["replay"]:
+                kp["tries"] += 1
+                if kp["tries"] > kp["max_replay"]:
+                    log("重听次数到顶，当超时")
+                    cb = kp.get("on_timeout")
+                    self.exit_keys(cut=True)
+                    if cb:
+                        try:
+                            cb()
+                        except Exception as e:
+                            log("按键超时回调出错：", e)
+                    return
+                self.port.clear_tx()
+                kp["drained_at"] = 0.0
+                kp["said"] = False
+                log("重听（第 %d 次）" % kp["tries"])
+                self._push_text(kp["prompt"])
+                return
+            cb = kp.get("on_digit")
+            if cb:
+                self.port.clear_tx()      # 按了就停：提示别念完
+                try:
+                    if cb(d):
+                        self.exit_keys(cut=False)   # 回执已经塞进去了，别清
+                except Exception as e:
+                    log("按键回调出错：", e)
+                return
+            log("按键 %s 不在这档菜单里" % d)
+            return
+        # 语音态：先给这一通自己的按键规格，再给对话引擎
+        if self.on_key is not None:
+            try:
+                if self.on_key(d):
+                    return
+            except Exception as e:
+                log("按键处理出错：", e)
+        if self.engine is not None:
+            r = self.engine.handle_dtmf(d)
+            if r:
+                self.say(r)
+
+    def _engine_key(self, d):
+        """对话引擎请的按键：交给它办；它消化掉了（keys_wait 清空）这档就算完。"""
+        r = ""
+        try:
+            r = self.engine.handle_dtmf(d) or ""
+        except Exception as e:
+            log("引擎按键出错：", e)
+        if r:
+            self._push_text(r)
+        return getattr(self.engine, "keys_wait", None) is None
 
     def stop(self):
         self.alive = False
@@ -3464,7 +3644,7 @@ class Talker(threading.Thread):
                 time.sleep(0.05)
                 continue
             try:
-                if self.waiting and not self.speaking:
+                if self.waiting and not self.speaking and not self.key_mode:
                     el = time.time() - self.wait_since
                     if el >= hold.DELAY and self.port.tx_len() <= FRAME * 2:
                         # 攒够 40ms 就让出，别把缓冲顶满造成延迟
@@ -3503,6 +3683,9 @@ class Talker(threading.Thread):
         load_tune()
         self.port.clear_rx()
         greet = self.greet
+        if self.key_phase_preset:
+            # 这一通是带菜单的：不寒暄，开口就是"……吃了按1，没吃按2，重听按9"
+            greet = ""
         # 对面是机器人就不抢先开口：两边同时打招呼，声音叠在一起，
         # 自己的话被对方捡走录进识别（实测 1005 把 1004 的招呼和自己的招呼串成一句，
         # 然后一路「没听清，您贵姓」）。机器人之间由打的那一方先说。
@@ -3532,6 +3715,10 @@ class Talker(threading.Thread):
             self.say(greet)
             time.sleep(0.2)
             self.port.clear_rx()
+        if self.key_phase_preset:
+            self.enter_keys(**self.key_phase_preset)
+            self.key_phase_preset = None
+            self.port.clear_rx()
         if self.announce:
             while self.port.tx_len() > 0:
                 time.sleep(0.05)
@@ -3560,18 +3747,54 @@ class Talker(threading.Thread):
             try:
                 while not self.dtmf.empty():
                     d = self.dtmf.get_nowait()
-                    if self.on_key is not None:
-                        try:
-                            if self.on_key(d):
-                                continue
-                        except Exception as e:
-                            log("按键处理出错：", e)
-                    if self.engine is not None:
-                        r = self.engine.handle_dtmf(d)
-                        if r:
-                            self.say(r)
-            except Exception:
-                pass
+                    self._on_digit(d)
+            except Exception as e:
+                log("按键处理出错：", e)
+
+            # 对话引擎请了按键（ask_keys）：也进按键态，别一边等键一边听他说
+            if not self.key_mode and self.engine is not None:
+                w = getattr(self.engine, "keys_wait", None)
+                if w and time.time() - float(w.get("at") or 0) < 120:
+                    _do, _no = str(w.get("do_digit") or "1"), str(w.get("no_digit") or "0")
+                    self.enter_keys(
+                        str(w.get("say") or ""),
+                        spec={_do: 1, _no: 1, "2": 1},
+                        on_digit=lambda d: self._engine_key(d),
+                        replay="9", timeout=8.0, max_replay=1)
+
+            # 按键态：只认键，一句话都不听
+            if self.key_mode:
+                self._keys_tick()
+                buf = bytearray()
+                started = False
+                speech = 0
+                silence = 0
+                self.early = None
+                chunk = self.port.take_rx(FRAME)
+                if not chunk:
+                    time.sleep(0.01)
+                    continue
+                try:
+                    k = self.keys.feed(chunk, strict=True)
+                    if k:
+                        log("按键（带内）：", k)
+                        self.dtmf.put(k)
+                    if pcm_rms(chunk) < 200 and getattr(self.keys, "held", None):
+                        self.keys.release()
+                except Exception as e:
+                    log("按键检测出错：", e)
+                continue
+
+            # 切态（进按键态/回语音态）时清干净：半句残留不许带进新态，
+            # 否则你进按键前说的半句话，会在提示播完时突然冒出来被识别
+            if self._flush:
+                self._flush = False
+                buf = bytearray()
+                started = False
+                speech = 0
+                silence = 0
+                self.early = None
+                self.port.clear_rx()
 
             # 播完了就该重新听：speaking 只在 say() 里置 True，
             # 过去没有任何地方清它，机器人对机器人时这一通就永远听不进去。
@@ -3587,12 +3810,19 @@ class Talker(threading.Thread):
             try:
                 if not hasattr(self, "keys"):
                     self.keys = DTMFDetect()
-                k = self.keys.feed(chunk)
+                _armed = bool(getattr(self.engine, "keys_wait", None))
+                k = self.keys.feed(chunk, strict=_armed)
                 if k:
                     log("按键（带内）：", k)
                     self.dtmf.put(k)
+                    self.keys.release()
                 if pcm_rms(chunk) < 200 and getattr(self.keys, "held", None):
                     self.keys.release()
+                # 按键音不许进语音通路：进了就会被识别成空，记一次"没听清"，
+                # 按三次就自动挂断（2026-12-13 真机：按 1 被说听不清，最后自己挂了）
+                if getattr(self.keys, "tone", False):
+                    self.tone_frames += 1
+                    continue
             except Exception as e:
                 log("按键检测出错：", e)
             buf += chunk
@@ -3793,6 +4023,55 @@ class Talker(threading.Thread):
 
 
 
+_KEY_PLEDGE = re.compile(r"按\s*[0-9０-９一二三四五六七八九零?#*]")
+
+
+def _strip_key_pledge(say):
+    """播报里说了"按X"却没真挂按键，就把这几句剪掉——宁可不说，不许许空诺。
+
+    2026-12-13 真机：播报念了"吃了按一，退订请按零"，可这通根本没挂按键，
+    他按了 1 没人接，还把按键音喂给识别，三次"没听清"自己挂断了。
+    """
+    s = str(say or "").strip()
+    if not s or not _KEY_PLEDGE.search(s):
+        return s
+    parts = re.split(r"(?<=[。！？；\n])|(?<=，)", s)
+    keep = [p for p in parts if not _KEY_PLEDGE.search(p)]
+    out = "".join(keep).strip()
+    return out or s
+
+
+def _menu_line(menu):
+    """{"1":"吃了","2":"没吃"} → "吃了按 1，没吃按 2，重听请按 9。" """
+    seg = []
+    for k in sorted(menu.keys(), key=lambda x: str(x)):
+        if str(k) == "9":
+            continue
+        seg.append("%s按 %s" % (str(menu[k]), k))
+    seg.append("重听请按 9")
+    return "，".join(seg) + "。"
+
+
+def _menu_keys(menu, about=""):
+    """菜单变成这通电话的按键规格：按了就是"办"，不是"证据"。"""
+    spec = {}
+    for k, label in (menu or {}).items():
+        k = str(k).strip()
+        if not k or k == "9":
+            continue
+        spec[k] = {"event": "menu", "tag": str(label),
+                   "say": "记下了：%s。" % str(label),
+                   "remember": "到点提醒「%s」，他按了 %s：%s" % (
+                       str(about)[:30], k, str(label)),
+                   "hangup": True}
+    return spec
+
+
+def _menu_phase(prompt, timeout=8.0):
+    return {"prompt": str(prompt), "replay": "9",
+            "timeout": float(timeout), "max_replay": 1}
+
+
 def _due_line(text):
     """到点提醒开口那句话：由模型按事由现说，模板只兜底。"""
     try:
@@ -3842,7 +4121,7 @@ def _density_verdict(to, text, n):
 
 class BotCall(pj.Call):
     def __init__(self, acc, call_id=pj.PJSUA_INVALID_ID, outbound_text=None, job_id=None,
-                 brief=None, keys=None, callback=None):
+                 brief=None, keys=None, callback=None, phase=None):
         pj.Call.__init__(self, acc, call_id)
         self.talker = None
         self.engine = None
@@ -3855,6 +4134,7 @@ class BotCall(pj.Call):
         self._greeted = False
         self.created_at = time.time()
         self.keys_spec = keys or {}   # {"0": {"event": "unsub", "tag": "...", "say": "..."}}
+        self.phase = phase or None    # 带菜单的通话：{"prompt":..., "replay":"9", "timeout":8}
         self.key_cb = callback or ""  # 按了之后 POST 给谁
         if self.keys_spec:
             log("这通收按键：%s%s" % (list(self.keys_spec), "（有回传地址）" if self.key_cb else ""))
@@ -3902,10 +4182,40 @@ class BotCall(pj.Call):
         say = str(spec.get("say") or "")
         if say and self.talker:
             self.talker.say(say)
+        note = str(spec.get("remember") or "")
+        if note:
+            try:
+                _remember(identity.digits_of(self.peer) or "", note, "call")
+            except Exception as e:
+                log("按键记忆失败：", e)
         if spec.get("hangup") and self.talker:
             # 不能马上挂：那句话还没播完，对方一个字都听不见就掉线了（真机踩到）
             threading.Thread(target=self._hangup_after_say, daemon=True).start()
         return True
+
+    def _key_timeout(self):
+        """按键菜单等到顶也没按键：记一笔未确认，说一句就收线。
+
+        宁可记"未确认"，也不能默认成"他做了"——这通电话的全部意义就在这一位上。
+        """
+        ev = {"at": store.now_str(), "digit": "", "event": "no_key",
+              "peer": identity.digits_of(self.peer) or str(self.peer or ""),
+              "job": str(self.job_id or ""), "tag": "未确认", "spec": {}}
+        try:
+            store.append_jsonl("keyevents.jsonl", ev)
+        except Exception as e:
+            log("按键留痕失败：", e)
+        log("按键菜单没等到按键，记未确认")
+        report("key_timeout", ev)
+        if self.key_cb:
+            threading.Thread(target=_post_json, args=(self.key_cb, ev),
+                             daemon=True).start()
+        try:
+            if self.talker:
+                self.talker._push_text("没听到按键，我先挂了，回头您再说。")
+        except Exception:
+            pass
+        threading.Thread(target=self._hangup_after_say, daemon=True).start()
 
     def _hangup_after_say(self):
         t = self.talker
@@ -4334,6 +4644,18 @@ class BotCall(pj.Call):
         self.talker.call = self
         if self.keys_spec:
             self.talker.on_key = self._on_key
+        if self.phase:
+            # 带菜单的通话：接通就进按键态，念完菜单只听键
+            self.talker.key_phase_preset = {
+                "prompt": str(self.phase.get("prompt") or self.outbound_text or ""),
+                "spec": self.keys_spec or {},
+                "on_digit": self._on_key,
+                "on_timeout": self._key_timeout,
+                "replay": str(self.phase.get("replay") or "9"),
+                "timeout": float(self.phase.get("timeout") or 8.0),
+                "max_replay": int(self.phase.get("max_replay") if
+                                  self.phase.get("max_replay") is not None else 1)}
+            log("这通走按键菜单，接通直接进按键态")
         self.talker.peer = self.peer
         self.talker.outbound_text = self.outbound_text or ""
         try:
@@ -4795,8 +5117,9 @@ class Bot:
             _item = self.jobs.get()
             to, text, job_id = _item[:3]
             keys, callback = (_item[3], _item[4]) if len(_item) > 3 else (None, "")
+            phase = _item[5] if len(_item) > 5 else None
             try:
-                self._call_out(to, text, job_id, keys, callback)
+                self._call_out(to, text, job_id, keys, callback, phase)
             except Exception as e:
                 log("外呼失败：", e)
                 try:
@@ -4804,7 +5127,8 @@ class Bot:
                 except Exception:
                     pass
 
-    def call_out(self, to, text, priority="normal", job_id=None, keys=None, callback=None):
+    def call_out(self, to, text, priority="normal", job_id=None, keys=None, callback=None,
+                 phase=None):
         # 拨之前先看能不能打：免打扰、日上限。不能打就排队，不硬打。
         num = identity.digits_of(to)
         _ = priority
@@ -4813,7 +5137,7 @@ class Bot:
         if str(num) in _robot_exts():
             log("机器人互打 %s，不看免打扰" % to)
             log("外呼参数：%s keys=%s cb=%s" % (to, list((keys or {}).keys()) or "无", bool(callback)))
-            self.jobs.put((to, text, job_id, keys, callback))
+            self.jobs.put((to, text, job_id, keys, callback, phase))
             return {"queued": False}
         pid, _why = identity.resolve(num)
         if pid:
@@ -4837,10 +5161,10 @@ class Bot:
                     return {"queued": True, "reason": "这一小时打得有点密，我等一会儿再打"}
             policy.bump_attempts(pid)
         log("外呼参数：%s keys=%s cb=%s" % (to, list((keys or {}).keys()) or "无", bool(callback)))
-        self.jobs.put((to, text, job_id, keys, callback))
+        self.jobs.put((to, text, job_id, keys, callback, phase))
         return {"queued": False}
 
-    def _call_out(self, to, text, job_id=None, keys=None, callback=None):
+    def _call_out(self, to, text, job_id=None, keys=None, callback=None, phase=None):
         prm = pj.CallOpParam(True)
         prm.opt.audioCount = 1
         prm.opt.videoCount = 0
@@ -4854,7 +5178,11 @@ class Bot:
         try:
             _b = build_brief(to, text=text, job_id=job_id)
             _o = str(_b.get("opening") or "")
-            if _o:
+            if _o and phase:
+                # 按键菜单的一通：开场白由菜单拼，不能被备课的开口话顶掉，
+                # 否则播报里少了"按几"，人按了没人接
+                log("这一通带按键菜单，备课开场不覆盖播报")
+            elif _o:
                 log("开场按备课改：%s" % _o)
                 text = _o
         except Exception as e:
@@ -4865,7 +5193,7 @@ class Bot:
         except Exception as e:
             log("记播报原文失败：", e)
         call = BotCall(_acc, outbound_text=text, job_id=job_id, brief=_b,
-                       keys=keys, callback=callback)
+                       keys=keys, callback=callback, phase=phase)
         self.calls[id(call)] = call
         log("外呼 %s，播报：%s" % (to, text))
         call.makeCall(_target_uri(to), prm)
@@ -5402,9 +5730,16 @@ def _task_tick():
         return
 
     # 电话来的事：打；打不成就补一条短信，别让它悄悄消失
-    code, body = _self_post("/notify", {"to": num, "text": say[:200],
-                                        "priority": "normal",
-                                        "ref": "task-%s" % tid})
+    # 菜单型待办（吃药这种要他回报结果的）：这通挂按键，播报和按键用同一份菜单生成
+    menu = t.get("menu") or (t.get("extra") or {}).get("menu") or {}
+    if not isinstance(menu, dict):
+        menu = {}
+    say = _strip_key_pledge(say)
+    payload = {"to": num, "text": say[:200], "priority": "normal",
+               "ref": "task-%s" % tid}
+    if menu:
+        payload["menu"] = {str(k): str(v) for k, v in menu.items()}
+    code, body = _self_post("/notify", payload)
     if code == 202:
         done_task(tid, "已回电：%s" % say[:60])
         log("待办 %s 已自办，回电 %s" % (tid, num))
@@ -6306,7 +6641,17 @@ class Handler(BaseHTTPRequestHandler):
             if job.get("state") != "queued":
                 self._ok(jobstore.public(job), 202)
                 return
-            r = BOT.call_out(to, text, priority, job_id=job["job_id"])
+            # 带菜单的一通：按键规格和播报同源，按了就是办（1 吃了 / 2 没吃 / 9 重听）。
+            # 播报末尾的"按几"由菜单生成，来的人口述里写没写都不算数。
+            _menu = d.get("menu") if isinstance(d.get("menu"), dict) else {}
+            _base = _strip_key_pledge(text).rstrip("。，！ ") if _menu else text
+            if _menu:
+                text = (_base + "。" if _base else "") + _menu_line(_menu)
+                text = text[:200]
+            _keys = _menu_keys(_menu, _base) if _menu else None
+            _phase = _menu_phase(text) if _menu else None
+            r = BOT.call_out(to, text, priority, job_id=job["job_id"],
+                             keys=_keys, phase=_phase)
             if r.get("queued"):
                 jobstore.mark_failed(job["job_id"], "quiet_hours")
                 self._err(409, "quiet_hours", r.get("reason") or "这会儿不该打扰")

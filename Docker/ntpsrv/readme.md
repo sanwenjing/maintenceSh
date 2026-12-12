@@ -9,7 +9,7 @@
 
 | 项 | 值 |
 |---|---|
-| 镜像 | `repo.local.com/ntpsrv:0.3.1`、`:0.3.1-nogit20261212` |
+| 镜像 | `repo.local.com/ntpsrv:0.3.1`、`registry.cn-hangzhou.aliyuncs.com/sanwenjing/ntpsrv:0.3.1`；另有 `:0.3.1-nogit20261212` |
 | 底座 | `repo.local.com/alpine:v3.23`（内网源，无 glibc） |
 | 体积 | **42.4MB** |
 | 构建参数 | `BUILD_ID` / `BUILD_COMMIT` / `BUILD_TIME` → `/etc/ntpsrv-build.json`，面板页脚与 `/healthz` 都读它 |
@@ -177,4 +177,4 @@ docker exec ntpsrv php83 /html/cli.php recovery
 - 面板不做 HTTPS；仅限内网，要暴露就前面加反代。
 - **`standalone` 下没有"真理"**：时间来自宿主时钟自由运行 + drift 修正，会漂。它解决的是"没有外网也要有个能对上号的时钟"，不是"高精度"。
 - **手动偏移是"整段平移"**：授出去的时间与真实时间之间是固定差值，不修正宿主的漂移速率。要长期准确，还是得让它偶尔连一次上游。
-- 未 push 到 registry。
+- 镜像已推两处：内网 `repo.local.com/ntpsrv:0.3.1`、阿里云 `registry.cn-hangzhou.aliyuncs.com/sanwenjing/ntpsrv:0.3.1`（同一 digest `sha256:5846…4193`）。源码在 `github.com/sanwenjing/maintenceSh` 的 `Docker/ntpsrv/`。

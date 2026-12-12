@@ -1,0 +1,21 @@
+services:
+  ntpsrv:
+    image: ${IMAGE:-repo.local.com/ntpsrv:0.3.1}
+    container_name: ntpsrv
+    restart: unless-stopped
+    ports:
+      - "${NTP_BIND:-0.0.0.0}:${NTP_PORT:-123}:123/udp"
+      - "${WEB_BIND:-0.0.0.0}:${WEB_PORT:-8088}:80"
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - SETUP_WINDOW=${SETUP_WINDOW:-300}
+      - GATE_POLICY=${GATE_POLICY:-strict}
+      - MANUAL_HOLDOFF_SEC=${MANUAL_HOLDOFF_SEC:-2}
+      - GATE_MAX_AGE=${GATE_MAX_AGE:-48}
+      - FAILOVER_AGE=${FAILOVER_AGE:-36}
+      - GATE_MODE=${GATE_MODE:-drop}
+    volumes:
+      - ${DATA_DIR:-/srv/ntpsrv}:/data
+    # 不需要 --cap-add SYS_TIME：容器不改宿主时钟（chronyd -x），
+    # 手动校时改的是"授出去的时间戳"，不是宿主系统时钟。
+    # 精度上限等于宿主时钟本身，详见 readme「已知取舍」。

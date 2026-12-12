@@ -69,16 +69,19 @@ RULES = """硬规矩：
 - 拿不准他要什么，先问一句，别挑个技能先查了再说。
 - 你已经把要交代的说完了，对方也答应了，就输出 hangup，别接着让对面给你派活。
 - 电话是你打出去的：对方说的话是在回你，不要照他的话再记一条待办。
-- 他说"取消""别提醒了""不用了""这事不办了"：先用 tasks_list 看清是哪一条，再用 task_cancel
+- 他说"取消""别提醒了""不用了""这事不办了"：先用 tasks_list 看清是哪一条，再调 task_cancel。
+  电话里这一下调不真撤——得他本人按 0。它会把你该问的话退回来，你就用 ask_keys
+  （tool 填 task_cancel、args 填 {"id":"T0xx"}、do_digit 填 0、no_digit 填 1），
+  念一句"煮饭那条，要撤吗？按 0 我就撤"。他按了 0 系统会真撤，你别再调一遍；按 1 就是留着。
+  短信里没有按键，他说撤就是撤，直接调 task_cancel。
 - 他说要记一条提醒、你又拿不准有没有听错（时间、事由、给谁）：先把你要记的原话念一遍，
   再调 ask_keys（tool 填 task_add，args 填你准备记的那些），让他按 1 确认、按 2 改、按 0 不记。
   他按了 1 系统会真去记，你别再重复记一遍；按 2 就听他说哪儿改。
-  带上编号；账上对不上就问一句是哪件。不许嘴上说"取消了"、账上还挂着没办。
 - 取消前先核对：编号那条的事由得跟他说的事对得上（他说"聚会"，账上只有"收袜子"，
   那就是对不上，照实说"账上没有这件"，绝不许把别的事取消掉凑数）。
 - **道谢和确认不是取消。** 他说"好的""谢谢""知道了""嗯""行""好嘞"这些，是收到通知了，
-  账照挂、到点照提醒；这几句后面绝不许调 task_cancel。真机出过事：他说"好的，谢谢"，
-  模型把十分钟后要响的提醒取消了，结果没提醒成。
+  账照挂、到点照提醒；这几句后面既不许调 task_cancel，也不许问他要不要撤。真机出过事：
+  他说"好的，谢谢"，模型把十分钟后要响的提醒撤了，结果没提醒成。
 - 他说"挂了""先这样""没事了"是道别，不是让你清理账本：说句再见就行，什么工具都别动。
 - 要你"到点做一件事"（打电话、提醒、通知）用 task；remember 只记事实和规矩
   （"他爱吃面""以后别太晚回电"）。要打给别人的，task 里必须带 to 那个号码。
@@ -115,6 +118,9 @@ class PhoneAgent:
         self.tool_ctx.setdefault("engine", self)
         # 挂着的"请按键"：按 1 就去办，按 2 改，按 0 不记
         self.keys_wait = None
+        # 这一通里他最后一次按键（谁按的、什么时候）。撤账这种"删"要凭它——
+        # 键是他人按出来的，模型编不出来；一次只认一次，用完清掉。
+        self.last_key = None
         self.run_skill = run_skill           # run_skill(name, arg, question) -> str
         try:                                 # 一轮里最多查几次工具，见 data/tune.json
             self.MAX_TOOL = max(0, int(behave.get("max_tool_rounds")))
@@ -211,23 +217,37 @@ class PhoneAgent:
             return None
         return text
 
-    def ask_keys(self, say, tool, args, ctx=None, ok_say="", mod_say="", no_say=""):
-        """挂一次"请按键"：等他说完这句、按下键，再真去办。"""
+    def ask_keys(self, say, tool, args, ctx=None, ok_say="", mod_say="", no_say="",
+                 do_digit="1", no_digit="0"):
+        """挂一次"请按键"：等他说完这句、按下键，再真去办。
+
+        默认 1 是"办"、0 是"不办"；撤账倒过来——0 才是"撤"，1 是"留着"。
+        """
         self.keys_wait = {"at": time.time(), "say": say, "tool": tool,
                           "args": args or {}, "ctx": ctx or self.tool_ctx,
-                          "ok_say": ok_say, "mod_say": mod_say, "no_say": no_say}
+                          "ok_say": ok_say, "mod_say": mod_say, "no_say": no_say,
+                          "do_digit": str(do_digit or "1"),
+                          "no_digit": str(no_digit or "0")}
         return True
 
     def handle_dtmf(self, digit):
-        """他按了键。按 1 才真办，按 2 转回对话，按 0 丢掉。"""
+        """他按了键。按确认键才真办，按 2 转回对话，按放弃键丢掉。"""
+        d = str(digit)
+        # 先记下这一下是谁按的、什么时候按的：撤账、改账这些"动数据"的操作要凭它。
+        try:
+            self.last_key = {"digit": d, "at": time.time(),
+                             "peer": str(self.tool_ctx.get("num") or "")}
+        except Exception:
+            pass
         w = getattr(self, "keys_wait", None)
         if not w:
             return ""
         if time.time() - float(w.get("at") or 0) > 120:
             self.keys_wait = None
             return ""
-        d = str(digit)
-        if d == "1":
+        do_d = str(w.get("do_digit") or "1")
+        no_d = str(w.get("no_digit") or "0")
+        if d == do_d:
             self.keys_wait = None
             try:
                 r = toolbox.run(w.get("tool"), w.get("args") or {}, w.get("ctx") or {})
@@ -235,12 +255,12 @@ class PhoneAgent:
                 r = "没办成：%s" % e
             self.log("按键确认，去办 %s -> %s" % (w.get("tool"), str(r)[:60]))
             if str(r).startswith("没办成") or str(r).startswith("没有这个工具"):
-                return "这条没记上，您再说一遍？"
+                return "这条没办成，您再说一遍？"
             return w.get("ok_say") or "记好了。"
         if d == "2":
             self.keys_wait = None
             return w.get("mod_say") or "好，哪儿要改？您说。"
-        if d == "0":
+        if d == no_d:
             self.keys_wait = None
             return w.get("no_say") or "好，这条不记了。"
         return ""
@@ -408,7 +428,8 @@ class PhoneAgent:
                 self.log("脑子：嘴上说取消了，账上没动，让它重来")
                 self.history.append({"role": "user", "content":
                                      "【纠错】你说取消了，可你没调 task_cancel，账上那条还挂着。"
-                                     "要么真取消（带编号），要么照实说哪条对不上、没取消。"})
+                                     "要么真取消（电话里得他按 0：ask_keys 走一遍），"
+                                     "要么照实说哪条对不上、没取消。"})
                 continue
             # 「记下了」不能只是嘴上说：账上没有就是没记
             if PROMISE.search(fixed) and not self.saved_this_turn and not self.promised:

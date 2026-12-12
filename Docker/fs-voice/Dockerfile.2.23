@@ -1,0 +1,22 @@
+# fs-voice 2.23 —— 2.14 底座 + 撤账要本人按 0
+#
+# 相对 2.22：
+#   * 2.22 那道"取消要带原话"的护栏还是代码在核句子，模型把"好的，谢谢"当原话照样能过。
+#     2026-12-12 真机就是这么丢掉煮饭提醒的。
+#   * 改成按键确认：电话里 task_cancel 不直接撤，把"该问他什么"退回给模型，
+#     模型用 ask_keys（do_digit=0）念一遍，他本人按 0 才撤；一次 0 只撤这一次。
+#   * 谁在撤：只认账的主人。1001/1002/1003 按人认（p_1001 号段），别人的账不动。
+#   * 短信没有按键：号码是注册过的他本人，他说撤就是撤，由模型判断。
+#   * ask_keys 支持 do_digit / no_digit，撤账时 0=撤、1=留着；记账仍是 1=记、0=不记。
+#
+FROM repo.local.com/fs-voice:2.14
+COPY app/ /opt/voice/app/
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+LABEL org.opencontainers.image.version=$BUILD_ID \
+      org.opencontainers.image.revision=$BUILD_COMMIT \
+      org.opencontainers.image.created=$BUILD_TIME
+RUN printf '{"name":"fs-voice","version":"%s","commit":"%s","built":"%s"}\n' \
+      "$BUILD_ID" "$BUILD_COMMIT" "$BUILD_TIME" > /etc/voice-build.json \
+ && rm -f /opt/voice/app/darling/*.bak.* /opt/voice/app/*.bak.*

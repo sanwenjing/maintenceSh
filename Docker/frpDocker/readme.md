@@ -3,7 +3,11 @@
 把本机端口挂到 frps，并让 Host 后台（`modules/host`「远程主机」）管起来。
 容器**不接受任何入站连接**：frpc 只出站，管理面 7400 绑回环，配置由中心下发。
 
-镜像 `repo.local.com/alpine-frp:0.69.1`，容器 `frpc`，目录 `/root/git/maintenceSh/Docker/frpDocker/`。
+镜像 `repo.local.com/alpine-frp:1.0.0`，容器 `frpc`，目录 `/root/git/maintenceSh/Docker/frpDocker/`。
+
+> **tag 语义**：`1.0.0` 是**发布版本**（我们自己的号），不是 frp 版本。
+> 里面装的 frp 是什么版本由 `frpc -v` 现读后上报，两者刻意分开 ——
+> 否则「frp 没升级但 agent 改了」和「frp 升级了」在后台看不出区别。
 
 ## 结构
 
@@ -32,6 +36,50 @@ PID 1  entrypoint.sh
 
 出站：`serverAddr:serverPort`（默认 7000）+ 各隧道 `remotePort` + `hostadd.php`。
 
+## 版本与构建信息（build.json）
+
+镜像里有一份 `/etc/frp/build.json`，**构建期写入**，agent 只读不猜：
+
+```json
+{
+  "agent": "0.2.0",
+  "frpc": "0.69.1",
+  "image": "repo.local.com/alpine-frp:1.0.0",
+  "image_version": "1.0.0",
+  "build_commit": "a542aa3",
+  "built_at": "2026-12-13T06:42:52+08:00"
+}
+```
+
+- `frpc` 是构建时 `frpc -v` 的结果；**心跳里的 `frpc_version` 是运行时再执行一次 `frpc -v`**（每次心跳都读，不缓存），读不到才退到 build.json，还读不到就留空字符串。
+- `image` 是构建时指定的规范名。容器里看不到自己被 tag 成什么，所以只能构建期给；事后 retag（`1.0.0-a542aa3`、别名 `alpine-frps`）**不会**改写它。
+- `build_commit` 取 `git rev-parse --short HEAD`，工作区不干净时带 `-dirty`，事后能判断"这个镜像是不是那版代码"。
+- 文件缺失或 JSON 坏掉：六个字段全空，心跳照常，**不会填 `unknown`、不会报错退出**。
+
+心跳字段（`action=frp_state`）里对应的六个：`agent_version`、`frpc_version`、`frpc_image`、`image_version`、`build_commit`、`built_at`。
+容器启动日志里有一行自检，装完直接对：
+
+```
+[i] 自检 frpc_version=0.69.1 frpc_image=repo.local.com/alpine-frp:1.0.0 build_commit=a542aa3 built_at=2026-12-13T06:42:52+08:00
+```
+
+## 构建
+
+```bash
+docker build -t repo.local.com/alpine-frp:1.0.0 \
+  --build-arg FRP_VERSION=0.69.1 \
+  --build-arg AGENT_VERSION=0.2.0 \
+  --build-arg BUILD_ID=1.0.0 \
+  --build-arg BUILD_COMMIT="$(git rev-parse --short HEAD)" \
+  --build-arg BUILD_TIME="$(date +%Y-%m-%dT%H:%M:%S%:z)" \
+  --build-arg IMAGE_REF=repo.local.com/alpine-frp:1.0.0 \
+  --build-arg IMAGE_VERSION=1.0.0 \
+  .
+```
+
+`BUILD_TIME` 必须走 build-arg，不能在 Dockerfile 里 `date`：层缓存命中时会停在第一次构建的时刻。`IMAGE_VERSION` 可省，省了就从 `IMAGE_REF` 的 tag 推。
+单元测试跑在 builder 阶段，不过不出镜像。
+
 ## 目录与挂载
 
 | 宿主机 | 容器内 | 读写 | 内容 |
@@ -56,7 +104,7 @@ docker exec frpc wget -qO- http://127.0.0.1:7400/api/status
 |---|---|---|
 | `FRP_API_URL` | 空 | 后台 `hostadd.php` 绝对地址；空则纯转发、不上报 |
 | `FRP_API_KEY` | 空 | 设备 Key `hk_xxx`，scope=agent，绑定 hostname |
-| `FRP_HOSTNAME` | 容器 hostname | 自报的机器名；后台按 Key 绑定的名字认人。与容器 hostname 不同只打一行提示，**照样上报**（0.1.1 起） |
+| `FRP_HOSTNAME` | 容器 hostname | 必须与 Key 绑定的主机名一致，不一致时**拒绝上报**并打日志 |
 | `FRP_SERVER_ID` | 0 | 当前连接的服务端 id（上报给后台用） |
 | `FRP_SERVER_ADDR` | 空（首次启动必填） | frps 地址，仅用于生成首份配置 |
 | `FRP_SERVER_PORT` | 7000 | frps 端口 |
@@ -73,7 +121,6 @@ docker exec frpc wget -qO- http://127.0.0.1:7400/api/status
 - **状态词是 `running`**。按 `online` 判会一直 unhealthy。
 - **`/api/reload` 只认 GET**。POST 返回 405，且错误信息只有一句 Method Not Allowed，很容易误判成"热加载坏了"。
 - **`remotePort` 撞车**：`/api/status` 里该隧道 `error`，frpc 日志 `port already used`。端口唯一性必须由后台写库前管住（`host_tunnel` 上的唯一索引）。
-- **机器改个名就静默不上报**（0.1.0 的坑，0.1.1 修）：agent 曾要求 `FRP_HOSTNAME` 等于容器 hostname，否则只打一行 `[!]` 就不上报 —— 症状是**隧道照通、后台永远离线**，日志里那句提示混在 frpc 的正常输出里，极难发现。现在身份归 Key，hostname 只做自报，不一致只提示、不拦。
 
 ## 已知取舍
 
@@ -82,4 +129,3 @@ docker exec frpc wget -qO- http://127.0.0.1:7400/api/status
 - **删隧道走重启而非热加载**：热加载加/改没问题，删掉一条在个别版本上可能残留，重启最干净，代价是那一瞬间全断。
 - **换服务端必然瞬断**：`serverAddr/port/token` 不在热加载范围内，只能重启；后台为此必须同时下发 `restart`。
 - **失败不自动重试同一版**：一版应用失败后记住 `failedRev`，等后台改版本再试，避免每 60 秒重启一次来回抖动。
-- **frps 镜像不带 agent**：服务端是落点、不是被管的机器，后台用 `fsockopen` 探活即可。

@@ -1820,6 +1820,34 @@ def _t_task_cancel(args, ctx):
             return "这是跟同事机器人在通话，账我不动"
     except Exception:
         pass
+    # 护栏：取消是一种"删"，必须有他亲口说的依据。模型常把"好的，谢谢"当"这条不用了"，
+    # 2026-12-12 真机上十分钟后要响的煮饭提醒就这么被取消了。这里只核对"这句话他确实说过"，
+    # 语义仍然是模型判断的——但它不能凭感觉动账。
+    quote = str(args.get("quote") or "").strip()
+    if not quote:
+        return ("要取消得带他说的原话（quote），我核一下。他要是没明说取消，就别动账，"
+                "照旧挂着、到点照提醒。")
+    said = ""
+    try:
+        eng = ctx.get("engine")
+        turns = list(getattr(eng, "turns", []) or [])[-8:]
+        said = "".join(turns)
+    except Exception:
+        said = ""
+    _norm = lambda x: "".join(ch for ch in str(x or "")
+                              if ch not in " \t\r\n，。！？!?、；;：:\"'“”‘’（）()…—-")
+    # 这句话本身得带取消的意思。"好的""谢谢""知道了"是收讫语，不可能构成取消的依据——
+    # 这里只核验"证据有没有取消语义"，什么时候该取消仍然由模型判断。
+    _CANCEL_WORDS = ("取消", "别提醒", "不用", "不要", "不提醒", "别打", "删", "撤",
+                     "停", "算了", "不办", "不记", "免了", "甭")
+    if not any(w in quote for w in _CANCEL_WORDS):
+        log("取消被挡（原话没有取消意思）：%r" % quote[:20])
+        return ("这句话不是说他不要这条，我不取消——账照挂、到点照提醒。"
+                "他要是只是道谢或确认收到，就这样回他，别再提取消。")
+    if not said or _norm(quote) not in _norm(said):
+        log("取消被挡：他这轮没说过这句 %r" % quote[:20])
+        return ("他没说过这句话，我不取消——账照挂、到点照提醒。"
+                "他要是只是道谢或确认收到，就这样回他，别再提取消。")
     tid = str(args.get("id") or "").strip().upper()
     pend = [t for t in (tasks_all() or []) if t.get("status") == "pending"]
     if not pend:
@@ -2014,7 +2042,12 @@ def _register_tools():
     d_toolbox.tool(
         "task_cancel", "把账上的一条待办取消掉（他改主意了、说别提醒了）。先 tasks_list 看清是哪条再给 id；"
         "编号那条的事由必须跟他说的事对得上，对不上就别调，照实说账上没有这件。要全取消给 ALL。",
-        {"id": {"type": "string", "description": "待办编号，如 T055；全部取消填 ALL", "required": True}},
+        {"id": {"type": "string", "description": "待办编号，如 T055；全部取消填 ALL",
+                "required": True},
+         "quote": {"type": "string",
+                   "description": "他明确说不要这条的原话，逐字抄（如“别提醒了”“这个不用了”）。"
+                                  "他说“好的”“谢谢”“知道了”不算，别抄这些。",
+                   "required": True}},
         write=True, danger="删掉他就收不到提醒了",
     )(_t_task_cancel)
     d_toolbox.tool(

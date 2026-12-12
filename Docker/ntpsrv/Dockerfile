@@ -35,6 +35,7 @@ RUN sed -i "s|https://dl-cdn.alpinelinux.org|http://repo.local.com:8080|g" /etc/
         php83-session \
         php83-mbstring \
         php83-json \
+        php83-ctype \
         chrony \
         tzdata && \
     ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && \

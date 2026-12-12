@@ -394,8 +394,9 @@ function ntp_probe(string $host, int $port = 123, float $timeout = 2.0): array
     $refid   = substr($resp, 12, 4);
     $refid   = ctype_print($refid) ? $refid : (ord($refid[0]) . '.' . ord($refid[1]) . '.' . ord($refid[2]) . '.' . ord($refid[3]));
 
-    $u = unpack('Nsec/Nfrac', substr($resp, 40, 8));
-    $t3 = $u['sec'] + $u['frac'] / 4294967296.0 - 2208988800.0;
+    // 时间戳走 4 个 16 位字：armv7 的 32 位 PHP 上 unpack('N') 会溢出（见 gate.php 同一段注释）
+    $w  = unpack('n4', substr($resp, 40, 8));
+    $t3 = ($w[1] * 65536.0 + $w[2]) + ($w[3] * 65536.0 + $w[4]) / 4294967296.0 - 2208988800.0;
     $offset = $t3 - ($t1 + $t4) / 2;    // 用本地到达/离开时刻近似，足够判断可用性
 
     return [

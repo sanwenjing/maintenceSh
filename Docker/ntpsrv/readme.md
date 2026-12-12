@@ -1,4 +1,4 @@
-# ntpsrv — 带大屏与 Web 面板、上游失联即拒服的局域网 NTP 服务器（0.3.1）
+# ntpsrv — 带大屏与 Web 面板、上游失联即拒服的局域网 NTP 服务器（0.3.2）
 
 ## 1. 定位
 
@@ -9,9 +9,9 @@
 
 | 项 | 值 |
 |---|---|
-| 镜像 | `repo.local.com/ntpsrv:0.3.1`、`registry.cn-hangzhou.aliyuncs.com/sanwenjing/ntpsrv:0.3.1`；另有 `:0.3.1-nogit20261212` |
+| 镜像（amd64） | `repo.local.com/ntpsrv:0.3.2`、`registry.cn-hangzhou.aliyuncs.com/sanwenjing/ntpsrv:0.3.2`；另有 `:0.3.2-nogit20261212` |
 | 底座 | `repo.local.com/alpine:v3.23`（内网源，无 glibc） |
-| 体积 | **42.4MB** |
+| 体积 | amd64 **42.4MB**；armv7 **28.4MB** |
 | 构建参数 | `BUILD_ID` / `BUILD_COMMIT` / `BUILD_TIME` → `/etc/ntpsrv-build.json`，面板页脚与 `/healthz` 都读它 |
 | 进程 | nginx（PID 1）+ php-fpm83 + chronyd + gate.php + syslogd |
 | 需要的内核能力 | **无**。chronyd 以 `-x` 运行，只转发不改宿主时钟 |
@@ -71,10 +71,42 @@
 - **它只改授出的时间**：宿主 `date`、容器日志时间都不变，`chronyc tracking` 看到的本机偏差也不变——这是刻意的，容器没有 `CAP_SYS_TIME`，真改宿主会连带影响这台机器上跑的其他东西。
 - 代价：偏差到小时级时，部分挑剔的客户端（如 w32time）会判"时间差太大"直接拒收。
 
-```bash
+```sh
 docker exec ntpsrv php83 /html/cli.php policy            # 查看当前策略
 docker exec ntpsrv php83 /html/cli.php policy standalone # 应急切纯内网模式（等价于面板操作）
 ```
+
+## 4.6 armv7（玩客云）版本
+
+镜像：`repo.local.com/ntpsrv:0.3.2-armv7`（28.4MB，`arch=arm variant=v7`）。
+
+**它和 amd64 版的唯一源码差异是构建方式**：玩客云的 Amlogic S805 是 32 位 ARMv7，而这台构建机
+拉不到 docker hub、装不了 qemu，任何 `RUN` 里执行 arm 二进制都会直接失败。所以 armv7 版走
+「交叉装包 + import」，脚本是 `build-armv7.sh`：
+
+1. 从阿里云镜像站取 `alpine-minirootfs-3.23.0-armv7.tar.gz` 铺底座（空 rootfs 里没有 busybox 和 `/etc/passwd`）；
+2. 用 amd64 的 `apk --arch armv7 --root ... --no-scripts` 把 arm 包装进去——apk 只是下载解压，不执行 arm 代码；
+3. `--no-scripts` 跳过了各包的 install 脚本，所以 `nginx`、`chrony` 两个用户要在文件层面补；
+4. 配置改动全部用文件操作复刻 Dockerfile（`www.conf` 的 `user/clear_env`、99-ntpsrv.ini 等）；
+5. `docker import --platform linux/arm/v7` 成镜像，ENV/EXPOSE/HEALTHCHECK/ENTRYPOINT 用 `--change` 打进去。
+
+**32 位整数的硬约束**：NTP 时间戳是"1900 年起的秒数"，现在约 3.9×10⁹，已越过 32 位有符号上限。
+armv7 上 PHP 的 `int` 就是 32 位，`(int)` 与 `unpack('N')` 都会溢出。所以 `gate.php` 与 `lib.php`
+里所有时间戳运算都只用 `< 2^16` 的整数拼装（`ts_words` / `ts_pack`），需要加减时才升成浮点；
+`api.php` 的 `server_ms` 也保持浮点，不做 `(int)`。改这些之前，armv7 上授时和拒服都会算错时间。
+
+```sh
+# 在玩客云上
+docker pull repo.local.com/ntpsrv:0.3.2-armv7
+docker run -d --name ntpsrv --network host \
+  -e TZ=Asia/Shanghai -e WEB_PORT=8088 \
+  -v /srv/ntpsrv:/data --restart unless-stopped \
+  repo.local.com/ntpsrv:0.3.2-armv7
+```
+
+armv7 版的 image 里 `/etc/apk/repositories` 仍指向 alpine 官方 CDN（内网 apk 镜像没有 armv7 索引），
+纯离线环境下容器内 `apk add` 用不了，但运行不需要它。
+
 
 ## 5. 目录与挂载
 
@@ -138,7 +170,7 @@ docker exec ntpsrv php83 /html/cli.php recovery
 | `MANUAL_HOLDOFF_SEC` | `2` | 偏差 ≤ 此值且上游正常时自动让位（`standalone` 下） |
 | `MANUAL_MAX_ABS` | `86400` | 手动偏移绝对值上限（秒） |
 | `DATA_DIR` | `/srv/ntpsrv` | 宿主数据目录 |
-| `IMAGE` | `repo.local.com/ntpsrv:0.3.1` | 升级/回滚改这个 |
+| `IMAGE` | `repo.local.com/ntpsrv:0.3.2` | 升级/回滚改这个 |
 | `TZ` | `Asia/Shanghai` | 大屏时区与日志时间 |
 
 默认上游（不加 prefer）：`ntp.ntsc.ac.cn`、`ntp.aliyun.com`、`ntp1.aliyun.com`、`cn.pool.ntp.org`。
@@ -163,6 +195,9 @@ docker exec ntpsrv php83 /html/cli.php recovery
 14. **`chronyc local stratum 10` 不是立刻生效的*降级***：已同步时开 local，它仍按真实 stratum 3 应答（这是对的）；但反过来，源全没了它也可能继续按旧的 stratum 3 应答好几分钟（见坑 7）。所以"我在纯内网授时"这件事由门控如实标注：`standalone` 且当前判定不过时，把应答的 stratum 字节改写成 10。
 15. **门控主循环里不要做 DNS**。`dns_get_record` 在纯内网/上游不可达时会阻塞数秒，整个 123 端口跟着卡。正解：IP 映射只读 `ipmap.json`，解析放到独立刷新里。
 16. 测 NTP 一定要把 UDP 映射出来或进容器测：只映射了 Web 端口时，从宿主机打 123 是"必然失败"，很容易误判成功能没做对。
+17. **32 位架构上 NTP 时间戳会溢出**（armv7 = 32 位 PHP）。3.9×10⁹ 秒放不进 32 位 `int`，`(int) floor(microtime(true)+2208988800)` 与 `unpack('N')` 都会静默算错。正解是拆成 4 个 16 位字（`ts_words`/`ts_pack`）。这个坑在 amd64 上永远看不见。
+18. **`ctype_print()` 不是 PHP 核心函数**：alpine 上要单独装 `php83-ctype`，漏了会让"探测候选上游"直接 500（`Call to undefined function`）。这个 bug 在 0.3.2 才被真机测出来。
+19. **交叉装 armv7 包时 `apk` 的信任链**：① `--keys-dir` 是相对 `--root` 解析的，公钥必须先放进目标 rootfs；② 底包 `/etc/apk/keys` 只有 3 把，而 3.23 的 armv7 索引是 `616adfeb` 签的，缺这把就一路 `UNTRUSTED signature`、报"no such package"；③ 完整 14 把钥匙在 `alpine-keys` 包的 `/usr/share/apk/keys` 下，不在它的 `/etc/apk/keys`。
 
 ## 9. 已知取舍
 
@@ -177,4 +212,5 @@ docker exec ntpsrv php83 /html/cli.php recovery
 - 面板不做 HTTPS；仅限内网，要暴露就前面加反代。
 - **`standalone` 下没有"真理"**：时间来自宿主时钟自由运行 + drift 修正，会漂。它解决的是"没有外网也要有个能对上号的时钟"，不是"高精度"。
 - **手动偏移是"整段平移"**：授出去的时间与真实时间之间是固定差值，不修正宿主的漂移速率。要长期准确，还是得让它偶尔连一次上游。
-- 镜像已推两处：内网 `repo.local.com/ntpsrv:0.3.1`、阿里云 `registry.cn-hangzhou.aliyuncs.com/sanwenjing/ntpsrv:0.3.1`（同一 digest `sha256:5846…4193`）。源码在 `github.com/sanwenjing/maintenceSh` 的 `Docker/ntpsrv/`。
+- 镜像已推两处：内网 `repo.local.com/ntpsrv:0.3.2`、阿里云 `registry.cn-hangzhou.aliyuncs.com/sanwenjing/ntpsrv:0.3.2`（同一 digest `sha256:4532…c2e9`）；armv7 版同样两处都有（`0.3.2-armv7`，digest `sha256:67df…278a`）。源码在 `github.com/sanwenjing/maintenceSh` 的 `Docker/ntpsrv/`。
+- **armv7 版未经真机执行验证**：构建机上跑不了 arm 二进制，只核了架构、二进制类型、用户名与目录结构。首次运行验证必须在玩客云上做，预期会有需要现场调的地方（内存 1GB、老内核 3.10）。

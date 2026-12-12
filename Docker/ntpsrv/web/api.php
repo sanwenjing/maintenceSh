@@ -31,7 +31,7 @@ try {
             $tr    = tracking();
             $tz    = tz_info();
             $off   = offset_state();
-            $hostMs = (int) round(microtime(true) * 1000);
+            $hostMs = microtime(true) * 1000.0;   // 保持浮点：1.8e12 在 armv7 的 32 位 int 里放不下
             json_out([
                 'build'   => build_info(),
                 'gate'    => $gate,

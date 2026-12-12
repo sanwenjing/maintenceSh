@@ -3,7 +3,7 @@
 把本机端口挂到 frps，并让 Host 后台（`modules/host`「远程主机」）管起来。
 容器**不接受任何入站连接**：frpc 只出站，管理面 7400 绑回环，配置由中心下发。
 
-镜像 `repo.local.com/alpine-frp:1.0.0`，容器 `frpc`，目录 `/root/git/maintenceSh/Docker/frpDocker/`。
+镜像 `repo.local.com/alpine-frp:1.0.0`，同一 digest 也在 `registry.cn-hangzhou.aliyuncs.com/sanwenjing/alpine-frp:1.0.0`；容器 `frpc`，目录 `/root/git/maintenceSh/Docker/frpDocker/`。
 
 > **tag 语义**：`1.0.0` 是**发布版本**（我们自己的号），不是 frp 版本。
 > 里面装的 frp 是什么版本由 `frpc -v` 现读后上报，两者刻意分开 ——

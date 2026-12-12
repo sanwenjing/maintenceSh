@@ -3,7 +3,8 @@
 给"从公网访问内网端口"这件事一个可管理的落点：客户端连上来，把各自的本地端口挂到本机的远端端口上。
 本镜像做转发 + 报活，不存台账（台账在 Host 后台），不认知业务。
 
-镜像 `repo.local.com/alpine-frp-server:1.0.0`（别名 `alpine-frps:1.0.0`，同一个 digest），
+镜像 `repo.local.com/alpine-frp-server:1.0.0`（别名 `alpine-frps:1.0.0`，同一个 digest；
+同一 digest 也在 `registry.cn-hangzhou.aliyuncs.com/sanwenjing/alpine-frp-server:1.0.0`），
 目录 `/root/git/maintenceSh/Docker/frpDocker/server/`。
 
 > **tag 语义**：`1.0.0` 是发布版本（我们自己的号），不是 frp 版本；里面装的 frps 版本由 `frps -v` 现读后上报。

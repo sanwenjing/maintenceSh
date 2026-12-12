@@ -1805,49 +1805,77 @@ def _t_tasks_list(args, ctx):
     for t in rows:
         out.append("%s｜%s｜给%s｜%s" % (
             t.get("id"), str(t.get("due_at") or "不定时")[:16],
-            str((t.get("extra") or {}).get("to") or ""), str(t.get("text") or "")[:40]))
+            str(t.get("to") or (t.get("extra") or {}).get("to") or ""),
+            str(t.get("text") or "")[:40]))
     return "待办 %d 条：\n%s" % (len(rows), "\n".join(out))
 
 
-def _t_task_cancel(args, ctx):
-    """把账上的一条待办取消掉。要 id —— 让他先看账、自己挑，代码不猜。
-
-    以前没有这个工具：用户说"取消提醒"，模型只能说"好的"或者乱答，账上照挂。
-    """
+def _person_of(num):
+    """一个号码背后是谁。1001/1002/1003 都是王辉，人在哪台机器上都算他本人。"""
     try:
-        if identity.digits_of(str(ctx.get("num") or "")) in _robot_exts():
+        pid, why = identity.resolve(identity.digits_of(str(num or "")))
+        return pid if why == "ok" else None
+    except Exception:
+        return None
+
+
+def _same_owner(a, b):
+    """账上写的收件号 a，现在说话的人 b，是不是同一个人。
+
+    一个人有好几台终端：1001 随身、1002 家里手机、1003 家里座机，都是王辉。
+    numbers.json 里 1002 单开了一个 p_1002 的档，但 p_1001 的号段里有 1002，
+    所以两边号段有一个能对上就算同一个人，别把本人挡在门外。
+    """
+    a = identity.digits_of(str(a or ""))
+    b = identity.digits_of(str(b or ""))
+    if not a or not b or a == b:
+        return True
+    pa, pb = _person_of(a), _person_of(b)
+    if pa and pb:
+        if pa == pb:
+            return True
+        na = set(identity.get_person(pa).get("numbers") or [])
+        nb = set(identity.get_person(pb).get("numbers") or [])
+        if a in nb or b in na:
+            return True
+        return False
+    if a in _robot_exts() or b in _robot_exts():
+        return False
+    return True          # 身份没建档就先不拦，不能因为档案缺就把他本人挡住
+
+
+def _key_proof(eng, digit="0", age=40):
+    """他本人刚按过这个键吗。按键是他自己按出来的，模型编不出来。"""
+    lk = getattr(eng, "last_key", None) or {}
+    if not lk:
+        return False
+    try:
+        if time.time() - float(lk.get("at") or 0) > age:
+            return False
+    except Exception:
+        return False
+    return str(lk.get("digit") or "") == str(digit)
+
+
+def _t_task_cancel(args, ctx):
+    """把账上的一条待办取消掉。撤账是"删"，两道都不猜：
+
+      * 谁在撤：只认账的主人。人按人认——1001/1002/1003 都是王辉，
+        从手机还是座机说都算他；换了别人（同事机器人、别的号码）不动他的账。
+      * 算不算真要撤：电话里必须他本人刚按过 0（他自己按的，模型编不出来）；
+        短信是文字、来路是注册过的分机，他说撤就撤，由模型判断。
+        （2026-12-12 的教训：电话里他一句"好的，谢谢"，模型就把十分钟后要响的
+         煮饭提醒撤了。语义靠引导，"撤"这个动作靠他亲手按。）
+    """
+    num = identity.digits_of(str(ctx.get("num") or ""))
+    try:
+        if num in _robot_exts():
             log("同事对话里的取消只留痕，不动账：%s" % str(args.get("id") or "")[:12])
             return "这是跟同事机器人在通话，账我不动"
     except Exception:
         pass
-    # 护栏：取消是一种"删"，必须有他亲口说的依据。模型常把"好的，谢谢"当"这条不用了"，
-    # 2026-12-12 真机上十分钟后要响的煮饭提醒就这么被取消了。这里只核对"这句话他确实说过"，
-    # 语义仍然是模型判断的——但它不能凭感觉动账。
-    quote = str(args.get("quote") or "").strip()
-    if not quote:
-        return ("要取消得带他说的原话（quote），我核一下。他要是没明说取消，就别动账，"
-                "照旧挂着、到点照提醒。")
-    said = ""
-    try:
-        eng = ctx.get("engine")
-        turns = list(getattr(eng, "turns", []) or [])[-8:]
-        said = "".join(turns)
-    except Exception:
-        said = ""
-    _norm = lambda x: "".join(ch for ch in str(x or "")
-                              if ch not in " \t\r\n，。！？!?、；;：:\"'“”‘’（）()…—-")
-    # 这句话本身得带取消的意思。"好的""谢谢""知道了"是收讫语，不可能构成取消的依据——
-    # 这里只核验"证据有没有取消语义"，什么时候该取消仍然由模型判断。
-    _CANCEL_WORDS = ("取消", "别提醒", "不用", "不要", "不提醒", "别打", "删", "撤",
-                     "停", "算了", "不办", "不记", "免了", "甭")
-    if not any(w in quote for w in _CANCEL_WORDS):
-        log("取消被挡（原话没有取消意思）：%r" % quote[:20])
-        return ("这句话不是说他不要这条，我不取消——账照挂、到点照提醒。"
-                "他要是只是道谢或确认收到，就这样回他，别再提取消。")
-    if not said or _norm(quote) not in _norm(said):
-        log("取消被挡：他这轮没说过这句 %r" % quote[:20])
-        return ("他没说过这句话，我不取消——账照挂、到点照提醒。"
-                "他要是只是道谢或确认收到，就这样回他，别再提取消。")
+    channel = str(ctx.get("channel") or "call")
+    eng = ctx.get("engine")
     tid = str(args.get("id") or "").strip().upper()
     pend = [t for t in (tasks_all() or []) if t.get("status") == "pending"]
     if not pend:
@@ -1858,9 +1886,44 @@ def _t_task_cancel(args, ctx):
                               str(t.get("text") or "")[:30])
 
     if tid in ("ALL", "全部"):
-        said = str(ctx.get("_said") or "")
+        targets = list(pend)
+    elif not tid:
+        return "要取消哪一条？账上有：\n" + "\n".join(_line(t) for t in pend)
+    else:
+        targets = [t for t in pend if str(t.get("id")) == tid]
+        if not targets:
+            return "%s 不在账上。能取消的是：%s" % (
+                tid, "、".join(str(t.get("id")) for t in pend))
+
+    # 一、这是谁的账
+    for t in targets:
+        if not _same_owner(t.get("to") or (t.get("extra") or {}).get("to") or "", num):
+            log("取消被挡：%s 的账不是 %s 的" % (str(t.get("id")), num))
+            return "这条是别人的账，我不撤——让他本人来说。"
+
+    # 二、电话里得他亲手按 0
+    if channel == "call":
+        if not _key_proof(eng):
+            short = str((targets[0].get("text") or ""))[:20] if len(targets) == 1 \
+                else "账上这 %d 条" % len(targets)
+            left = "，".join(str(t.get("id")) for t in targets)
+            log("取消等按键确认：%s" % left)
+            return ("还没他按键确认，账我不动。要撤就先问他：用 ask_keys，"
+                    "say 说清是哪条——“%s，要撤吗？按 0 我就撤”；tool 填 task_cancel；"
+                    "args 填 {\"id\": \"%s\"}；do_digit 填 0、no_digit 填 1。"
+                    "他按了 0 才算撤，没按就照旧挂着、到点照提醒。"
+                    % (short, "ALL" if tid in ("ALL", "全部") else left))
+        try:
+            eng.last_key = None          # 一个 0 只撤这一次，不许拿去撤下一条
+        except Exception:
+            pass
+    elif tid in ("ALL", "全部"):
+        # 短信没有按键，全清这种大动作要他嘴上真说了"都/全"
+        said = "".join(list(getattr(eng, "turns", []) or [])[-8:]) + str(ctx.get("_said") or "")
         if not any(w in said for w in ("全部", "都", "所有", "全")):
-            return "他刚才只说要取消某一条，没说全取消。账上还有 %d 条，要全清就让我再确认一次。" % len(pend)
+            return "他刚才只说要取消某一条，没说全取消。账上还有 %d 条，要全清就让他说明白。" % len(pend)
+
+    if tid in ("ALL", "全部"):
         for t in pend:
             done_task(t.get("id"), "他让全部取消，不办了")
         try:
@@ -1869,12 +1932,7 @@ def _t_task_cancel(args, ctx):
             pass
         log("取消待办：全部 %d 条" % len(pend))
         return "全取消了，一共 %d 条" % len(pend)
-    if not tid:
-        return "要取消哪一条？账上有：\n" + "\n".join(_line(t) for t in pend)
-    hit = [t for t in pend if str(t.get("id")) == tid]
-    if not hit:
-        return "%s 不在账上。能取消的是：%s" % (tid, "、".join(str(t.get("id")) for t in pend))
-    t = hit[0]
+    t = targets[0]
     done_task(tid, "他让取消，不办了")
     try:
         ctx["_cancelled"] = True
@@ -2017,7 +2075,9 @@ def _t_ask_keys(args, ctx):
     eng.ask_keys(say, tool, _args, ctx,
                  ok_say=str(args.get("ok_say") or ""),
                  mod_say=str(args.get("mod_say") or ""),
-                 no_say=str(args.get("no_say") or ""))
+                 no_say=str(args.get("no_say") or ""),
+                 do_digit=str(args.get("do_digit") or "1"),
+                 no_digit=str(args.get("no_digit") or "0"))
     return "按键等待挂上了：你把这句原样说出来——%s" % say
 
 
@@ -2041,13 +2101,13 @@ def _register_tools():
     )(_t_task_add)
     d_toolbox.tool(
         "task_cancel", "把账上的一条待办取消掉（他改主意了、说别提醒了）。先 tasks_list 看清是哪条再给 id；"
-        "编号那条的事由必须跟他说的事对得上，对不上就别调，照实说账上没有这件。要全取消给 ALL。",
+        "编号那条的事由必须跟他说的事对得上，对不上就别调，照实说账上没有这件。要全取消给 ALL。"
+        "电话里这一下不会真撤：得他本人按 0。它会把该问的话退给你（用 ask_keys，do_digit=0），照做。",
         {"id": {"type": "string", "description": "待办编号，如 T055；全部取消填 ALL",
                 "required": True},
          "quote": {"type": "string",
-                   "description": "他明确说不要这条的原话，逐字抄（如“别提醒了”“这个不用了”）。"
-                                  "他说“好的”“谢谢”“知道了”不算，别抄这些。",
-                   "required": True}},
+                   "description": "他说的那句要撤的原话，逐字抄，留个痕（如“别提醒了”“这个不用了”）。",
+                   "required": False}},
         write=True, danger="删掉他就收不到提醒了",
     )(_t_task_cancel)
     d_toolbox.tool(
@@ -2063,13 +2123,17 @@ def _register_tools():
     )(_t_run_skill)
     d_toolbox.tool(
         "ask_keys", "拿不准就先请他按键：把要办的事念一遍，让他按 1 确认、按 2 改、按 0 不记。"
-        "按 1 系统会真去办，你不用再重复办；按 2 就听他说哪儿改。",
-        {"say": {"type": "string", "description": "念给他听的话，三个键都说清", "required": True},
-         "tool": {"type": "string", "description": "按 1 之后真去办的工具名，一般 task_add",
+        "按确认键系统会真去办，你不用再重复办；按 2 就听他说哪儿改。"
+        "要撤账就用它：tool 填 task_cancel，args 填 {\"id\":\"T0xx\"}，do_digit 填 0（按 0 才撤）、"
+        "no_digit 填 1，say 里把哪条、什么时候说清。",
+        {"say": {"type": "string", "description": "念给他听的话，几个键都说清", "required": True},
+         "tool": {"type": "string", "description": "按确认键之后真去办的工具名，一般 task_add",
                   "required": True},
          "args": {"type": "object", "description": "给那个工具的参数，比如 text/due/to"},
-         "ok_say": {"type": "string", "description": "按 1 办成后说的一句，如 记好了"},
-         "no_say": {"type": "string", "description": "按 0 时说的，如 好，这条不记了"}},
+         "ok_say": {"type": "string", "description": "办成后说的一句，如 记好了"},
+         "no_say": {"type": "string", "description": "按放弃键时说的，如 好，这条不记了"},
+         "do_digit": {"type": "string", "description": "哪个键算确认，默认 1；撤账用 0"},
+         "no_digit": {"type": "string", "description": "哪个键算放弃，默认 0；撤账用 1"}},
         write=True,
     )(_t_ask_keys)
     d_toolbox.tool(

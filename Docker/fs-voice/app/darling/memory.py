@@ -228,54 +228,15 @@ def prompt_block(path, person, limit=600):
 
 
 # ---------------- 从一句话里认事实 ----------------
-
-_NAME_RE = re.compile(
-    r"我(?:叫|的名字叫)\s*([\u4e00-\u9fa5]{2,4}|[A-Za-z][A-Za-z .]{0,15})(?=[，,。！!？?\s]|$)")
-_PREF_RE = re.compile(
-    r"我(?:最近|现在|今天|这几天|这阵子|其实|也|不|挺|很|特别|有点)*"
-    r"(?:喜欢|爱|讨厌|受不了|习惯|忌口|不吃|不喝|怕|最烦)"
-    r"([^。！？!?\n]{1,30})")
-_RULE_RE = re.compile(
-    r"(以后|从今以后|今后|每次|记住|记着|别再|不要再|必须|一定要|不要再用|不许再)"
-    r"([^。！？!?\n]{2,60})")
-_NOT_NAME = {"说", "想", "觉得", "看", "听", "问", "们", "的", "不是", "不知道",
-             "什么", "啥", "谁", "哪", "多少"}
+#
+# 2026-12-13 用户定：这一步不许用正则冒充理解。
+# 以前这里是三条正则（"以后/记着/不要再/一定要…"+截一段），结果：
+#   * "以后回电话是几点啊"（问句）→ 存成长期规矩
+#   * "不要再打了"（抱怨）→ 存成长期规矩
+#   * ASR 乱码"一定要能降你缺點連与能降你guitar…" → 存成长期规矩
+#   * "以后提醒小丽收袜子" → 天天触发一条提醒，人被烦到
+# 现在这里只留读写原语；"这句话里有没有长期规矩"由模型判（见 sip_bot.learn_text_by_model）。
 
 
-def _rule_key(text):
+def rule_key(text):
     return "rule_" + hashlib.md5(text.encode("utf-8")).hexdigest()[:8]
-
-
-def learn_from_text(path, person, text, source=""):
-    """从一句话里抽出值得记的东西，返回 [(kind, key, value)]。
-    只认两类：自我介绍、明确的行为要求。别的靠人确认，不瞎猜。"""
-    out = []
-    t = (text or "").strip()
-    if not t or not person:
-        return out
-
-    m = _NAME_RE.search(t)
-    if m:
-        name = m.group(1).strip(" ，,。.!！")
-        if name and name not in _NOT_NAME and not name.startswith(("什么", "啥", "谁")) \
-                and len(name) <= 8:
-            if set_fact(path, person, "fact", "name", name, source or "chat"):
-                out.append(("fact", "name", name))
-
-    for m in _PREF_RE.finditer(t):
-        phrase = m.group(0).strip(" ，,。！!？?")
-        if len(phrase) < 3:
-            continue
-        # 原话存着，别提炼成"喜欢/不喜欢"这种二元——他哪天改口，得能看出先后
-        if set_fact(path, person, "preference", _rule_key("p:" + phrase), phrase,
-                    source or "chat", confidence="inferred"):
-            out.append(("preference", _rule_key("p:" + phrase), phrase))
-
-    for m in _RULE_RE.finditer(t):
-        rule = (m.group(1) + m.group(2)).strip(" ，,。.!！")
-        if len(rule) < 4:
-            continue
-        if set_fact(path, person, "rule", _rule_key(rule), rule, source or "chat"):
-            out.append(("rule", _rule_key(rule), rule))
-
-    return out

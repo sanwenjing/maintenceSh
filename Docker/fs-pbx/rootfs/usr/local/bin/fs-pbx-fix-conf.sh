@@ -125,15 +125,32 @@ fi
 #   a) log-auth-failures：样例是 false，等于有人爆破 SIP 一个字都不留。
 #      pbxapi 的 /security/events 正是解析这行日志，不开则接口永远吐空。
 #   b) max-registrations-per-extension：样例不限（0）。密码外泄后对方可以挂
-#      任意多终端长期在线，既能偷听也能盗打。限 3 = 单分机最多 3 台同时在线，
-#      正常换机不受影响（旧终端掉线后名额自动释放）。
+#      任意多终端长期在线，既能偷听也能盗打。限 1 = 一个号只允许一台终端在线，
+#      同一账号第二台注册会被 403 拒（FreeSWITCH 日志：
+#      "reaching max allowed registrations"）。
+#   c) sip-force-expires：把注册租约压到 300 秒。b 是"拒新的"，不是"顶掉旧的"，
+#      所以旧绑定到期前，换网后的设备会被挡在门外；租约越短，这个窗口越小。
+#      实测（1.04 实验）：客户端申请 3600，服务端回 expires=300，DB 到期时间也是 +300。
+#      代价：每台设备每 5 分钟重注册一次（5 台 = 每小时 60 次，可忽略），
+#      但弱网下换 IP 后最多要被挡 5 分钟。
 #   注：FusionPBX 面板「高级→SIP Profile」若被保存会从数据库重生成该文件，
 #      所以这里每次启动都重新钉一遍，属于幂等修补。
 INTP="$CONF/sip_profiles/internal.xml"
 if [ -f "$INTP" ]; then
   sed -i 's#<param name="log-auth-failures" value="false"/>#<param name="log-auth-failures" value="true"/>#' "$INTP"
-  if ! grep -q 'max-registrations-per-extension' "$INTP"; then
-    awk '{print} index($0,"log-auth-failures")>0 && !done {print "    <param name=\"max-registrations-per-extension\" value=\"3\"/>"; done=1}' \
+
+  # 值要能改（旧版本写的是 3），不能只在缺失时插
+  if grep -q 'name="max-registrations-per-extension"' "$INTP"; then
+    sed -i 's#<param name="max-registrations-per-extension" value="[^"]*"/>#<param name="max-registrations-per-extension" value="1"/>#' "$INTP"
+  else
+    awk '{print} index($0,"log-auth-failures")>0 && !done {print "    <param name=\"max-registrations-per-extension\" value=\"1\"/>"; done=1}' \
+        "$INTP" > "$INTP.tmp" && mv "$INTP.tmp" "$INTP"
+  fi
+
+  if grep -q 'name="sip-force-expires"' "$INTP"; then
+    sed -i 's#<param name="sip-force-expires" value="[^"]*"/>#<param name="sip-force-expires" value="300"/>#' "$INTP"
+  else
+    awk '{print} index($0,"max-registrations-per-extension")>0 && !done {print "    <param name=\"sip-force-expires\" value=\"300\"/>"; done=1}' \
         "$INTP" > "$INTP.tmp" && mv "$INTP.tmp" "$INTP"
   fi
 fi

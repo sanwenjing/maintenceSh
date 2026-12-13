@@ -20,12 +20,39 @@ function doc_type_to_openapi(string $t): string
     }
 }
 
+/**
+ * 注册策略的"实际生效值"，直接从 profile XML 读，不从常量抄 ——
+ * 免得文档和现场不一致（fix-conf 每次启动钉一遍，面板保存会重生该文件）。
+ */
+function doc_sip_policy(): array
+{
+    $px = '/etc/freeswitch/sip_profiles/internal.xml';
+    $xml = is_readable($px) ? (string) file_get_contents($px) : '';
+    $pick = function (string $name, ?int $dflt) use ($xml): ?int {
+        if ($xml !== ''
+            && preg_match('#name="' . preg_quote($name, '#') . '"\s+value="(\d+)"#', $xml, $m)) {
+            return (int) $m[1];
+        }
+        return $dflt;
+    };
+
+    return [
+        'max_registrations_per_extension' => $pick('max-registrations-per-extension', 1),
+        'sip_force_expires'               => $pick('sip-force-expires', 300),
+        'note' => '一个分机号只允许一台终端在线：同一账号第二台注册会被 403 拒绝（FreeSWITCH '
+            . '日志 "reaching max allowed registrations"）。注册租约强制 300 秒，所以被拒的最长时间'
+            . '不超过 5 分钟（旧绑定到期即可）。上限来自 profile，覆盖所有分机；分机上的 '
+            . 'Max Registrations 字段只是显示，填别的值不生效（实测）。',
+    ];
+}
+
 function doc_capabilities(): array
 {
     return [
         'api_version'   => pbx_version('api_version'),
         'path_version'  => 'v1',
         'image_version' => pbx_version('image_version'),
+        'sip_policy'  => doc_sip_policy(),
         'features'    => [
             'recording'       => true,
             'extensions'      => true,
@@ -208,6 +235,10 @@ function doc_help(array $args): void
 
     $html .= '<h2>能力</h2><table><thead><tr><th style="width:200px">项</th><th>值</th></tr></thead><tbody>'
         . '<tr><td>api_version</td><td><code>' . $e($cap['api_version']) . '</code></td></tr>'
+        . '<tr><td>sip 注册上限（每分机）</td><td><code>'
+        . $e((string) ($cap['sip_policy']['max_registrations_per_extension'] ?? '?')) . '</code> 台</td></tr>'
+        . '<tr><td>sip 注册租约</td><td><code>'
+        . $e((string) ($cap['sip_policy']['sip_force_expires'] ?? '?')) . '</code> 秒</td></tr>'
         . '</tbody></table><ul style="margin-top:8px">' . $feat . '</ul>';
 
     $html .= '<div class="note">机器读请用 <code>GET /api/v1/openapi.json</code>（标准 OpenAPI 3，可直接导入 Swagger / Postman / 代码生成器）。'
@@ -250,6 +281,8 @@ function doc_help_txt(array $args): void
     $L[] = '认证：Authorization: Bearer <token>。令牌可用 POST /api/v1/token/issue 签发（需 admin 档）。';
     $L[] = '临时令牌：POST /api/v1/token/temp（任何有效令牌可调）。挡位只能是自己的一部分，';
     $L[] = '默认 1 天、上限 30 天，到期自动失效，过期 30 天以上的记录每天由 cron 清掉。';
+    $L[] = '注册策略：一个分机号只允许一台终端在线（第二台注册返回 403），租约强制 300 秒；';
+    $L[] = '换网/换机后旧绑定最迟 5 分钟到期，新设备即可注册上。';
     $L[] = '';
     $L[] = str_repeat('-', 96);
     foreach ($routes as $r) {

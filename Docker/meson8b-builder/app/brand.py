@@ -72,10 +72,9 @@ def _w(root, rel, content, mode=0o644):
 
 def write_brand(root, brand="OpenWrt"):
     brand = (brand or "OpenWrt").strip() or "OpenWrt"
-    # argon 在没有 branding 配置时用这张图：登录页与顶栏都用它
-    _w(root, "www/luci-static/argon/img/argon.svg", LOGO)
-    # 备一张横向字标，方便以后换用
-    _w(root, "www/luci-static/argon/img/openwrt.svg", WORDMARK)
+    # 注意：不能往 /www/luci-static/argon 里写东西。luci-theme-argon 自带这些文件，
+    # 覆盖会让 opkg 安装时报文件冲突（IB 不带 --force-overwrite），整个构建失败。
+    # 想换主题图标请改主题自带的 branding，或另写 etc/uci-defaults 里抄。
     # 控制台 banner
     _w(root, "etc/banner", BANNER)
     # 首启改主机名 / 主题 / 发行版标识

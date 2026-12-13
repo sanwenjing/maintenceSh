@@ -1393,8 +1393,8 @@ def build_brief(num, text="", job_id="", incoming=False):
 
 
 def _remember(num, text, channel, direction="in", pid=None):
-    """一句话进来或出去：落流水，进来的顺便抽事实。
-    写不进去只记日志，绝不影响这一次回话。"""
+    """一句话进来或出去：落流水；进来的再让模型看看有没有值得记的。
+    写不进去、模型不回，都只记日志，绝不影响这一次回话。"""
     try:
         if not (text or "").strip():
             return []
@@ -1404,18 +1404,76 @@ def _remember(num, text, channel, direction="in", pid=None):
         memory.log_chat(MEM_DB, num, channel, direction, text, person=pid)
         if direction != "in" or not pid:
             return []
-        got = memory.learn_from_text(MEM_DB, pid, text, source="%s:%s" % (channel, num))
-        for kind, key, value in got:
-            if key == "name":
-                # 名字是转写里最容易错的一项：王辉会被听成王慧、王灰。
-                # 所以不拿转写结果直接改档案，只留一句"他这么说过"，等下一次
-                # 通话里本人再确认，或者人手工改 persons.json。
-                # （2026-12-06：小明把主人叫成王慧，源头就是这里直接覆盖。）
-                log("听到名字（未写入档案）：%s 自称 %s" % (pid, value))
-        return got
+        # 机器人之间的话不进长期记忆：两台互相通报的事，不该变成对方主人的规矩
+        try:
+            if identity.digits_of(num) in _robot_exts():
+                return []
+        except Exception:
+            pass
+        # 该不该记由模型判，放到后台跑，别拖住这一句的回话。
+        threading.Thread(target=_learn_by_model,
+                         args=(pid, text, "%s:%s" % (channel, num)),
+                         daemon=True).start()
+        return []
     except Exception as e:
         log("记忆写入失败：", e)
         return []
+
+
+LEARN_SYSTEM = """你是电话机器人（8k 电话线，转写常听错）。下面是主人刚在电话里说的一句话。
+你只判断一件事：这句话里，他有没有给"我"立一条**长期**规矩——以后都得照这么办的那种。
+
+算：明确的长期要求，比如"以后每天七点提醒我吃药""以后别在十点后打给我""我不吃辣"。
+不算（这些一概不算）：
+- 问句，哪怕带"以后"（"以后回电话是几点啊""以后怎么找你"）；
+- 抱怨、拒绝、骂人（"不要再打了""别烦我"）——那是让你别做某件事，不是新规矩；
+- 一次性的事（"十分钟后提醒我收衣服"）；
+- 他自己也拿不准的话、听不通的话、乱码（中英文杂串、没有标点的长串）；
+- 单字、半句、没有主语的碎片。
+拿不准就别记。
+
+只回一行 JSON，不要别的字：
+{"rules":["照他说的原话，别改写"],"prefs":["长期喜好/忌口，没有就空"],"name":""}
+没有就回 {"rules":[],"prefs":[],"name":""}"""
+
+
+def _learn_by_model(pid, text, source, timeout=8):
+    """让模型判断这句话里有没有长期规矩，有就落库。失败只记日志。"""
+    try:
+        raw = llm_chat([{"role": "user", "content": text}], LEARN_SYSTEM,
+                       timeout=timeout, max_tokens=200)
+        if not raw:
+            return
+        s = str(raw)
+        i, j = s.find("{"), s.rfind("}")
+        if i < 0 or j < i:
+            log("记忆判断没按格式回：%s" % s[:80])
+            return
+        got = json.loads(s[i:j + 1])
+        if not isinstance(got, dict):
+            return
+        for rule in (got.get("rules") or [])[:3]:
+            rule = str(rule or "").strip()[:120]
+            if len(rule) < 4:
+                continue
+            if memory.set_fact(MEM_DB, pid, "rule", memory.rule_key(rule), rule,
+                               source, confidence="stated"):
+                log("模型认下一条规矩：%s" % rule)
+        for pref in (got.get("prefs") or [])[:3]:
+            pref = str(pref or "").strip()[:120]
+            if len(pref) < 3:
+                continue
+            if memory.set_fact(MEM_DB, pid, "preference",
+                               memory.rule_key("p:" + pref), pref,
+                               source, confidence="inferred"):
+                log("模型认下一条偏好：%s" % pref)
+        name = str(got.get("name") or "").strip()[:20]
+        if name:
+            # 名字照旧不直接改档案（转写最易错），只留一句他这么说过
+            log("听到名字（未写入档案）：%s 自称 %s" % (pid, name))
+    except Exception as e:
+        log("模型记忆判断失败：", e)
+
 
 
 def sms_text(s):

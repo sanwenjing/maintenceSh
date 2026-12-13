@@ -25,7 +25,7 @@ RUN sed -i 's#http://archive.ubuntu.com#http://mirrors.cloud.tencent.com#g; s#ht
     apt-get install -y --no-install-recommends \
       bash perl python3 gzip xz-utils tar cpio bzip2 unzip util-linux \
       rsync file findutils diffutils patch make wget ca-certificates \
-      zlib1g-dev libncurses5-dev && \
+      zlib1g-dev libncurses5-dev gawk && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

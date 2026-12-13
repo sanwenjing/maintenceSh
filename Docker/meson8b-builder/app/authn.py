@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -107,22 +108,38 @@ def setup_needed():
     return not os.path.isfile(AUTH_FILE)
 
 
-def create_admin(pw):
+USER_RE = re.compile(r"^[A-Za-z0-9._-]{2,32}$")
+
+
+def valid_user(name):
+    return bool(USER_RE.match((name or "").strip()))
+
+
+def current_user():
+    """当前管理员用户名。老数据没有 user 字段时按 admin。"""
+    a = _load_auth()
+    return (a or {}).get("user") or "admin"
+
+
+def create_admin(pw, user="admin"):
     """首启设密码。先到者赢，后到者返回 (None, 'exists')。"""
+    user = (user or "").strip() or "admin"
     with MUTEX:
         if os.path.isfile(AUTH_FILE):
             return None, "exists"
         token = secrets.token_hex(32)
-        a = {"user": "admin", "pw": hash_password(pw), "created": now(),
+        a = {"user": user, "pw": hash_password(pw), "created": now(),
              "sessions": {_sha256(token): now() + SESSION_TTL}}
         _save_auth(a)
         return token, None
 
 
-def login(pw):
+def login(pw, user=""):
     a = _load_auth()
     if not a or not a.get("pw"):
         return None, "nosecret"
+    if user and (a.get("user") or "admin") != user:
+        return None, "bad"
     if not check_password(a["pw"], pw):
         return None, "bad"
     token = secrets.token_hex(32)
@@ -177,6 +194,23 @@ def change_password(old, new, keep_token):
         # 只留当前会话，其余全部作废
         keep = _sha256(keep_token) if keep_token else None
         a["sessions"] = ({keep: now() + SESSION_TTL} if keep else {})
+        _save_auth(a)
+    return None
+
+
+def change_user(new, pw):
+    """改登录名。要么验过当前密码，要么不给改。"""
+    new = (new or "").strip()
+    if not valid_user(new):
+        return "用户名 2–32 位，只能用字母、数字、点、下划线、横线"
+    a = _load_auth()
+    if not a or not a.get("pw"):
+        return "还没设过密码"
+    if not check_password(a["pw"], pw or ""):
+        return "密码不对"
+    with MUTEX:
+        a = _load_auth()
+        a["user"] = new
         _save_auth(a)
     return None
 

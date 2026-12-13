@@ -21,7 +21,8 @@ from urllib.parse import parse_qs, urlparse
 import authn
 import webui
 from webui import (render_api_doc, render_keys_page, render_login_page,
-                   render_password_page, render_recover_page, render_setup_page)
+                   render_password_page, render_recover_page, render_setup_page,
+                   render_username_page)
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
@@ -37,7 +38,7 @@ PORT = int(os.environ.get("PORT", "8000"))
 BUILD_ID = os.environ.get("BUILD_ID", "") or ""
 BUILD_COMMIT = os.environ.get("BUILD_COMMIT", "") or ""
 BUILD_TIME = os.environ.get("BUILD_TIME", "") or ""
-VERSION = "0.9.7"
+VERSION = "0.9.8"
 
 
 def _pretty_time(raw):
@@ -450,6 +451,13 @@ a{color:var(--acc)}
 .btn2{background:#fff;color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:10px 16px;font-size:14px;cursor:pointer}
 .btn2:hover{border-color:#c7d2fe;background:#fafbff}
 .btn2.mini{padding:4px 10px;font-size:12.5px}
+details.fold>summary{cursor:pointer;font-size:17px;font-weight:700;list-style:none;outline:none}
+details.fold>summary::-webkit-details-marker{display:none}
+details.fold>summary:before{content:"\25B8";color:#6b7280;margin-right:6px;font-weight:400}
+details.fold[open]>summary:before{content:"\25BE"}
+details.fold>summary .mut{font-weight:400;font-size:13px}
+#mask{position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:50;display:none;align-items:center;justify-content:center;padding:20px}
+#mask .box{background:#fff;border-radius:12px;max-width:560px;width:100%;padding:22px 24px;box-shadow:0 20px 60px rgba(0,0,0,.25)}
 </style></head><body>
 <header><div class="hd"><h1>玩客云固件构建站 <span class="ver" title="__VER_TIP__">__VER__</span></h1>
 __NAV__</div>
@@ -461,19 +469,27 @@ __CUSTOM__
 __BASE_CARD__
 __GROUPS__
 <div class="card">
-  <h2>最终交给 ImageBuilder 的包</h2>
-  <p class="hint">勾选变化会实时反映到下面这行，你也可以肉眼确认没有混进不需要的东西。这一页的勾选和填写会自动记在浏览器里，下次打开还是这些。</p>
-  <div class="base" id="pk">—</div>
-  <p class="mut" id="tpl" style="margin-top:10px">烧录模板：—</p>
-  <p style="margin-top:16px"><button type="submit" id="go">开始构建</button>
+  <h2>开始构建</h2>
+  <p class="mut" id="tpl" style="margin:2px 0 14px">烧录模板：—</p>
+  <p><button type="submit" id="go">开始构建</button>
   <button type="button" class="btn2" id="rst" style="margin-left:8px">恢复默认</button>
   <span class="mut" id="st" style="margin-left:12px"></span></p>
+  <details class="fold" style="margin-top:18px">
+    <summary>最终交给 ImageBuilder 的包 <span class="mut">（点开看完整清单，不看也不影响构建）</span></summary>
+    <p class="hint" style="margin-top:10px">勾选变化会实时反映到这里。这一页的勾选和填写会自动记在浏览器里，下次打开还是这些。</p>
+    <div class="base" id="pk">—</div>
+  </details>
 </div>
 </form>
 <div class="card" id="jobcard" style="display:none">
   <h2>构建 <span id="jid" class="tag"></span></h2>
   <div id="jbody"></div>
 </div>
+<div id="mask"><div class="box">
+  <div id="mtitle" style="font-size:18px;font-weight:700;margin-bottom:10px"></div>
+  <div id="mbody" class="mut" style="font-size:14px;line-height:1.7"></div>
+  <p style="margin-top:18px;text-align:right"><button type="button" class="btn2" onclick="closeModal()">知道了</button></p>
+</div></div>
 </main>
 <script>
 const GROUPS = __GROUPS_JSON__;
@@ -583,13 +599,25 @@ async function poll(){
   } else if(j.status==='done'){
     const links = j.files.map(f=>`<p><a href="/out/${jid}/${f.name}">${f.name}</a> <span class="mut">${(f.size/1048576).toFixed(1)} MB</span>${f.sha256?`<br><span class="mut" style="font-family:ui-monospace,monospace;font-size:11.5px">sha256 ${f.sha256}</span>`:''}</p>`).join('');
     el.innerHTML=`<p>✅ 完成，用时 ${j.seconds}s</p>${links}<p class="mut">刷机：拆机短接进 USB Burning Tool，选这个 <code>*_burn.img.gz</code> 烧 eMMC；刷之前先备份原机 eMMC。</p>`;
-    document.getElementById('st').textContent='完成'; document.getElementById('go').disabled=false; return;
+    document.getElementById('st').textContent='完成'; document.getElementById('go').disabled=false;
+    openModal('✅ 构建完成', `<p>用时 ${j.seconds} 秒，镜像已经生成好了。</p>${links}<p class="mut" style="margin-top:12px">刷机：拆机短接进 USB Burning Tool，选 <code>*_burn.img.gz</code> 烧 eMMC。刷之前先备份原机 eMMC。</p>`);
+    document.getElementById('jobcard').scrollIntoView({behavior:'smooth',block:'center'});
+    return;
   } else {
     el.innerHTML=`<p>❌ 失败（rc=${j.rc}）</p><pre>${esc(j.tail||'')}</pre>`;
-    document.getElementById('st').textContent='失败'; document.getElementById('go').disabled=false; return;
+    document.getElementById('st').textContent='失败'; document.getElementById('go').disabled=false;
+    openModal('❌ 构建失败', `<p>返回码 rc=${j.rc}。日志留在页面下面的构建卡片里，复制最后几十行给我就能看。</p>`);
+    return;
   }
   setTimeout(poll, 2500);
 }
+function openModal(title, html){
+  document.getElementById('mtitle').textContent = title;
+  document.getElementById('mbody').innerHTML = html;
+  document.getElementById('mask').style.display = 'flex';
+}
+function closeModal(){ document.getElementById('mask').style.display = 'none'; }
+document.addEventListener('keydown', e=>{ if(e.key==='Escape') closeModal(); });
 function esc(s){ return (s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
 </script></body></html>"""
 
@@ -710,11 +738,14 @@ def render_base_card():
         miss = bool(available_packages()) and p not in available_packages()
         rows.append('<span class="chip%s">%s</span>'
                     % (" miss" if miss else "", html.escape(p)))
-    return ('<div class="card"><h2>底座（不可选）<span class="tag">%d 个包</span></h2>'
-            '<p class="hint">%s</p>'
-            '<div class="chips">%s</div>'
-            '<p class="hint" style="margin:12px 0 0">%s</p></div>'
-            % (len(pkgs), html.escape(note), "".join(rows), html.escape(wifi_note)))
+    miss = sum(1 for r in rows if 'chip miss' in r)
+    warn = (' <span class="st warn">缺 %d 个</span>' % miss) if miss else ''
+    return ('<details class="card fold"><summary>底座<span class="tag">%d 个包</span>'
+            '<span class="mut">（固定层，不用选，点开看清单）</span>%s</summary>'
+            '<p class="hint" style="margin:12px 0 0">%s</p>'
+            '<div class="chips" style="margin-top:8px">%s</div>'
+            '<p class="hint" style="margin:12px 0 0">%s</p></details>'
+            % (len(pkgs), warn, html.escape(note), "".join(rows), html.escape(wifi_note)))
 
 
 _FLASH = {}
@@ -1066,6 +1097,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not self._authed_page():
                     return
                 return self._html(200, render_keys_page(self._nav(), self._flash_take()))
+            if path == "/admin/username":
+                if not self._authed_page():
+                    return
+                return self._html(200, render_username_page(self._nav(),
+                                                            authn.current_user(),
+                                                            self._flash_take()))
             if path == "/admin/password":
                 if not self._authed_page():
                     return
@@ -1197,7 +1234,8 @@ class Handler(BaseHTTPRequestHandler):
         if authn.setup_needed():
             return self._redirect("/setup")
         if path == "/login":
-            return self._html(200, render_login_page("", self._flash_take()))
+            return self._html(200, render_login_page("", self._flash_take(),
+                                                    authn.current_user()))
         ok, why = authn.recovery_state()
         return self._html(200, render_recover_page(why, ok, self._flash_take()))
 
@@ -1231,6 +1269,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._post_logout()
             if path == "/recover":
                 return self._post_recover()
+            if path == "/admin/username":
+                return self._post_username()
             if path == "/admin/password":
                 return self._post_password()
             if path == "/admin/keys":
@@ -1254,13 +1294,16 @@ class Handler(BaseHTTPRequestHandler):
     def _post_setup(self):
         f = self._form()
         pw, pw2 = f.get("pw") or "", f.get("pw2") or ""
+        user = (f.get("user") or "admin").strip() or "admin"
         err = self._bad_pw(pw) or ("两次输入不一致" if pw != pw2 else None)
+        if not err and not authn.valid_user(user):
+            err = "用户名 2–32 位，只能用字母、数字、点、下划线、横线"
         if err:
             return self._html(400, render_setup_page(err, None))
-        token, err = authn.create_admin(pw)
+        token, err = authn.create_admin(pw, user)
         if err:
             return self._html(409, render_login_page("管理员密码已经设置过了，请直接登录。", None))
-        authn.audit("human", "admin", self._ip(), "admin.setup")
+        authn.audit("human", authn.current_user(), self._ip(), "admin.setup")
         return self._html(303, "", "text/plain", {
             "Location": "/", "Set-Cookie": "mbx_sess=%s; Path=/; HttpOnly; SameSite=Lax" % token})
 
@@ -1271,17 +1314,17 @@ class Handler(BaseHTTPRequestHandler):
             authn.audit("human", "?", ip, "admin.login", "rate_limited", "locked %ds" % left)
             return self._html(429, render_login_page("尝试次数过多，请 %d 秒后再试。" % left, None))
         f = self._form()
-        token, err = authn.login(f.get("pw") or "")
+        token, err = authn.login(f.get("pw") or "", (f.get("user") or "").strip())
         if err:
             n = authn.fail(ip)
             authn.audit("human", "?", ip, "admin.login", "bad_password", "第 %d 次" % n)
-            msg = "密码不对。"
+            msg = "用户名或密码不对。"
             l2 = authn.blocked(ip)
             if l2:
                 msg += "连续出错，已锁定 %d 秒。" % l2
             return self._html(401, render_login_page(msg, None))
         authn.clear(ip)
-        authn.audit("human", "admin", ip, "admin.login")
+        authn.audit("human", authn.current_user(), ip, "admin.login")
         return self._html(303, "", "text/plain", {
             "Location": "/", "Set-Cookie": "mbx_sess=%s; Path=/; HttpOnly; SameSite=Lax" % token})
 
@@ -1291,7 +1334,7 @@ class Handler(BaseHTTPRequestHandler):
         tok = self._session()
         if tok:
             authn.logout(tok)
-        authn.audit("human", "admin", self._ip(), "admin.logout")
+        authn.audit("human", authn.current_user(), self._ip(), "admin.logout")
         return self._html(303, "", "text/plain", {
             "Location": "/login", "Set-Cookie": "mbx_sess=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"})
 
@@ -1314,6 +1357,23 @@ class Handler(BaseHTTPRequestHandler):
         authn.audit("recovery", "-", ip, "admin.recover")
         return self._html(303, "", "text/plain", {"Location": "/login?m=" + self._flash("密码已重设，请用新密码登录。")})
 
+    def _post_username(self):
+        if not self._authed_page():
+            return
+        if not self._csrf_ok():
+            return self._json(403, {"error": "csrf"})
+        f = self._form()
+        new = (f.get("user") or "").strip()
+        err = authn.change_user(new, f.get("pw") or "")
+        if err:
+            authn.audit("human", authn.current_user(), self._ip(),
+                        "admin.username", "failed", err)
+            return self._html(400, render_username_page(self._nav(),
+                                                        authn.current_user(), (err, "bad")))
+        authn.audit("human", new, self._ip(), "admin.username", "ok")
+        return self._html(303, "", "text/plain",
+                          {"Location": "/admin/username?m=" + self._flash("用户名已改成 %s。" % new)})
+
     def _post_password(self):
         if not self._authed_page():
             return
@@ -1325,9 +1385,9 @@ class Handler(BaseHTTPRequestHandler):
         if not err:
             err = authn.change_password(f.get("old") or "", new, self._session())
         if err:
-            authn.audit("human", "admin", self._ip(), "admin.password", "failed", err)
+            authn.audit("human", authn.current_user(), self._ip(), "admin.password", "failed", err)
             return self._html(400, render_password_page(self._nav(), (err, "bad")))
-        authn.audit("human", "admin", self._ip(), "admin.password")
+        authn.audit("human", authn.current_user(), self._ip(), "admin.password")
         return self._html(303, "", "text/plain",
                           {"Location": "/admin/password?m=" + self._flash("密码已改，其他设备的登录已全部失效。")})
 
@@ -1352,7 +1412,7 @@ class Handler(BaseHTTPRequestHandler):
             days = max(1, min(days, 180))
             per_hour = max(1, min(per_hour, 50))
             plain, meta = authn.create_key(name, scopes, days, per_hour)
-            authn.audit("human", "admin", ip, "key.create", "ok", "%s %s" % (meta["id"], ",".join(scopes)))
+            authn.audit("human", authn.current_user(), ip, "key.create", "ok", "%s %s" % (meta["id"], ",".join(scopes)))
             html_msg = (
                 '<div class="card warn"><h2>新 Key 只显示这一次</h2>'
                 '<p class="hint">关掉这个页面就再也看不到了，丢了只能重新签发。</p>'
@@ -1375,7 +1435,7 @@ class Handler(BaseHTTPRequestHandler):
                 exp, err = authn.extend_key(kid)
                 ok = bool(exp)
                 note = ("延期到 " + authn.ts_str(exp)) if ok else err
-            authn.audit("human", "admin", ip, "key." + action, "ok" if ok else "rejected", kid + " " + note)
+            authn.audit("human", authn.current_user(), ip, "key." + action, "ok" if ok else "rejected", kid + " " + note)
             return self._html(303, "", "text/plain",
                               {"Location": "/admin/keys?m=" + self._flash(note, "ok" if ok else "bad")})
         return self._json(400, {"error": "unknown action"})
@@ -1391,7 +1451,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._html(404, render_keys_page(self._nav(), ("没有这个构建", "bad")))
         job["pinned"] = (f.get("action") == "pin")
         _save_job(job)
-        authn.audit("human", "admin", self._ip(), "job.pin" if job["pinned"] else "job.unpin",
+        authn.audit("human", authn.current_user(), self._ip(), "job.pin" if job["pinned"] else "job.unpin",
                     "ok", job["id"])
         return self._html(303, "", "text/plain",
                           {"Location": "/admin/keys?m=" + self._flash("已标记保留" if job["pinned"] else "已取消保留")})
@@ -1410,7 +1470,7 @@ class Handler(BaseHTTPRequestHandler):
             _queue.append(job)
             pos = len(_queue)
         _save_job(job)
-        authn.audit("human", "admin", self._ip(), "build.create", "ok", job["id"])
+        authn.audit("human", authn.current_user(), self._ip(), "build.create", "ok", job["id"])
         return self._json(200, {"id": job["id"], "queue_pos": pos})
 
     # ------------------------------------------------------------ /v1 外部接口

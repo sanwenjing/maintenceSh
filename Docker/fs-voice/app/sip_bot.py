@@ -4140,8 +4140,19 @@ class Talker(threading.Thread):
             if hard:
                 reply = hard
             elif getattr(self.engine, "state", "") == "idle" and _is_lookup(text):
-                # 不再垫「我查一下，稍等」：查完直接说结论。用户 2026-12-09 定的
-                reply = _lookup_answer(text) or _no_data_line(text)
+                # 不再垫「我查一下，稍等」：查完直接说结论。用户 2026-12-09 定的。
+                # 外面查不到时别甩那句"没找到可靠的说法"——先交给脑子（它有工具，
+                # 待办、任务这类根本不归外面查）。真机踩过：「帮我查一下我待办」
+                # 被判成外部检索，外面搜不到，用户听到的就是那句莫名其妙的话。
+                got = _lookup_answer(text)
+                if got:
+                    reply = got
+                else:
+                    try:
+                        reply = self.engine.handle(text) or _no_data_line(text)
+                    except Exception as e:
+                        log("对话出错：", e)
+                        reply = _no_data_line(text)
             else:
                 try:
                     # 对面是机器人就别说垫场话：它会把「我看一眼行情」当成我的问题，

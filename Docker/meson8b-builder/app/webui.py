@@ -59,7 +59,7 @@ KEYS_PROVIDER = None
 def nav_html(active=""):
     """返回 header 里的一段，不含 <header> 本身：主页面直接嵌，独立页由 page() 包。"""
     links = [("/", "构建"), ("/admin/keys", "密钥管理"), ("/api-doc", "接口文档"),
-             ("/admin/password", "修改密码")]
+             ("/admin/username", "修改用户名"), ("/admin/password", "修改密码")]
     out = []
     for href, label in links:
         cls = ' style="color:#1668dc;font-weight:600"' if href == active else ""
@@ -90,13 +90,16 @@ def _flash_box(flash):
 
 def render_setup_page(err="", flash=None):
     inner = (
-        '<div class="card"><h2>第一次使用：设置管理员密码</h2>'
-        '<p class="hint">这台构建站之前没有登录。账号固定为 <b>admin</b>（不可改），'
-        '现在设一个密码。密码只存哈希，任何地方都不会再显示明文。</p>'
+        '<div class="card"><h2>第一次使用：设置管理员账号</h2>'
+        '<p class="hint">这台构建站之前没有登录。先定一个登录名（默认 admin，可以改），'
+        '再设密码。这里只有一个管理员账号，用户名只是叫法，不影响权限。'
+        '密码只存哈希，任何地方都不会再显示明文。</p>'
         + ('<div class="msg bad">%s</div>' % _esc(err) if err else "")
         + '<form method="post" action="/setup"><div class="grid">'
+        '<div class="fld"><label>登录用户名</label>'
+        '<input name="user" value="admin" autocomplete="username" required></div>'
         '<div class="fld"><label>管理员密码（至少 8 位）</label>'
-        '<input type="password" name="pw" autocomplete="new-password" autofocus required></div>'
+        '<input type="password" name="pw" autocomplete="new-password" required></div>'
         '<div class="fld"><label>再输一次</label>'
         '<input type="password" name="pw2" autocomplete="new-password" required></div>'
         '</div><p style="margin-top:16px"><button type="submit">设置并登录</button></p></form>'
@@ -106,14 +109,16 @@ def render_setup_page(err="", flash=None):
     return page("", "设置管理员密码", inner, bare=True)
 
 
-def render_login_page(err="", flash=None):
+def render_login_page(err="", flash=None, cur="admin"):
     inner = (
         '<div class="card" style="max-width:420px;margin:60px auto 0">'
-        '<h2>登录</h2><p class="hint">账号 admin</p>'
+        '<h2>登录</h2>'
         + _flash_box(flash)
         + ('<div class="msg bad">%s</div>' % _esc(err) if err else "")
         + '<form method="post" action="/login">'
-        '<div class="fld"><label>密码</label>'
+        '<div class="fld"><label>用户名</label>'
+        '<input name="user" value="%s" autocomplete="username" required></div>' % _esc(cur)
+        + '<div class="fld" style="margin-top:10px"><label>密码</label>'
         '<input type="password" name="pw" autocomplete="current-password" autofocus required></div>'
         '<p style="margin-top:14px"><button type="submit">登录</button></p></form>'
         '<p class="hint" style="margin-top:14px">忘了密码：先打开 <a href="/recover">/recover</a> 页面，'
@@ -145,6 +150,21 @@ def render_recover_page(state_msg="", usable=False, flash=None):
 
 
 # ------------------------------------------------------------------ 改密码
+
+def render_username_page(nav, cur="admin", flash=None):
+    inner = (
+        '<div class="card"><h2>修改登录用户名</h2>'
+        '<p class="hint">当前用户名：<b>%s</b>。改完立刻生效，下次登录用新名字；'
+        '密码不变，已登录的设备不受影响。</p>' % _esc(cur)
+        + _flash_box(flash)
+        + '<form method="post" action="/admin/username"><div class="grid">'
+        '<div class="fld"><label>新用户名（2–32 位，字母数字 . _ -）</label>'
+        '<input name="user" value="%s" autocomplete="off" required></div>' % _esc(cur)
+        + '<div class="fld"><label>当前密码（确认是本人）</label>'
+        '<input type="password" name="pw" autocomplete="current-password" required></div>'
+        '</div><p style="margin-top:16px"><button type="submit">保存</button></p></form></div>')
+    return page(nav, "修改用户名", inner)
+
 
 def render_password_page(nav, flash=None):
     inner = (

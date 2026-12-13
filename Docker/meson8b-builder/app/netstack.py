@@ -106,6 +106,37 @@ delv() {
 	changed=1
 }
 
+# --- AP 健康检查：USB 网卡热复位后 hostapd 仍挂在旧接口上，AP 不发信标，这里自动捡回来
+apfix() {
+	[ -f /var/run/autoap.apfix ] && return 0
+	ls -d /sys/class/ieee80211/phy* >/dev/null 2>&1 || return 0
+	_need=0
+	ls -d /sys/class/net/wlan* >/dev/null 2>&1 || _need=1
+	if [ "$_need" = 0 ]; then
+		_bad=0
+		_ap=0
+		for i in $(ls /sys/class/net/ | grep '^wlan'); do
+			t=$(iw dev "$i" info 2>/dev/null | awk '/^[ \t]*type /{print $2}')
+			[ "$t" = "AP" ] || continue
+			_ap=1
+			iw dev "$i" info 2>/dev/null | grep -q '^[ \t]*ssid ' || _bad=1
+		done
+		[ "$_ap" = 1 ] && [ "$_bad" = 1 ] && _need=1
+	fi
+	[ "$_need" = 1 ] || return 0
+	touch /var/run/autoap.apfix 2>/dev/null
+	logger -t autoap "AP 未就绪，重建无线"
+	(
+		sleep 1
+		/etc/init.d/wpad restart >/dev/null 2>&1
+		sleep 3
+		wifi up >/dev/null 2>&1
+		rm -f /var/run/autoap.apfix
+	) >/dev/null 2>&1 &
+	return 0
+}
+apfix
+
 # 只做首启那一趟：打过标记就不再重配，之后 band / SSID / 密码 全听用户在 LuCI 里改的。
 # （以前这里每 20 秒重写一遍，用户在页面上改完就被改回去，等于改不了。）
 if [ -e /etc/autoap.provisioned ]; then

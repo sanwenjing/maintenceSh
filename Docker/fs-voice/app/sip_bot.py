@@ -1392,6 +1392,10 @@ def build_brief(num, text="", job_id="", incoming=False):
         return {}
 
 
+_LEARN_Q = queue.Queue(maxsize=20)
+_LEARN_STARTED = False
+
+
 def _remember(num, text, channel, direction="in", pid=None):
     """一句话进来或出去：落流水；进来的再让模型看看有没有值得记的。
     写不进去、模型不回，都只记日志，绝不影响这一次回话。"""
@@ -1411,38 +1415,63 @@ def _remember(num, text, channel, direction="in", pid=None):
         except Exception:
             pass
         # 该不该记由模型判，放到后台跑，别拖住这一句的回话。
-        threading.Thread(target=_learn_by_model,
-                         args=(pid, text, "%s:%s" % (channel, num)),
-                         daemon=True).start()
+        # 走一个单消费者队列：一句话一个线程的话，连说四句就把模型压到超时
+        # （2026-12-13 实测 40 秒才回，四条全丢）。
+        _learn_enqueue(pid, text, "%s:%s" % (channel, num))
         return []
     except Exception as e:
         log("记忆写入失败：", e)
         return []
 
 
-LEARN_SYSTEM = """你是电话机器人（8k 电话线，转写常听错）。下面是主人刚在电话里说的一句话。
-你只判断一件事：这句话里，他有没有给"我"立一条**长期**规矩——以后都得照这么办的那种。
+LEARN_SYSTEM = """你是电话机器人（8k 电话线，转写常听错）。下面是主人刚在电话里说的一句话。你只判断一件事：这句话里，他有没有给"我"立一条**长期**规矩——以后都得照这么办的那种。
 
 算：明确的长期要求，比如"以后每天七点提醒我吃药""以后别在十点后打给我""我不吃辣"。
-不算（这些一概不算）：
-- 问句，哪怕带"以后"（"以后回电话是几点啊""以后怎么找你"）；
-- 抱怨、拒绝、骂人（"不要再打了""别烦我"）——那是让你别做某件事，不是新规矩；
-- 一次性的事（"十分钟后提醒我收衣服"）；
-- 他自己也拿不准的话、听不通的话、乱码（中英文杂串、没有标点的长串）；
-- 单字、半句、没有主语的碎片。
-拿不准就别记。
+不算是这样的（这几条你必须判"不算"，一条都不许记）：
+- "以后回电话是几点啊" —— 问句，带"以后"也是问；
+- "不要再打了" —— 抱怨，是让你别做某件事；
+- "一定要能降你缺點連与能降你guitar生olun成高高高" —— 转写乱码，中英文杂串、读不通；
+- "十分钟后提醒我收衣服" —— 一次性的事；
+- "嗯""那个""喂" —— 碎片。
+判据（自己问自己）：这句话**读得通**吗？读不通就是转写坏了，坏话不算数；
+说得通再看：这是"以后一直照办"的要求，还是"现在办一下"的事？
+一次性的只办不记；长期要求才记。
 
 只回一行 JSON，不要别的字：
 {"rules":["照他说的原话，别改写"],"prefs":["长期喜好/忌口，没有就空"],"name":""}
 没有就回 {"rules":[],"prefs":[],"name":""}"""
 
 
-def _learn_by_model(pid, text, source, timeout=8):
+def _learn_enqueue(pid, text, source):
+    """把一句话排进记忆判断队列：一个消费者，排满了就丢，宁可少记也不堵电话。"""
+    global _LEARN_STARTED
+    try:
+        if not _LEARN_STARTED:
+            _LEARN_STARTED = True
+            threading.Thread(target=_learn_worker, daemon=True).start()
+        _LEARN_Q.put_nowait((pid, text, source))
+    except queue.Full:
+        log("记忆判断排队满了，这句先不判")
+    except Exception as e:
+        log("记忆判断入队失败：", e)
+
+
+def _learn_worker():
+    while True:
+        item = _LEARN_Q.get()
+        try:
+            _learn_by_model(*item)
+        except Exception as e:
+            log("记忆判断线程出错：", e)
+
+
+def _learn_by_model(pid, text, source, timeout=12):
     """让模型判断这句话里有没有长期规矩，有就落库。失败只记日志。"""
     try:
         raw = llm_chat([{"role": "user", "content": text}], LEARN_SYSTEM,
                        timeout=timeout, max_tokens=200)
         if not raw:
+            log("记忆判断：模型这轮没回（超时或空），这句先不记")
             return
         s = str(raw)
         i, j = s.find("{"), s.rfind("}")

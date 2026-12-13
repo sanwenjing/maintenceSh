@@ -184,3 +184,15 @@ docker build --network host -t repo.local.com/meson8b-builder:0.4 .
 - 没有鉴权。内网自用；要暴露到公网，得自己在前面加一层认证。
 - 玩客云 1.0 / 1.1 共用同一个 profile（`thunder-onecloud`，DTS 为 `meson8b-onecloud`）
   和同一个烧录模板，页面不再区分硬件版本。
+
+## 已知坑：内核 6.18 的模块 BTF
+
+内核开了 `CONFIG_DEBUG_INFO_BTF`，而 ipk 打包时会 strip 模块，`.BTF` 段被破坏，
+启动时 `failed to validate module [cfg80211] BTF: -22`，整个无线模块链（cfg80211/mac80211/mt76/rtl/rtw88）
+全部加载失败 —— 表现是「没有任何 radio、LuCI 无线菜单空白」。
+
+处理：
+1. 包库里的 kmod ipk 已经全部剥掉 `.BTF`/`.BTF.ext` 重打过（`tools/strip-btf-from-ipk.sh`，幂等，可直接重跑）。
+2. `target/linux/amlogic/meson8b/config-6.18` 里已加 `# CONFIG_DEBUG_INFO_BTF is not set`，
+   下次重编内核不会再产生 BTF（注意：重编内核会改 ABI，`ib/packages` 与 `feed/` 需整批重编）。
+3. 临时救砖：把剥好的 `.ko` 覆盖到设备 `/lib/modules/<ver>/`，`kmodloader` 或重启。

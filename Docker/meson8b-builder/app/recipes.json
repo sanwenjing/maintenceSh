@@ -1,0 +1,158 @@
+{
+  "target": "amlogic/meson8b",
+  "profile": "thunder-onecloud",
+  "template": "meson8b-burn-template.img.gz",
+  "defaults": {
+    "lan_ip": "192.168.23.1",
+    "root_password": "admin",
+    "wifi_ssid": "",
+    "wifi_key": "12345678",
+    "brand": "OpenWrt"
+  },
+  "base_packages": [
+    "luci",
+    "luci-i18n-base-zh-cn",
+    "dnsmasq-full",
+    "zram-swap",
+    "kmod-usb-net-rndis",
+    "kmod-usb-net-cdc-ether",
+    "kmod-usb-storage",
+    "kmod-usb-storage-uas",
+    "block-mount",
+    "automount",
+    "kmod-fs-ext4",
+    "kmod-fs-vfat",
+    "kmod-fs-exfat",
+    "kmod-fs-ntfs3",
+    "kmod-fs-ksmbd",
+    "ksmbd-server",
+    "kmod-usb-printer",
+    "p910nd",
+    "ttyd",
+    "luci-app-ttyd",
+    "dropbear",
+    "luci-app-ksmbd",
+    "luci-app-p910nd",
+    "luci-app-filebrowser",
+    "filebrowser",
+    "smartmontools",
+    "luci-theme-argon",
+    "resize2fs",
+    "e2fsprogs",
+    "wpad-mbedtls",
+    "kmod-mac80211",
+    "kmod-cfg80211",
+    "iw",
+    "kmod-mt7601u",
+    "mt7601u-firmware",
+    "kmod-mt76-usb",
+    "kmod-mt76x2u",
+    "kmod-mt76x0u",
+    "kmod-rtw88-usb",
+    "kmod-rtw88-8822bu",
+    "kmod-rtw88-8821cu",
+    "kmod-rtl8xxxu",
+    "kmod-rtl8192cu",
+    "rtl8192cu-firmware"
+  ],
+  "exclude_packages": [
+    "luci-app-accesscontrol",
+    "luci-app-arpbind",
+    "luci-app-autoreboot",
+    "luci-app-filetransfer",
+    "luci-app-ssr-plus",
+    "luci-app-turboacc",
+    "luci-app-vlmcsd",
+    "luci-app-vsftpd",
+    "luci-theme-design",
+    "luci-ssl",
+    "luci-app-openclash"
+  ],
+  "base_note": "底座＝不装就没法用、但每台都要装的那一层：文件与打印共享、磁盘自动挂载、网页文件管理、Web 终端、主题，以及无线（wpad + mac80211 + 常见 USB 网卡驱动与固件）。它不出现在勾选项里，因为你没有『不要』这个选项。",
+  "wifi_note": "已内置的无线驱动与固件：MT7601U（2.4G）、MT76x0/x2（AC1200）、RTL8822BU / RTL8821CU（AC，rtw88）、RTL8188EU / RTL8192CU（2.4G，rtl8xxxu / rtl8192cu）。不在这几族里的芯片插上不会出信号，不是漏勾，是没有驱动。",
+  "groups": [
+    {
+      "id": "docker",
+      "name": "应用容器（Docker）",
+      "mode": "single",
+      "items": [
+        {
+          "id": "docker",
+          "name": "Docker 引擎 + 容器管理界面",
+          "desc": "dockerd/containerd/runc + dockerman 界面，约 90MB 磁盘；只带真用得上的内核模块（dummy/fuse/br-netfilter/physdev）",
+          "packages": [
+            "dockerd",
+            "containerd",
+            "docker",
+            "runc",
+            "tini",
+            "fuse-overlayfs",
+            "luci-app-dockerman",
+            "luci-lib-docker",
+            "kmod-dummy",
+            "kmod-fuse",
+            "kmod-br-netfilter",
+            "kmod-ipt-physdev",
+            "kmod-veth",
+            "kmod-ipt-nat",
+            "kmod-ipt-nat6",
+            "kmod-macvlan"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "vpn",
+      "name": "组网 / 穿透（可同时勾选）",
+      "mode": "multi",
+      "items": [
+        {
+          "id": "zerotier",
+          "name": "ZeroTier",
+          "default": false,
+          "desc": "二层组网，后台可填 Network ID；与 Tailscale 可同时安装",
+          "packages": [
+            "zerotier",
+            "luci-app-zerotier"
+          ]
+        },
+        {
+          "id": "tailscale",
+          "name": "Tailscale",
+          "default": false,
+          "desc": "WireGuard 内核态，约 9MB；与 ZeroTier 可同时安装",
+          "packages": [
+            "tailscale",
+            "luci-app-tailscale-community"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sys",
+      "name": "系统增强",
+      "items": [
+        {
+          "id": "upnp",
+          "name": "UPnP / NAT-PMP",
+          "default": false,
+          "desc": "给内网设备自动开端口",
+          "packages": [
+            "luci-app-upnp",
+            "miniupnpd-iptables"
+          ]
+        },
+        {
+          "id": "ddns",
+          "name": "DDNS 动态域名",
+          "default": false,
+          "desc": "公网 IP 变动时自动更新",
+          "packages": [
+            "luci-app-ddns",
+            "ddns-scripts"
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,102 @@
+# fs-voice:2.2 —— 在 2.1 基础上再清理 20.7MB 用不到的数据
+#
+#   1. espeak-ng-data 里 100 多种语言的发音字典，只留普通话（cmn）和英文（en）：
+#      俄语字典 8.1M、粤语 552K、卢森堡语 672K、阿拉伯语 468K……
+#      验证方法：espeak-ng --ipa 输出的音素序列，删前删后逐字节 diff 完全一致，
+#      说明中文和英文合成不受任何影响。注意 piper 合成本身有随机扰动，
+#      所以不能靠"合成再识别"或字节数判断，那个方法不可靠。
+#   2. onnxruntime 的可选模块：transformers / quantization / tools / datasets / backend，
+#      推理路径只用到 InferenceSession（在 capi 里），这些是给模型转换用的。
+#   3. numpy 的 f2py（Fortran 接口）和 tests。
+#
+# 不动的两处及原因：
+#   * libopenblas 35.1M —— numpy 的 .so 把 libopenblas.so.3 写死在 DT_NEEDED 里，
+#     换参考 BLAS 得靠软链骗链接器，符号对不上 numpy 直接起不来，整条语音链路全废。
+#   * libonnxruntime.so 16.6M —— 推理引擎本体。
+
+# ---- 阶段 1：精简 ffmpeg（同 2.1）----
+FROM repo.local.com/alpine:v3.23 AS ffbuild
+
+RUN sed -i "s|https://dl-cdn.alpinelinux.org|http://repo.local.com:8080|g" /etc/apk/repositories \
+ && apk add --no-cache build-base zlib-dev
+COPY ffmpeg-8.0.tar.xz /tmp/
+
+RUN cd /tmp && tar xf ffmpeg-8.0.tar.xz && cd ffmpeg-8.0 \
+ && ./configure \
+      --prefix=/opt/ffmpeg \
+      --disable-everything \
+      --disable-doc --disable-network --disable-autodetect --disable-x86asm \
+      --enable-static --disable-shared \
+      --enable-ffmpeg --disable-ffplay --disable-ffprobe \
+      --enable-protocol=file --enable-protocol=pipe \
+      --enable-demuxer=matroska,ogg,wav \
+      --enable-decoder=opus,vorbis,pcm_s16le,pcm_f32le \
+      --enable-encoder=pcm_s16le \
+      --enable-muxer=wav \
+      --enable-filter=aresample,aformat,anull,volume,atrim,asetpts \
+      --enable-parser=opus,vorbis \
+ && make -j4 >/dev/null \
+ && make install >/dev/null \
+ && ls -lh /opt/ffmpeg/bin/ffmpeg
+
+# ---- 阶段 2：运行时 ----
+FROM repo.local.com/alpine:v3.23
+
+ENV TZ=Asia/Shanghai \
+    FPBX_TTS_MODEL=/opt/voice/models/piper-zh.onnx \
+    HTTP_PORT=18090 \
+    VOICE_TMP=/opt/voice/tmp
+
+RUN sed -i "s|https://dl-cdn.alpinelinux.org|http://repo.local.com:8080|g" /etc/apk/repositories \
+ && apk add --no-cache tzdata \
+ && cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
+ && echo Asia/Shanghai > /etc/timezone \
+ && apk del tzdata \
+ && apk add --no-cache python3 py3-numpy py3-onnxruntime sox espeak-ng wget \
+      pjproject pjproject-dev \
+ && rm -rf /var/cache/apk/* \
+ && rm -rf /usr/include \
+           /usr/share/misc \
+           /usr/share/man /usr/share/doc /usr/share/locale \
+           /usr/lib/python3.12/ensurepip \
+           /usr/lib/python3.12/pydoc_data \
+           /usr/lib/python3.12/lib2to3 \
+           /usr/lib/python3.12/site-packages/sympy \
+           /usr/lib/python3.12/site-packages/mpmath \
+           /usr/lib/python3.12/site-packages/humanfriendly \
+           /usr/lib/python3.12/site-packages/onnxruntime/transformers \
+           /usr/lib/python3.12/site-packages/onnxruntime/quantization \
+           /usr/lib/python3.12/site-packages/onnxruntime/tools \
+           /usr/lib/python3.12/site-packages/onnxruntime/datasets \
+           /usr/lib/python3.12/site-packages/onnxruntime/backend \
+           /usr/lib/python3.12/site-packages/numpy/f2py \
+           /usr/lib/python3.12/site-packages/numpy/tests \
+ && rm -rf /usr/lib/python3.12/site-packages/sympy-*.dist-info \
+ && find /usr/share/espeak-ng-data -maxdepth 1 -name "*_dict" \
+         ! -name "cmn_dict" ! -name "en_dict" -exec rm -rf {} + \
+ && find /usr/lib/python3.12 -name "__pycache__" -type d -prune -exec rm -rf {} +
+
+COPY --from=ffbuild /opt/ffmpeg/bin/ffmpeg /usr/bin/ffmpeg
+
+COPY --from=repo.local.com/fs-voice:1.8 /opt/voice/bin/whisper-cli /opt/voice/bin/whisper-cli
+COPY --from=repo.local.com/fs-voice:1.8 /opt/voice/models/ /opt/voice/models/
+COPY --from=repo.local.com/fs-voice:1.8 /usr/lib/python3.12/site-packages/_pjsua2.so /usr/lib/python3.12/site-packages/_pjsua2.so
+COPY --from=repo.local.com/fs-voice:1.8 /usr/lib/python3.12/site-packages/pjsua2.py /usr/lib/python3.12/site-packages/pjsua2.py
+
+COPY app/ /opt/voice/app/
+
+RUN chmod +x /opt/voice/bin/whisper-cli /usr/bin/ffmpeg \
+ && mkdir -p /opt/voice/tmp \
+ && python3 -c "import pjsua2; print('pjsua2 ok')" \
+ && python3 -c "import numpy, onnxruntime; print('numpy', numpy.__version__, 'ort', onnxruntime.__version__)" \
+ && ffmpeg -version | head -1 \
+ && sox --version | head -1 \
+ && echo "--- 字典 ---" && ls /usr/share/espeak-ng-data | grep "_dict$" | tr "\n" " " \
+ && echo && du -sh /
+
+EXPOSE 18090 5070/udp 40000-40100/udp
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD wget -q -O /dev/null http://127.0.0.1:18090/health || exit 1
+
+CMD ["python3", "/opt/voice/app/sip_bot.py"]

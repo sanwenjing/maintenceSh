@@ -1,0 +1,18 @@
+# fs-voice 2.16 —— 2.14 底座 + 双向录音 + AI 自己管录音目录
+#
+# 相对 2.15：
+#   sip_bot.py  MediaPort 多留一份发出去的（rec_tx），挂断时 mix2way 混成一条，
+#               录音里终于两边都有声音；_rec_groom 把录音按天列给模型，
+#               留哪几天由模型定，代码只删文件并留痕（24 小时内的不动）。
+# 外网源码（whisper.cpp / pjproject）仍不可达，继续叠层次。
+FROM repo.local.com/fs-voice:2.14
+COPY app/ /opt/voice/app/
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+LABEL org.opencontainers.image.version=$BUILD_ID \
+      org.opencontainers.image.revision=$BUILD_COMMIT \
+      org.opencontainers.image.created=$BUILD_TIME
+RUN printf '{"name":"fs-voice","version":"%s","commit":"%s","built":"%s"}\n' \
+      "$BUILD_ID" "$BUILD_COMMIT" "$BUILD_TIME" > /etc/voice-build.json \
+ && rm -f /opt/voice/app/darling/*.bak.* /opt/voice/app/*.bak.*

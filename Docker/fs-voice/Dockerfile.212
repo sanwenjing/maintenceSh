@@ -1,0 +1,59 @@
+# fs-voice 2.12 —— TTS 走远端 MeloTTS，镜像去掉本地语音模型与推理栈
+#
+# 【和 2.11 的差别】
+#   1) TTS 不再本机跑：调 192.168.31.33:9100/v1/audio/speech（vits-melo-tts-zh_en，44.1k），
+#      本机用 sox 重采样到 8k 给电话。语音更自然，模型也不占镜像。
+#   2) 因此整层拿掉：piper 模型 60MB + onnxruntime 27MB + numpy 40MB + espeak-ng。
+#      本地兜底在代码里仍是可选项——把 piper 模型放进 <instance>/models、装回 onnxruntime
+#      就自动恢复，镜像里默认没有。
+#   3) app/ 不再 COPY：运行时挂 ./app:/opt/voice/app:ro，改代码 restart 即生效。
+#   4) pjsua2 绑定和最小 ffmpeg 直接取 2.11 里的成品，不再从 ghproxy 拉源码重编：
+#      那条链路一抖就 tar invalid magic / wget 8（本轮就卡在这）。同一套 alpine 3.23 底座，
+#      这两个二进制在 2.11 上已经跑过真电话。
+#
+# 保留：pjsua2、最小 ffmpeg、sox（8k 重采样）、wget（healthcheck）、tzdata、pjproject。
+
+FROM repo.local.com/alpine:v3.23
+
+ENV TZ=Asia/Shanghai \
+    FPBX_TTS_MODEL=/opt/voice/models/piper-zh.onnx \
+    VOICE_TTS_URL=http://192.168.31.33:9100/v1/audio/speech \
+    VOICE_TTS_TIMEOUT=8 \
+    HTTP_PORT=18090 \
+    SIP_DOMAIN=192.168.31.150 \
+    SIP_EXT=8100 \
+    SIP_PASS=fs8100pass \
+    SIP_PORT=5070 \
+    SIP_RTP_START=40000 \
+    SIP_RTP_COUNT=100 \
+    VOICE_TMP=/opt/voice/tmp \
+    VOICE_ASR_URL=http://192.168.31.33:9100/v1/audio/transcriptions
+
+# 体积取舍（2.12）：
+#   tzdata    —— musl 解 TZ 要读 zoneinfo，删了静默回落 UTC。
+#   sox       —— 44.1k -> 8k 单声道重采样，远端 TTS 的必需品。
+#   espeak-ng / numpy / onnxruntime —— 只有本机 piper 用，远端化之后一个不要。
+RUN sed -i "s|https://dl-cdn.alpinelinux.org|http://repo.local.com:8080|g" /etc/apk/repositories \
+ && apk add --no-cache tzdata \
+ && cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
+ && echo Asia/Shanghai > /etc/timezone \
+ && apk add --no-cache python3 sox wget pjproject \
+ && rm -rf /var/cache/apk/* /usr/include \
+ && find /usr/lib/python3.12 -name "__pycache__" -type d -prune -exec rm -rf {} + 2>/dev/null; true
+
+# 编译成品从 2.11 取（同一 alpine 3.23 底座）
+COPY --from=repo.local.com/fs-voice:2.11 /usr/bin/ffmpeg /usr/bin/ffmpeg
+COPY --from=repo.local.com/fs-voice:2.11 /usr/lib/python3.12/site-packages/_pjsua2.so /usr/lib/python3.12/site-packages/_pjsua2.so
+COPY --from=repo.local.com/fs-voice:2.11 /usr/lib/python3.12/site-packages/pjsua2.py /usr/lib/python3.12/site-packages/pjsua2.py
+
+# app/ 不 COPY：运行时挂载。models/ 留空目录，需要本地兜底时往里放模型
+RUN mkdir -p /opt/voice/models /opt/voice/tmp \
+ && python3 -c "import pjsua2; print('pjsua2 import ok')" \
+ && ls -ld /opt/voice/models /opt/voice/tmp
+
+EXPOSE 18090 5070/udp 40000-40100/udp
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD wget -q -O /dev/null http://127.0.0.1:18090/health || exit 1
+
+CMD ["python3", "/opt/voice/app/sip_bot.py"]

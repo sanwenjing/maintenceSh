@@ -106,6 +106,12 @@ delv() {
 	changed=1
 }
 
+# 只做首启那一趟：打过标记就不再重配，之后 band / SSID / 密码 全听用户在 LuCI 里改的。
+# （以前这里每 20 秒重写一遍，用户在页面上改完就被改回去，等于改不了。）
+if [ -e /etc/autoap.provisioned ]; then
+	exit 0
+fi
+
 for d in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([^=]*\)=wifi-device$/\1/p"); do
 	if supports5 "$d"; then
 		setv "$d" band 5g;    setv "$d" hwmode 11ac; suf='-5G'
@@ -145,6 +151,8 @@ for d in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([^=]*\)=wifi-d
 done
 # 只有真改过才落盘：这脚本每 20 秒跑一次，无条件 commit 等于天天拿 eMMC 磨
 [ "$changed" = 1 ] && uci -q commit wireless
+# 首启这一趟配好了就把标记落下，以后不再插手用户在 LuCI 里改的无线配置
+touch /etc/autoap.provisioned 2>/dev/null
 
 [ "$changed" = 1 ] || [ ! -e /var/run/autoap.up ] || exit 0
 wifi up >/dev/null 2>&1

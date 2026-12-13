@@ -10,7 +10,7 @@
 
 services:
   fs-voice:
-    image: repo.local.com/fs-voice:2.25
+    image: repo.local.com/fs-voice:2.26
     container_name: fs-voice
     restart: unless-stopped
     network_mode: host
@@ -39,6 +39,8 @@ services:
       # 等待模型时的底噪：1.2 秒后起，-40dB，6 秒加一句口播
       VOICE_HOLD_DELAY: ${VOICE_HOLD_DELAY:-1.2}
       VOICE_HOLD_DB: "off"
+      # 互打两边都没声多久就收线（对面是机器人，想事情要 10 秒上下）
+      VOICE_PEER_IDLE_SEC: ${VOICE_PEER_IDLE_SEC:-15}
       SIP_LOG_LEVEL: ${SIP_LOG_LEVEL:-3}
       VOICE_OUTBOUND_DOMAIN: 
       VOICE_HOLD_PROMPT_AT: ${VOICE_HOLD_PROMPT_AT:-0}

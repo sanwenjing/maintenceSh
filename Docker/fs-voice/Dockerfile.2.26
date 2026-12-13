@@ -1,0 +1,22 @@
+# fs-voice 2.26 —— 2.14 底座 + 互打自己收线 + 断了就真断（不再有僵尸通话）
+#
+# 相对 2.25：
+#   * 2026-12-13 实测互打：小明通报完，两边一路"好的""那我先挂吧"客气着，谁都不真挂，
+#     一通挂满五分钟；第二通打进来时它还接着，两个对话线程抢同一个媒体口，
+#     旧的话挂不掉、两边的话串在一起。现在：互打两边都没声 peer_idle_sec（15 秒）就收线。
+#   * 挂断后还在自言自语：00:20:45 已经 DISCONNECTED，它 00:20:46、00:21:30 还出识别结果，
+#     /status 一直 busy。现在 stop() 会倒掉排队待识别的半句，_work 立刻退。
+#   * 忙时接第二通：以前会两份一起接，现在回 486 忙。
+#   * peer_idle_sec 进了行为参数（tune.json / VOICE_PEER_IDLE_SEC），不是写死的数。
+#
+FROM repo.local.com/fs-voice:2.14
+COPY app/ /opt/voice/app/
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+LABEL org.opencontainers.image.version=$BUILD_ID \
+      org.opencontainers.image.revision=$BUILD_COMMIT \
+      org.opencontainers.image.created=$BUILD_TIME
+RUN printf '{"name":"fs-voice","version":"%s","commit":"%s","built":"%s"}\n' \
+      "$BUILD_ID" "$BUILD_COMMIT" "$BUILD_TIME" > /etc/voice-build.json \
+ && rm -f /opt/voice/app/darling/*.bak.* /opt/voice/app/*.bak.*

@@ -8,7 +8,7 @@
 
 services:
   fs-voice2:
-    image: repo.local.com/fs-voice:2.24
+    image: repo.local.com/fs-voice:2.25
     container_name: fs-voice2
     restart: unless-stopped
     network_mode: host
@@ -27,7 +27,7 @@ services:
       VOICE_EXECUTE_CODE: ${VOICE_EXECUTE_CODE:-}
       # 等待模型时的底噪：1.2 秒后起，-40dB，6 秒加一句口播
       VOICE_HOLD_DELAY: ${VOICE_HOLD_DELAY:-1.2}
-      VOICE_HOLD_DB: off
+      VOICE_HOLD_DB: "off"
       VOICE_OUTBOUND_DOMAIN: 
       VOICE_HOLD_PROMPT_AT: ${VOICE_HOLD_PROMPT_AT:-0}
       VOICE_HOLD_PROMPT: ${VOICE_HOLD_PROMPT:-我查一下，稍等。}

@@ -1,0 +1,23 @@
+# fs-voice 2.25 —— 2.14 底座 + 机器人自己会按键 + 音量削顶护栏
+#
+# 相对 2.24：
+#   * 机器人接到别的机器人打来的按键菜单，要能自己按一下回答。
+#     靠"听懂"不可靠：8k 电话音经 TTS 再进 ASR，出来常是"亲亲的阿姨"。
+#     所以菜单键位随 INVITE 头 X-Voice-Menu 一起发过去，被叫方读到就按第一位
+#     （机器人之间约定 1＝收到），声音只负责念给人听。
+#   * 一通菜单只认一次键：机器人会补按第二下，账不能记两遍。
+#   * 音量自调参护栏：2026-12-13 真机，模型把收话增益抬到 +17dB，峰值顶到 32000
+#     削波，把小丽的菜单听成乱码。现在峰值到 30000 就强制降/归零收话增益，
+#     rx_db 上限也从 18 收到 12。
+#
+FROM repo.local.com/fs-voice:2.14
+COPY app/ /opt/voice/app/
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+LABEL org.opencontainers.image.version=$BUILD_ID \
+      org.opencontainers.image.revision=$BUILD_COMMIT \
+      org.opencontainers.image.created=$BUILD_TIME
+RUN printf '{"name":"fs-voice","version":"%s","commit":"%s","built":"%s"}\n' \
+      "$BUILD_ID" "$BUILD_COMMIT" "$BUILD_TIME" > /etc/voice-build.json \
+ && rm -f /opt/voice/app/darling/*.bak.* /opt/voice/app/*.bak.*

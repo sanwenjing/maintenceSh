@@ -3658,6 +3658,19 @@ class Talker(threading.Thread):
                 cb()
             except Exception as e:
                 log("按键超时回调出错：", e)
+            return
+        # 引擎请的键（比如撤一条提醒）等不到人按：不能就这么收线。
+        # 2026-12-13 用户真机：「我让他帮我取消，我还没按键就挂了」。
+        # 撤掉这个等待，回到语音态补一句，让他有话还能接着说。
+        if self.engine is not None and getattr(self.engine, "keys_wait", None):
+            try:
+                self.engine.keys_wait = None
+            except Exception:
+                pass
+        try:
+            self._push_text("没收到按键，这条先没动。你要撤的话，说一句“取消”我再办。")
+        except Exception as e:
+            log("按键超时补一句失败：", e)
 
     def _on_digit(self, d):
         """一个键到了。按键态里由这一档的菜单说了算，语音态里走老路。"""
@@ -3930,7 +3943,7 @@ class Talker(threading.Thread):
                         str(w.get("say") or ""),
                         spec={_do: 1, _no: 1, "2": 1},
                         on_digit=lambda d: self._engine_key(d),
-                        replay="9", timeout=8.0, max_replay=1)
+                        replay="9", timeout=20.0, max_replay=1)
 
             # 按键态：只认键，一句话都不听
             if self.key_mode:

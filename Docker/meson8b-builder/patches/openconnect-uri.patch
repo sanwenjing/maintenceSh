@@ -8,12 +8,12 @@
  	proto_config_add_int "port"
  	proto_config_add_int "mtu"
  	proto_config_add_int "juniper"
-@@ -43,6 +44,67 @@
+@@ -43,6 +44,81 @@
  	[ -n "$1" ] && append_args --form-entry "$1"
  }
  
 +proto_openconnect_refresh_pin() {
-+	local pc="$1" url="$2" hostport host port fp
++	local pc="$1" url="$2" hostport host port raw fp try
 +	[ -n "$url" ] || return 0
 +	case "$url" in
 +		*://*) ;;
@@ -39,24 +39,38 @@
 +	esac
 +	[ -n "$host" ] || return 0
 +	[ -n "$port" ] || port="443"
-+	if command -v timeout >/dev/null 2>&1; then
-+		fp=$(timeout 10 openssl s_client -connect "$host:$port" -servername "$host" </dev/null 2>/dev/null \
-+			| openssl x509 -pubkey -noout 2>/dev/null \
-+			| openssl pkey -pubin -outform DER 2>/dev/null \
-+			| openssl dgst -sha256 -binary 2>/dev/null \
-+			| openssl base64 -A 2>/dev/null \
-+			| tr -d '\n')
-+	else
-+		[ -n "$serverhash" ] && return 0
-+		fp=$(openssl s_client -connect "$host:$port" -servername "$host" </dev/null 2>/dev/null \
-+			| openssl x509 -pubkey -noout 2>/dev/null \
-+			| openssl pkey -pubin -outform DER 2>/dev/null \
-+			| openssl dgst -sha256 -binary 2>/dev/null \
-+			| openssl base64 -A 2>/dev/null \
-+			| tr -d '\n')
-+	fi
-+	[ -n "$fp" ] || {
-+		logger -t openconnect "cannot fetch server cert from $host:$port, keep existing pin"
++
++	raw=""
++	try=1
++	while [ "$try" -le 3 ]; do
++		if command -v timeout >/dev/null 2>&1; then
++			raw=$(timeout 10 openssl s_client -connect "$host:$port" -servername "$host" </dev/null 2>/dev/null)
++		else
++			raw=$(openssl s_client -connect "$host:$port" -servername "$host" </dev/null 2>/dev/null)
++		fi
++		case "$raw" in
++			*"BEGIN CERTIFICATE"*) break ;;
++		esac
++		raw=""
++		try=$((try + 1))
++		[ "$try" -le 3 ] && sleep 1
++	done
++
++	case "$raw" in
++		*"BEGIN CERTIFICATE"*) ;;
++		*)
++			logger -t openconnect "cannot fetch server cert from $host:$port, keep existing pin"
++			return 0
++			;;
++	esac
++
++	fp=$(printf '%s\n' "$raw" | openssl x509 -pubkey -noout 2>/dev/null \
++		| openssl pkey -pubin -outform DER 2>/dev/null \
++		| openssl dgst -sha256 -binary 2>/dev/null \
++		| openssl base64 -A 2>/dev/null \
++		| tr -d '\n')
++	[ ${#fp} -eq 44 ] || {
++		logger -t openconnect "bad fingerprint from $host:$port, keep existing pin"
 +		return 0
 +	}
 +	fp="pin-sha256:$fp"
@@ -76,7 +90,7 @@
  proto_openconnect_setup() {
  	local config="$1"
  
-@@ -62,6 +124,7 @@
+@@ -62,6 +138,7 @@
  		proxy \
  		reconnect_timeout \
  		server \
@@ -84,7 +98,7 @@
  		serverhash \
  		token_mode \
  		token_script \
-@@ -83,6 +146,7 @@
+@@ -83,6 +160,7 @@
  
  	[ -n "$port" ] && port=":$port"
  
@@ -92,7 +106,7 @@
  	append_args "$server$port" -i "$ifname" --non-inter --syslog --script /lib/netifd/vpnc-script
  	[ "$no_dtls" = 1 ] && append_args --no-dtls
  	[ -n "$mtu" ] && append_args --mtu "$mtu"
-@@ -107,6 +171,9 @@
+@@ -107,6 +185,9 @@
  		append_args --protocol "$vpn_protocol"
  	}
  

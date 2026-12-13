@@ -5,7 +5,7 @@
 set -e
 cd "$(dirname "$0")"
 
-TAG="${TAG:-0.9.3}"
+TAG="${TAG:-0.9.4}"
 COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo nogit)"
 NOW="$(date -Iseconds)"
 IMAGE="repo.local.com/meson8b-builder:$TAG"

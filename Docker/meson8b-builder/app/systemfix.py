@@ -52,6 +52,17 @@ uci -q commit fstab
 exit 0
 """
 
+FW_NAT_HOTPLUG = r"""#!/bin/sh
+# tether/wan 起来后补一次防火墙重载：开机时 fw4 可能先于 usb 网络就绪，
+# 生成的规则里会漏掉 srcnat 链（没有任何 NAT），LAN 侧连上无线却上不了网。
+[ "$ACTION" = ifup ] || [ "$ACTION" = ifupdate ] || exit 0
+case "$INTERFACE" in
+	tether|wan|wan6)
+		( sleep 3; fw4 reload >/dev/null 2>&1 ) &
+		;;
+esac
+"""
+
 
 def _w(root, rel, content, mode=0o644):
     p = os.path.join(root, rel)
@@ -64,4 +75,5 @@ def _w(root, rel, content, mode=0o644):
 def write_systemfix(root):
     _w(root, "etc/uci-defaults/96-rootfs-expand", ROOTFS_EXPAND, 0o755)
     _w(root, "etc/uci-defaults/97-automount", AUTOMOUNT, 0o755)
+    _w(root, "etc/hotplug.d/iface/99-fw-nat", FW_NAT_HOTPLUG, 0o755)
     return root

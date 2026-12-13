@@ -37,7 +37,7 @@ PORT = int(os.environ.get("PORT", "8000"))
 BUILD_ID = os.environ.get("BUILD_ID", "") or ""
 BUILD_COMMIT = os.environ.get("BUILD_COMMIT", "") or ""
 BUILD_TIME = os.environ.get("BUILD_TIME", "") or ""
-VERSION = "0.7.1"
+VERSION = "0.7.2"
 
 
 def _pretty_time(raw):
@@ -389,10 +389,15 @@ PAGE = """<!doctype html>
 :root{--fg:#1c1f23;--mut:#6b7280;--line:#e5e7eb;--acc:#1668dc;--bg:#fff}
 *{box-sizing:border-box}
 body{margin:0;font:15px/1.65 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;color:var(--fg);background:#f7f8fa}
-header{background:var(--bg);border-bottom:1px solid var(--line);padding:18px 24px}
+header{background:var(--bg);border-bottom:1px solid var(--line);padding:16px 24px}
+.hd{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 h1{margin:0;font-size:19px;font-weight:650;display:flex;gap:9px;align-items:baseline;flex-wrap:wrap}
 .ver{font:500 12px/1 ui-monospace,Consolas,monospace;color:#1668dc;background:#eff5ff;border:1px solid #c7dbfb;border-radius:99px;padding:4px 9px;cursor:help;letter-spacing:.2px}
-header p{margin:4px 0 0;color:var(--mut);font-size:13px}
+.hd .links{display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+.hd .links a{color:#6b7280;font-size:13.5px;text-decoration:none}
+.hd .links a:hover{color:var(--acc)}
+.hd .who{color:var(--fg);font-size:13.5px;border-left:1px solid var(--line);padding-left:12px}
+header p{margin:6px 0 0;color:var(--mut);font-size:13px}
 main{max-width:980px;margin:22px auto 60px;padding:0 20px}
 .card{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:18px 20px;margin-bottom:16px}
 .card h2{margin:0 0 4px;font-size:15px;font-weight:650;display:flex;gap:8px;align-items:center}
@@ -422,9 +427,10 @@ a{color:var(--acc)}
 .chip.miss{color:#b45309;border-color:#fcd34d;background:#fffbeb}
 .btn2{background:#fff;color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:10px 16px;font-size:14px;cursor:pointer}
 .btn2:hover{border-color:#c7d2fe;background:#fafbff}
+.btn2.mini{padding:4px 10px;font-size:12.5px}
 </style></head><body>
-<header><h1>玩客云固件构建站 <span class="ver" title="__VER_TIP__">__VER__</span></h1>
-__NAV__
+<header><div class="hd"><h1>玩客云固件构建站 <span class="ver" title="__VER_TIP__">__VER__</span></h1>
+__NAV__</div>
 <p>只有一台设备：Thunder OneCloud / amlogic-meson8b。产物是 <b>*_burn.img.gz</b>，USB Burning Tool 直接导入就能烧，不用另外转换</p></header>
 <main>
 __TOOLS__

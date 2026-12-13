@@ -40,13 +40,46 @@ def tool(name, desc, params=None, timeout=8, max_out=1200, write=False, danger="
     return deco
 
 
+def _clean_schema(p):
+    """把参数表收拾成 OpenAI 认的样子。
+
+    历史写法把 "required": true 写在每个属性里（例如
+    {"text": {"type": "string", "required": true}}），老模型睁一只眼闭一只眼，
+    换成校验严格的模型（deepseek-flash 走官方校验）就直接 400：
+        Invalid schema: at '/properties/text/required': true is not of type "array"
+    这里把属性里的 required 提出来，汇成顶层数组，属性里一律不留。
+    """
+    if not isinstance(p, dict):
+        return {"type": "object", "properties": {}}, []
+    props = p.get("properties")
+    need = list(p.get("required") or [])
+    if isinstance(props, dict):
+        clean = {}
+        for k, v in props.items():
+            v = dict(v) if isinstance(v, dict) else {"type": "string"}
+            if v.pop("required", False) is True and k not in need:
+                need.append(k)
+            clean[k] = v
+        props = clean
+    else:
+        props = {}
+    out = {"type": p.get("type") or "object", "properties": props}
+    if need:
+        out["required"] = need
+    for k in ("additionalProperties", "description"):
+        if k in p:
+            out[k] = p[k]
+    return out, need
+
+
 def specs(names=None):
     out = []
     for n, t in REG.items():
         if names and n not in names:
             continue
+        params, _need = _clean_schema(t["params"])
         out.append({"type": "function", "function": {
-            "name": n, "description": t["desc"], "parameters": t["params"]}})
+            "name": n, "description": t["desc"], "parameters": params}})
     return out
 
 

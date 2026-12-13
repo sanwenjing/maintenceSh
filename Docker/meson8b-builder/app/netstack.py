@@ -83,7 +83,8 @@ supports5() {
 		[ -e "$p" ] || continue
 		m=$(cat "$p/macaddress" 2>/dev/null | tr 'A-F' 'a-f')
 		[ "$m" = "$_mac" ] || continue
-		n=$(iw phy "$(basename $p)" info 2>/dev/null | grep -cE '[5-9][0-9]{3} MHz')
+		# iw 打印的是 "5180.0 MHz"（带小数），正则必须容忍 .0，否则永远判成不支持 5G
+		n=$(iw phy "$(basename $p)" info 2>/dev/null | grep -cE '[5-9][0-9]{3}\.[0-9] MHz')
 		[ "$n" -gt 0 ] && return 0
 		return 1
 	done

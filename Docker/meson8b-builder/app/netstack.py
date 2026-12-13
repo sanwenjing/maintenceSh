@@ -108,14 +108,14 @@ delv() {
 
 # --- AP 健康检查：USB 网卡热复位后 hostapd 仍挂在旧接口上，AP 不发信标，这里自动捡回来
 is_rtw88() {
-	# rtw88 系列（RTL8811CU 这类 USB 网卡）在 5G 上开 AP 会让 hostapd 卡死在内核态
-	# （进程进 D 状态、netifd 永远 pending），信标发不出来，手机既搜不到也连不上。
-	# 所以只要挂的是 rtw88，就强制走 2.4G。
-	for d in /sys/class/ieee80211/phy*/device/driver; do
-		[ -e "$d" ] || continue
-		case "$(basename "$(readlink -f "$d")")" in
+	# rtw88 系列（RTL8811CU 这类 USB 网卡）在 5G 上开 AP 会让 hostapd 卡死在内核态，
+	# 信标发不出来；而且网卡本身 USB 层不稳，只认"第一次 wifi up"，重来要多复位。
+	# 注意：这里的小循环变量绝不能叫 d，外层循环的 d 是 radio 段名，被覆盖会写坏配置。
+	for _pd in /sys/class/ieee80211/phy*/device/driver; do
+		[ -e "$_pd" ] || continue
+		case "$(basename "$(readlink -f "$_pd")")" in
 			rtw88*) return 0;;
-			esac
+		esac
 	done
 	return 1
 }
@@ -144,29 +144,24 @@ apfix() {
 	logger -t autoap "AP 未就绪，重建无线"
 	(
 		sleep 1
-		/etc/init.d/wpad restart >/dev/null 2>&1
+		/etc/init.d/wpad stop >/dev/null 2>&1
+		for _hp in $(ps | awk '/hostapd/ && !/awk/ {print $1}'); do kill -9 $_hp 2>/dev/null; done
+		sleep 3
+		for _i in $(iw dev 2>/dev/null | awk '/Interface/{print $2}'); do iw dev $_i del 2>/dev/null; done
+		rm -f /var/run/hostapd-phy*.conf
+		_bus=$(usbdev_of_radio radio0)
+		[ -n "$_bus" ] || _bus=2-1
+		if [ -e "/sys/bus/usb/drivers/usb/$_bus" ]; then
+			logger -t autoap "AP 不可用，复位 USB 网卡 $_bus"
+			echo "$_bus" > /sys/bus/usb/drivers/usb/unbind
+			sleep 12
+			echo "$_bus" > /sys/bus/usb/drivers/usb/bind
+			sleep 10
+		fi
+		/etc/init.d/wpad start >/dev/null 2>&1
 		sleep 3
 		wifi up >/dev/null 2>&1
-		sleep 12
-		_ok=0
-		for i in $(ls /sys/class/net/ | grep '^wlan'); do
-			iw dev "$i" info 2>/dev/null | grep -q '^[ \t]*ssid ' && _ok=1
-		done
-		if [ "$_ok" = 0 ]; then
-			# 驱动已经卡死（接口起不来 / 无 ssid），只有复位 USB 才能救回来
-			_bus=$(usbdev_of_radio radio0)
-			[ -n "$_bus" ] || _bus=2-1
-			if [ -e "/sys/bus/usb/drivers/usb/$_bus" ]; then
-				logger -t autoap "AP 仍不可用，复位 USB 网卡 $_bus"
-				echo "$_bus" > /sys/bus/usb/drivers/usb/unbind
-				sleep 8
-				echo "$_bus" > /sys/bus/usb/drivers/usb/bind
-				sleep 10
-				/etc/init.d/wpad restart >/dev/null 2>&1
-				sleep 3
-				wifi up >/dev/null 2>&1
-			fi
-		fi
+		sleep 2
 		rm -f /var/run/autoap.apfix
 	) >/dev/null 2>&1 &
 	return 0

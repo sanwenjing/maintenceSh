@@ -5,7 +5,7 @@ set -e
 
 NAME=meson8b-builder
 # 版本号只在 build.sh / 这里两处出现，且都以 IMAGE 的 tag 为准
-IMAGE="${IMAGE:-repo.local.com/meson8b-builder:0.9.4}"
+IMAGE="${IMAGE:-repo.local.com/meson8b-builder:0.9.5}"
 DATA=/srv/meson8b-builder
 
 docker rm -f "$NAME" >/dev/null 2>&1 || true

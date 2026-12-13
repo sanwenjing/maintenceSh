@@ -37,7 +37,7 @@ PORT = int(os.environ.get("PORT", "8000"))
 BUILD_ID = os.environ.get("BUILD_ID", "") or ""
 BUILD_COMMIT = os.environ.get("BUILD_COMMIT", "") or ""
 BUILD_TIME = os.environ.get("BUILD_TIME", "") or ""
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 
 
 def _pretty_time(raw):

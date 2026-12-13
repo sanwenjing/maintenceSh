@@ -107,6 +107,22 @@ delv() {
 }
 
 # --- AP 健康检查：USB 网卡热复位后 hostapd 仍挂在旧接口上，AP 不发信标，这里自动捡回来
+is_rtw88() {
+	# rtw88 系列（RTL8811CU 这类 USB 网卡）在 5G 上开 AP 会让 hostapd 卡死在内核态
+	# （进程进 D 状态、netifd 永远 pending），信标发不出来，手机既搜不到也连不上。
+	# 所以只要挂的是 rtw88，就强制走 2.4G。
+	for d in /sys/class/ieee80211/phy*/device/driver; do
+		[ -e "$d" ] || continue
+		case "$(basename "$(readlink -f "$d")")" in
+			rtw88*) return 0;;
+			esac
+	done
+	return 1
+}
+usbdev_of_radio() {
+	_p=$(uci -q get wireless.$1.path)
+	printf '%s' "$_p" | sed -n 's#.*/usb[0-9]*/\([^/]*\)/.*#\1#p'
+}
 apfix() {
 	[ -f /var/run/autoap.apfix ] && return 0
 	ls -d /sys/class/ieee80211/phy* >/dev/null 2>&1 || return 0
@@ -131,11 +147,52 @@ apfix() {
 		/etc/init.d/wpad restart >/dev/null 2>&1
 		sleep 3
 		wifi up >/dev/null 2>&1
+		sleep 12
+		_ok=0
+		for i in $(ls /sys/class/net/ | grep '^wlan'); do
+			iw dev "$i" info 2>/dev/null | grep -q '^[ \t]*ssid ' && _ok=1
+		done
+		if [ "$_ok" = 0 ]; then
+			# 驱动已经卡死（接口起不来 / 无 ssid），只有复位 USB 才能救回来
+			_bus=$(usbdev_of_radio radio0)
+			[ -n "$_bus" ] || _bus=2-1
+			if [ -e "/sys/bus/usb/drivers/usb/$_bus" ]; then
+				logger -t autoap "AP 仍不可用，复位 USB 网卡 $_bus"
+				echo "$_bus" > /sys/bus/usb/drivers/usb/unbind
+				sleep 8
+				echo "$_bus" > /sys/bus/usb/drivers/usb/bind
+				sleep 10
+				/etc/init.d/wpad restart >/dev/null 2>&1
+				sleep 3
+				wifi up >/dev/null 2>&1
+			fi
+		fi
 		rm -f /var/run/autoap.apfix
 	) >/dev/null 2>&1 &
 	return 0
 }
 apfix
+
+# 老配置保留下来的情况：rtw88 网卡上如果还是 5g 的旧设置，就地纠回 2.4G。
+# 5G 在这颗网卡上开 AP 会让 hostapd 卡死、信标发不出去，等于无线全废。
+if is_rtw88; then
+	_fix=0
+	for d in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([^=]*\)=wifi-device$/\1/p"); do
+		[ "$(uci -q get wireless.$d.band)" = "5g" ] || continue
+		setv "$d" band 2g; setv "$d" hwmode 11n
+		setv "$d" channel 6; setv "$d" htmode HT20
+		_fix=1
+	done
+	if [ "$_fix" = 1 ]; then
+		for f in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([^.]*\)=wifi-iface$/\1/p"); do
+			_s=$(uci -q get wireless.$f.ssid)
+			case "$_s" in *-5G) uci -q set wireless.$f.ssid="${_s%-5G}";; esac
+		done
+		uci -q commit wireless
+		logger -t autoap "配置是 5g 旧设置，已纠回 2.4G"
+		wifi up >/dev/null 2>&1
+	fi
+fi
 
 # 只做首启那一趟：打过标记就不再重配，之后 band / SSID / 密码 全听用户在 LuCI 里改的。
 # （以前这里每 20 秒重写一遍，用户在页面上改完就被改回去，等于改不了。）
@@ -144,14 +201,14 @@ if [ -e /etc/autoap.provisioned ]; then
 fi
 
 for d in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([^=]*\)=wifi-device$/\1/p"); do
-	if supports5 "$d"; then
+	if supports5 "$d" && ! is_rtw88; then
 		setv "$d" band 5g;    setv "$d" hwmode 11ac; suf='-5G'
 	else
-		setv "$d" band 2g;    setv "$d" hwmode 11n;  suf='-2.4G'
+		setv "$d" band 2g;    setv "$d" hwmode 11n;  suf=''
 	fi
 	# 频道必须跟频段对上，而且不能交给 ACS：rtw88(8821cu) 上 channel auto
 	# 走 acs_survey 跑不出结果，接口拿不到信道 -> 不发信标（手机搜不到）。
-	# 所以直接按频段写死：5G 用 36/VHT80，2G 用 6/HT20。
+	# 所以直接按频段写死：5G 用 36/VHT80，2G 用 6/HT20。5G 只给非 rtw88 的网卡用。
 	if [ "$suf" = '-5G' ]; then
 		setv "$d" channel 36; setv "$d" htmode VHT80
 	else
@@ -188,7 +245,7 @@ touch /etc/autoap.provisioned 2>/dev/null
 [ "$changed" = 1 ] || [ ! -e /var/run/autoap.up ] || exit 0
 wifi up >/dev/null 2>&1
 touch /var/run/autoap.up 2>/dev/null
-logger -t autoap "无线已开：$BASE-<MAC后6位>-2.4G/-5G"
+logger -t autoap "无线已开：$ssid"
 exit 0
 """
 

@@ -38,6 +38,7 @@ DEFAULT = {
     "peer_local": True,          # 用一个 Contact 写死本机的账号互打
     "peer_max_sec": 300,         # 互打最长几秒
     "peer_max_turns": 3,         # 互打几个来回就收线
+    "peer_idle_sec": 15,         # 互打两边都没声多久就收线（对面想事情要 8~10 秒，别抢答）
     # 短信
     "sms_dedupe_sec": 90,        # 同号同文多久内只处理一次
     "send_dedupe_sec": 20,       # 同号同文多久内不重复发
@@ -68,6 +69,7 @@ ENV = {
     "peer_local": "VOICE_PEER_LOCAL",
     "peer_max_sec": "VOICE_PEER_MAX_SEC",
     "peer_max_turns": "VOICE_PEER_MAX_TURNS",
+    "peer_idle_sec": "VOICE_PEER_IDLE_SEC",
     "sms_dedupe_sec": "VOICE_SMS_DEDUPE",
     "send_dedupe_sec": "VOICE_SEND_DEDUPE",
     "rec_keep_hours": "VOICE_REC_KEEP_HOURS",

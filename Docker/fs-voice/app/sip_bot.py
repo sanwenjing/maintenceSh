@@ -3622,6 +3622,15 @@ class Talker(threading.Thread):
 
     def stop(self):
         self.alive = False
+        # 挂了就是挂了：把排队等着识别的半句全倒掉，_work 也跟着退。
+        # 2026-12-13 真机：电话 00:20:45 就 DISCONNECTED 了，它还在 00:20:46、
+        # 00:21:30 出识别结果——线路早空了，程序还在那头自言自语。
+        self._dead = True
+        try:
+            while True:
+                self.jobs.get_nowait()
+        except Exception:
+            pass
 
     def say(self, text):
         text = _clean_speech(text)
@@ -3718,6 +3727,8 @@ class Talker(threading.Thread):
                 pcm = self.jobs.get(timeout=0.2)
             except queue.Empty:
                 continue
+            if getattr(self, "_dead", False):
+                return
             try:
                 self.handle(pcm[0], pcm[1])
             except Exception as e:
@@ -3778,7 +3789,25 @@ class Talker(threading.Thread):
         threading.Thread(target=self._work, daemon=True).start()
         peer_fuse = float(behave.get("peer_max_sec"))
         t_conn = time.time()
+        self._last_voice = time.time()
+        peer_idle = 8.0
+        try:
+            peer_idle = float(behave.get("peer_idle_sec") or peer_idle)
+        except Exception:
+            pass
         while self.alive:
+            # 互打收线：两边都"好的、那我先挂吧"客气着，谁都不真挂，一通能挂五分钟。
+            # 谁说完、两边都没声 8 秒就收线——不等对方回话，也不陪聊。
+            try:
+                if identity.digits_of(self.peer) in _robot_exts() and not self.key_mode \
+                        and not self.speaking and not getattr(self, "waiting", False) \
+                        and self.port.tx_len() <= FRAME \
+                        and time.time() - getattr(self, "_last_voice", 0) > peer_idle:
+                    log("互打静音 %d 秒，收线" % int(peer_idle))
+                    self._hangup("互打静音")
+                    break
+            except Exception:
+                pass
             # 两个机器人客气起来能一直聊：只给一根时间保险丝，不是规矩，是防跑飞
             try:
                 if time.time() - t_conn > peer_fuse and \
@@ -3919,6 +3948,7 @@ class Talker(threading.Thread):
             if loud:
                 speech += 1
                 silence = 0
+                self._last_voice = time.time()
                 if started and self.early is not None:
                     self.early = None      # 又接着说，早转的那份不算了
                 if not started and speech >= START_FRAMES:
@@ -4212,9 +4242,18 @@ class BotCall(pj.Call):
 
     def _on_key(self, digit):
         """这一通允许的键，按了就算数：记事件、回传调用方、照说的那句播出来。"""
+        # 一通里同一件事只认一次：菜单按键按了之后对方可能连按两下（机器人补按），
+        # 账不能记两遍，回执也不该说两遍。只对"到点菜单"这一类去重——
+        # 对话里的按键（比如按 0 撤账）可以按多次，第二次是真的第二件事。
+        _is_menu = str((self.keys_spec or {}).get(str(digit), {}).get("event") or "") == "menu"
+        if _is_menu and getattr(self, "_key_done", False):
+            log("按键 %s 忽略：这通菜单已经确认过了" % digit)
+            return True
         spec = (self.keys_spec or {}).get(str(digit))
         if not spec:
             return False
+        if _is_menu:
+            self._key_done = True
         _peer = identity.digits_of(self.peer) or str(self.peer or "")
         ev = {"at": store.now_str(), "digit": str(digit), "peer": _peer,
               "job": str(self.job_id or ""), "event": str(spec.get("event") or ""),
@@ -4993,6 +5032,25 @@ class BotAccount(pj.Account):
 
     def onIncomingCall(self, prm):
         log("来电：", prm.callId)
+        # 手上已经有一通就不接第二通（回 486 忙）：
+        # 2026-12-13 实测，1005 还在跟 1004 聊的时候第二通打进来，两个 talker 抢
+        # 同一个媒体口——旧的挂不掉、两边的话串在一起、/status 一直 busy。
+        try:
+            _busy = any(
+                c.getInfo().state != pj.PJSIP_INV_STATE_DISCONNECTED
+                for c in list(self.bot.calls.values()))
+        except Exception:
+            _busy = False
+        if _busy:
+            log("正在通话中，第二通回 486 忙")
+            try:
+                _c = pj.Call(self, prm.callId)
+                _op = pj.CallOpParam()
+                _op.statusCode = 486
+                _c.answer(_op)
+            except Exception as e:
+                log("回 486 失败：", e)
+            return
         call = BotCall(self, prm.callId)
         # 对面机器人是不是发了按键菜单：只在 INVITE 头里认，别拿声音猜。
         try:

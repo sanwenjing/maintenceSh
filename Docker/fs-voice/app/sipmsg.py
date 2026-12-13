@@ -26,6 +26,8 @@ class UAC:
         self.port = int(port)
         self.domain = domain or server
         self.ip = socket.gethostbyname(server)
+        self.last_call_id = ""
+        self.last_call_id = ""
 
     # ---------- 组包 ----------
     def _msg(self, to_user, body, ctype="text/plain;charset=UTF-8", cseq=1,
@@ -70,8 +72,14 @@ class UAC:
                 return code, text
         return "", last
 
-    def send(self, to_user, body, ctype="text/plain;charset=UTF-8"):
-        """发一条 MESSAGE，返回 (状态码, 说明)。"""
+    def send(self, to_user, body, ctype="text/plain;charset=UTF-8", retries=1):
+        """发一条 MESSAGE，返回 (状态码, 说明)。
+
+        没应答时**不另起一条消息**重发。以前重试会生成新 Call-ID，收信的手机
+        只能当成第二条短信——同一句话收到两遍就是这么来的（2026-12-13 真机）。
+        现在重发是把最后一包原样再打一遍：Call-ID、CSeq、branch 全不变，
+        对方按 SIP 事务去重，手机上还是一条。
+        """
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.bind(("0.0.0.0", 0))
         try:
@@ -80,13 +88,14 @@ class UAC:
             code, text = self._read(sock)
             # 留痕：一条短信到底发了几个包、被谁挡、最后谁收下。
             # 真机上对方收过两遍，得先分清是我们发了两次，还是服务器送了两遍。
+            self.last_call_id = cid
             try:
                 print("[sms] 首包 to=%s code=%s call-id=%s len=%d"
                       % (to_user, code or "无", cid, len(body or "")), flush=True)
             except Exception:
                 pass
             if code not in ("401", "407"):
-                return code, text
+                return self._retry(sock, pkt, code, text, to_user, cid, retries)
             chal = re.search(r'(WWW-Authenticate|Proxy-Authenticate):\s*Digest\s*(.+)', text, re.I)
             if not chal:
                 return code, text
@@ -118,9 +127,25 @@ class UAC:
                       % (to_user, code2 or "无", cid), flush=True)
             except Exception:
                 pass
-            return code2, text2
+            return self._retry(sock, pkt2, code2, text2, to_user, cid, retries)
         finally:
             sock.close()
+
+    def _retry(self, sock, pkt, code, text, to_user, cid, retries):
+        """没应答就把这一包原样重传（同事务），最多 retries 次。"""
+        n = 0
+        while not code and n < int(retries):
+            n += 1
+            sock.sendto(pkt, (self.ip, self.port))
+            c2, t2 = self._read(sock)
+            try:
+                print("[sms] 同事务重传第 %d 次 to=%s code=%s call-id=%s"
+                      % (n, to_user, c2 or "无", cid), flush=True)
+            except Exception:
+                pass
+            if c2:
+                code, text = c2, t2
+        return code, text
 
 
 def uuid_hex():

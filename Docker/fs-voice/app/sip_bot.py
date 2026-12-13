@@ -2111,27 +2111,16 @@ def _t_send_message(args, ctx):
         return "%s 不是认得的分机，没发" % to
     if str(row.get("type")) == "landline":
         return "%s 是座机，看不了消息" % to
-    if d_outbox.count_same(to, text, 60) >= 2:
-        return "同一句话一分钟里发第三次了，像循环，没发"
     mid = d_outbox.new_id()
-    try:
-        code, why = sipmsg.send_text(to, text[:200])
-    except Exception as e:
-        code, why = "", str(e)
-    ok = str(code or "").startswith("2")
-    rec = {"message_id": mid, "to": to, "type": "text", "text": text[:200],
-           "at": store.now_str(), "ts": time.time(), "status": str(code or ""),
-           "ok": ok, "chars": min(len(text), 200)}
-    d_outbox.save(rec)
-    try:
-        smsstore.add(SMS_DB, EXT, "out", peer=to, ctype="text/plain",
-                     body=text[:200], status=str(code or ""))
-    except Exception:
-        pass
+    sent, code, note = _sms_out(to, text[:200], why="tool", mid=mid)
+    if not sent:
+        if code == "dup":
+            return "这句一分钟里刚发过一条，没再发（同一句话说两遍，对方会当成两条短信）"
+        return "没发：%s" % (note or code)
     d_hooks.emit("message.sent", {"robot": VOICE_NAME, "to": to, "type": "text",
                                   "text": text[:120], "message_id": mid})
-    if not ok:
-        return "没发出去：%s" % (why or code)
+    if not str(code or "").startswith("2"):
+        return "发给 %s 了，但没收到服务器回执（可能到了，也可能没到，别当已读）" % to
     return "发给 %s 了" % to
 
 
@@ -4943,8 +4932,9 @@ class BotCall(pj.Call):
 def _sms_reply(to, text):
     """回短信。走自己的账号 + digest，失败只记日志，不打扰通话。"""
     try:
-        code, _ = sipmsg.send_text(to, text)
-        log("回短信 %s：%s -> %s" % (to, text[:30], code or "无响应"))
+        sent, code, _note = _sms_out(to, text, why="call")
+        log("回短信 %s：%s -> %s"
+            % (to, text[:30], "没发（%s）" % code if not sent else (code or "无响应")))
     except Exception as e:
         log("回短信失败：", e)
 
@@ -5051,18 +5041,10 @@ class BotAccount(pj.Account):
                 reply = sms_answer_text(num, body, voice=voice)
             if not reply:
                 return
-            # 同一个人 20 秒内收到过一模一样的一条，就不再重复发：
-            # 真机上出过"两条一模一样"，先把重复挡在这一层。
-            key = (str(num), str(reply)[:200])
-            now = time.time()
-            if _SMS_OUT_SEEN.get(key, 0) > now - float(behave.get("send_dedupe_sec")):
-                log("同一条刚要发过，不再重发：", str(reply)[:20])
+            sent, code, _note = _sms_out(num, reply, why="reply")
+            if not sent:
                 return
-            _SMS_OUT_SEEN[key] = now
-            code, _ = sipmsg.send_text(num, reply)
             log("回短信 %s：%s -> %s" % (num, reply[:40], code or "无响应"))
-            smsstore.add(SMS_DB, EXT, "out", peer=num, ctype="text/plain",
-                         body=reply, status=code or "")
             _remember(num, reply, "sms", direction="out")
         except Exception as e:
             log("短信回复出错：", e)
@@ -5862,29 +5844,79 @@ def _reminder_text(say, t=None):
     return "到点了，提醒你：%s。" % s
 
 
+def _sms_out(to, text, why="", within=60, mid=None, allow_repeat=False, ledger=True):
+    """发一条短信的唯一出口：台账 → 同号同文护栏 → 发送（重传同事务）→ 落库。
+
+    返回 (sent, code, note)：
+      sent=False, code="dup"   —— within 秒内同号同文已经发过一条，这次挡下
+      sent=False, code="empty" —— 缺号码或内容
+      sent=True                —— 真发了一次；code 是状态码，空串表示没等到应答
+                                   （没应答≠没送到，只记「不确定」，不重发）
+
+    为什么收口：原来 9 个地方各发各的，只有一处写台账，护栏口径也不一样
+    （有 20 秒的、有 60 秒的、还有"第三次才拦"的）。重复短信就是这么漏出去的。
+    """
+    to = str(to or "")
+    text = str(text or "")[:200]
+    if not to or not text:
+        return False, "empty", "缺号码或内容"
+    if not allow_repeat:
+        try:
+            if d_outbox.count_same(to, text, within) >= 1:
+                log("同一条 %d 秒内发过，不再发：%s" % (within, text[:20]))
+                return False, "dup", "这一分钟内同号同文已经发过一条"
+        except Exception:
+            pass
+    code, why2 = "", ""
+    try:
+        code, why2 = sipmsg.send_text(to, text)
+    except Exception as e:
+        code, why2 = "", str(e)
+    ok = str(code or "").startswith("2")
+    mid = mid or d_outbox.new_id()
+    if ledger:
+        try:
+            d_outbox.save({"message_id": mid, "to": to, "type": "text", "text": text,
+                           "at": store.now_str(), "ts": time.time(),
+                           "status": str(code or ""), "ok": ok, "chars": len(text),
+                           "via": why})
+        except Exception:
+            pass
+    try:
+        smsstore.add(SMS_DB, EXT, "out", peer=to, ctype="text/plain",
+                     body=text, status=str(code or ""))
+    except Exception:
+        pass
+    if not ok:
+        log("短信没有应答 %s（%s），按已发出处理：%s"
+            % (to, (code or why2 or "")[:24], text[:24]))
+    return True, code, why2
+
+
 def _deliver_sms(num, txt):
-    """给某个号发一条短信，落投递台账。
-    返回空码（UDP 没应答）就是没送到——不能把"调了发送函数"当成"送到了"。
-    失败重试一次，仍失败返回 False，由调用方决定要不要改期再试。"""
+    """给某个号发一条短信（到点提醒、回执、降级通知都走这里）。
+
+    2026-12-13 改：没有应答不再当成「没送到」另起一条重发。以前这里发一次、
+    6 秒没等到 202 就再发一次，而第一条其实已经送到，用户就收到两条一模一样。
+    现在重发只在 SIP 事务层做（同一个 Call-ID 原样重传），对方按事务去重；
+    仍然没有 202 就记「不确定」，不交给调用方改期再发。
+    """
     msg = sms_text(txt or "")[:160]
     if not msg:
         return False
-    for i in (1, 2):
-        try:
-            code, why = sipmsg.send_text(num, msg)
-        except Exception as e:
-            code, why = "", str(e)
-        if str(code).startswith("2"):
-            try:
-                smsstore.add(SMS_DB, EXT, "out", peer=num, ctype="text/plain",
-                             body=msg, status=str(code))
-            except Exception:
-                pass
-            log("到点短信 %s：%s" % (num, msg[:40]))
-            return True
-        log("到点短信没送到 %s（第 %d 次）：%r %r" % (num, i, code, (why or "")[:60]))
-        time.sleep(2)
-    return False
+    sent, code, note = _sms_out(num, msg, why="reminder")
+    if not sent:
+        if code == "dup":
+            log("到点短信 %s 一分钟内发过同一条，跳过" % num)
+            return True          # 已经发过，算兑现，别再改期重来
+        log("到点短信没发出去 %s：%s" % (num, note or code))
+        return False
+    if str(code or "").startswith("2"):
+        log("到点短信 %s：%s" % (num, msg[:40]))
+    else:
+        log("到点短信 %s 没有应答（%s），按已发出处理，不重发：%s"
+            % (num, code or "无", msg[:30]))
+    return True
 
 
 CONFIRM_DB = store_path("confirm.jsonl")
@@ -5948,10 +5980,9 @@ def _confirm_reply(num, body):
         fields["await_confirm"] = False
         mark_task(upd["task_id"], **fields)
     if reply:
-        code, _ = sipmsg.send_text(num, reply)
-        smsstore.add(SMS_DB, EXT, "out", peer=num, ctype="text/plain",
-                     body=reply, status=code or "")
-        log("回执回信 %s（%s）：%s -> %s" % (num, kind, reply[:30], code or "无响应"))
+        sent, code, _note = _sms_out(num, reply, why="confirm")
+        log("回执回信 %s（%s）：%s -> %s"
+            % (num, kind, reply[:30], "没发（%s）" % code if not sent else (code or "无响应")))
     return True
 
 
@@ -6200,10 +6231,10 @@ def _selftest_sms(peer, text):
         if not reply:
             log("自测：这条被限流，没有回复")
             return
-        sipmsg.send_text(peer, reply)
-        smsstore.add(SMS_DB, EXT, "out", peer=peer, ctype="text/plain", body=reply)
+        sent, code, _note = _sms_out(peer, reply, why="selftest")
         _remember(peer, reply, "sms", direction="out")
-        log("自测回复 -> %s：%s" % (peer, reply[:60]))
+        log("自测回复 -> %s：%s -> %s"
+            % (peer, reply[:60], "没发（%s）" % code if not sent else (code or "无响应")))
     except Exception as e:
         log("自测出错：", e)
 
@@ -6430,26 +6461,16 @@ class Handler(BaseHTTPRequestHandler):
             if not text:
                 self._err(422, "bad_text", "text 缺了")
                 return
-            if d_outbox.count_same(to, text, 60) >= 2:
-                self._err(409, "loop_detected",
-                          "同一句话一分钟里已经给 %s 发过两次了，像是循环，先不发" % to)
-                return
             rec["truncated"] = len(text) > 200
             text = text[:200]
             rec["text"] = text
             rec["chars"] = len(text)
-            try:
-                code, why = sipmsg.send_text(to, text)
-            except Exception as e:
-                code, why = "", str(e)
+            sent, code, note = _sms_out(to, text, why="api", mid=mid, ledger=False)
             rec["status"] = str(code or "")
             rec["ok"] = str(code or "").startswith("2")
-            if rec["ok"]:
-                try:
-                    smsstore.add(SMS_DB, EXT, "out", peer=to, ctype="text/plain",
-                                 body=text, status=str(code or ""))
-                except Exception as e:
-                    log("记短信台账失败：", e)
+            if not sent:
+                self._err(409, "loop_detected", note or "这条刚发过，没再发")
+                return
         else:
             url, name, ctype, size, until, playing = "", "", "", 0, "", 0
             if kind == "file":

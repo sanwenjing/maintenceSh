@@ -1,0 +1,22 @@
+# fs-voice 2.34 —— 2.14 底座 + 短信不再重复发
+#
+# 相对 2.33 只动短信这一条线，三处：
+#   1. 重发改真重传：没收到应答时把同一个 Call-ID / CSeq / branch 原样再打一遍，
+#      收信方按 SIP 事务去重。以前重试会生成新 Call-ID，等于又发一条新短信，
+#      手机上就是两条一模一样（2026-12-13 真机确认）。
+#   2. 没应答不再当"没送到"：以前到点提醒等不到 202 就另起一条重发，还失败就
+#      推迟 10 分钟再发。现在只记"不确定"，不重发、不改期。
+#   3. 发短信收口成一个出口 `_sms_out`：台账 + 同号同文 60 秒内第二条就挡。
+#      原来 9 个调用点各发各的，护栏口径有 20 秒、60 秒、"第三次才拦"三套。
+#
+FROM repo.local.com/fs-voice:2.33-0497c67
+COPY app/ /opt/voice/app/
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+LABEL org.opencontainers.image.version=$BUILD_ID \
+      org.opencontainers.image.revision=$BUILD_COMMIT \
+      org.opencontainers.image.created=$BUILD_TIME
+RUN printf '{"name":"fs-voice","version":"%s","commit":"%s","built":"%s"}\n' \
+      "$BUILD_ID" "$BUILD_COMMIT" "$BUILD_TIME" > /etc/voice-build.json \
+ && rm -f /opt/voice/app/darling/*.bak.* /opt/voice/app/*.bak.*

@@ -72,7 +72,8 @@
     "gre",
     "kmod-gre",
     "luci-proto-gre",
-    "luci-proto-ipip"
+    "luci-proto-ipip",
+    "luci-theme-argon"
   ],
   "exclude_packages": [
     "luci-app-accesscontrol",
@@ -85,8 +86,7 @@
     "luci-app-vsftpd",
     "luci-theme-design",
     "luci-ssl",
-    "luci-app-openclash",
-    "luci-theme-argon"
+    "luci-app-openclash"
   ],
   "base_note": "底座＝不装就没法用、但每台都要装的那一层：文件与打印共享、磁盘自动挂载、网页文件管理、Web 终端、主题，以及无线（wpad + mac80211 + 常见 USB 网卡驱动与固件）。它不出现在勾选项里，因为你没有『不要』这个选项。",
   "wifi_note": "已内置的无线驱动与固件：MT7601U（2.4G）、MT76x0/x2（AC1200）、RTL8822BU / RTL8821CU（AC，rtw88）、RTL8188EU / RTL8192CU（2.4G，rtl8xxxu / rtl8192cu）。不在这几族里的芯片插上不会出信号，不是漏勾，是没有驱动。",

@@ -1,0 +1,19 @@
+# fs-voice 2.28 —— 2.14 底座 + 记忆判断改成单线程队列，提示词补正反例
+#
+# 相对 2.27：
+#   * 每句都开一个线程去问模型，连说四句就把模型压到 40 秒超时、四条全丢。
+#     改成一条队列一个消费者，排满就丢（宁可少记，不堵电话）。
+#   * 提示词补了正反例：乱码、问句、抱怨、一次性的事各给一条实例，
+#     并加一句"自己先问：这句话读得通吗"。9B 仍然会认错，但明显收敛。
+#
+FROM repo.local.com/fs-voice:2.14
+COPY app/ /opt/voice/app/
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+LABEL org.opencontainers.image.version=$BUILD_ID \
+      org.opencontainers.image.revision=$BUILD_COMMIT \
+      org.opencontainers.image.created=$BUILD_TIME
+RUN printf '{"name":"fs-voice","version":"%s","commit":"%s","built":"%s"}\n' \
+      "$BUILD_ID" "$BUILD_COMMIT" "$BUILD_TIME" > /etc/voice-build.json \
+ && rm -f /opt/voice/app/darling/*.bak.* /opt/voice/app/*.bak.*

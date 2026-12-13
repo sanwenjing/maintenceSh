@@ -81,6 +81,8 @@ REGISTRAR = (os.environ.get("SIP_REGISTRAR", "") or "").strip()
 #   1.2.3.4     = 直接指定
 #   local       = 不用（同机/同内网时正确）
 PUBLIC_IP = (os.environ.get("SIP_PUBLIC_IP", "auto") or "auto").strip()
+# all=每句都让模型判断要不要记成长期规矩；off=只在明确指令时记（默认）
+LEARN_MODE = (os.environ.get("VOICE_LEARN_MODE", "off") or "off").strip().lower()
 # 这个实例的名字：电话里自报家门用它，任务回传里也带它
 VOICE_NAME = (os.environ.get("VOICE_NAME", "") or "小丽").strip()
 DATA_DIR = (os.environ.get("VOICE_DATA_DIR", "/opt/voice/data") or "/opt/voice/data").strip()
@@ -1414,10 +1416,11 @@ def _remember(num, text, channel, direction="in", pid=None):
                 return []
         except Exception:
             pass
-        # 该不该记由模型判，放到后台跑，别拖住这一句的回话。
-        # 走一个单消费者队列：一句话一个线程的话，连说四句就把模型压到超时
-        # （2026-12-13 实测 40 秒才回，四条全丢）。
-        _learn_enqueue(pid, text, "%s:%s" % (channel, num))
+        # 2026-12-13 关掉"每句自动提炼规矩"：9B 判断不住，闲话被记成规矩，
+        # 反过来把她的提示词污染成"以后每次都要说哦知道了好拜拜"，行为就乱了。
+        # 长期记忆改由明确指令触发（记住/以后都这样），默认不再对每句闲话判断。
+        if LEARN_MODE == "all":
+            _learn_enqueue(pid, text, "%s:%s" % (channel, num))
         return []
     except Exception as e:
         log("记忆写入失败：", e)
@@ -2167,7 +2170,12 @@ def _t_remember(args, ctx):
     if not text:
         return "没内容，没记"
     try:
+        # 每句自动提炼已关；这里是他明确让"记住"的，当场交给模型判一次再落库
+        pid = ctx.get("pid") or ""
+        if not pid:
+            pid, _why = identity.resolve(ctx.get("num") or "")
         _remember(ctx.get("num") or "", text, ctx.get("channel") or "call")
+        _learn_by_model(pid or "", text, "explicit:%s" % (ctx.get("num") or ""), timeout=12)
         return "记住了"
     except Exception as e:
         return "没记上：%s" % str(e)[:80]

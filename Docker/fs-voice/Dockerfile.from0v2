@@ -1,0 +1,89 @@
+# fs-voice:2.1 —— 在 2.0 基础上，把 ffmpeg 换成只带音频的自编版本
+#
+# 为什么要换：apk 的 ffmpeg 是完整版，74MB 里 41MB 是视频编解码
+#   （libx265 20.4M / libaom 7.9M / libSvtAv1Enc 7.5M / libvpx 3.2M / libx264 2.2M）。
+#   我们只把 mka(opus) 转成 wav，一个视频解码器都用不到。
+#   而 libavcodec 把这些符号硬链接死了，直接删 so 会让 ffmpeg 起不来（实测报 symbol not found）。
+#   所以只能自编：--disable-everything 之后只开 matroska 解封装 + opus 解码 + wav 输出。
+#   产物约 3MB。
+#
+# 其余部分同 2.0：从 Alpine 一次装完不留层幽灵，二进制和模型从 1.8 取，不碰外网。
+
+# ---- 阶段 1：精简 ffmpeg ----
+FROM repo.local.com/alpine:v3.23 AS ffbuild
+
+RUN sed -i "s|https://dl-cdn.alpinelinux.org|http://repo.local.com:8080|g" /etc/apk/repositories \
+ && apk add --no-cache build-base zlib-dev
+COPY ffmpeg-8.0.tar.xz /tmp/
+
+RUN cd /tmp && tar xf ffmpeg-8.0.tar.xz && cd ffmpeg-8.0 \
+ && ./configure \
+      --prefix=/opt/ffmpeg \
+      --disable-everything \
+      --disable-doc --disable-network --disable-autodetect --disable-x86asm \
+      --enable-static --disable-shared \
+      --enable-ffmpeg --disable-ffplay --disable-ffprobe \
+      --enable-protocol=file --enable-protocol=pipe \
+      --enable-demuxer=matroska,ogg,wav \
+      --enable-decoder=opus,vorbis,pcm_s16le,pcm_f32le \
+      --enable-encoder=pcm_s16le \
+      --enable-muxer=wav \
+      --enable-filter=aresample,aformat,anull,volume,atrim,asetpts \
+      --enable-parser=opus,vorbis \
+ && make -j4 >/dev/null \
+ && make install >/dev/null \
+ && echo "--- 产物 ---" && ls -lh /opt/ffmpeg/bin/ffmpeg \
+ && /opt/ffmpeg/bin/ffmpeg -version | head -1
+
+# ---- 阶段 2：运行时 ----
+FROM repo.local.com/alpine:v3.23
+
+ENV TZ=Asia/Shanghai \
+    FPBX_TTS_MODEL=/opt/voice/models/piper-zh.onnx \
+    HTTP_PORT=18090 \
+    VOICE_TMP=/opt/voice/tmp
+
+RUN sed -i "s|https://dl-cdn.alpinelinux.org|http://repo.local.com:8080|g" /etc/apk/repositories \
+ && apk add --no-cache tzdata \
+ && cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
+ && echo Asia/Shanghai > /etc/timezone \
+ && apk del tzdata \
+ && apk add --no-cache python3 py3-numpy py3-onnxruntime sox espeak-ng wget \
+      pjproject pjproject-dev \
+ && rm -rf /var/cache/apk/* \
+ && rm -rf /usr/include \
+           /usr/share/misc \
+           /usr/share/man /usr/share/doc /usr/share/locale \
+           /usr/lib/python3.12/ensurepip \
+           /usr/lib/python3.12/pydoc_data \
+           /usr/lib/python3.12/lib2to3 \
+           /usr/lib/python3.12/site-packages/sympy \
+           /usr/lib/python3.12/site-packages/mpmath \
+           /usr/lib/python3.12/site-packages/humanfriendly \
+ && rm -rf /usr/lib/python3.12/site-packages/sympy-*.dist-info \
+ && find /usr/lib/python3.12 -name "__pycache__" -type d -prune -exec rm -rf {} +
+
+# 自编的音频版 ffmpeg 放在 /usr/bin，rcs.py 的探测第二顺位就能命中
+COPY --from=ffbuild /opt/ffmpeg/bin/ffmpeg /usr/bin/ffmpeg
+
+COPY --from=repo.local.com/fs-voice:1.8 /opt/voice/bin/whisper-cli /opt/voice/bin/whisper-cli
+COPY --from=repo.local.com/fs-voice:1.8 /opt/voice/models/ /opt/voice/models/
+COPY --from=repo.local.com/fs-voice:1.8 /usr/lib/python3.12/site-packages/_pjsua2.so /usr/lib/python3.12/site-packages/_pjsua2.so
+COPY --from=repo.local.com/fs-voice:1.8 /usr/lib/python3.12/site-packages/pjsua2.py /usr/lib/python3.12/site-packages/pjsua2.py
+
+COPY app/ /opt/voice/app/
+
+RUN chmod +x /opt/voice/bin/whisper-cli /usr/bin/ffmpeg \
+ && mkdir -p /opt/voice/tmp \
+ && python3 -c "import pjsua2; print('pjsua2 ok')" \
+ && python3 -c "import numpy, onnxruntime; print('numpy/ort ok')" \
+ && ffmpeg -version | head -1 \
+ && sox --version | head -1 \
+ && du -sh /
+
+EXPOSE 18090 5070/udp 40000-40100/udp
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD wget -q -O /dev/null http://127.0.0.1:18090/health || exit 1
+
+CMD ["python3", "/opt/voice/app/sip_bot.py"]

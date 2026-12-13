@@ -1,0 +1,63 @@
+# fs-voice —— 从零构建（干净单层，无历史层残留）
+#
+# 与 Dockerfile 的区别：
+#   1. 不基于 1.8 叠加，直接从 Alpine 起，所有内容一次装完，镜像体积 = 实际占用
+#   2. whisper-cli 和 pjsua2 的二进制从 1.8 取（那是编译产物，重编没必要），
+#      模型也从 1.8 取，完全避开 ghproxy / hf-mirror 这两个不稳定外网
+#   3. 运行时不需要的东西在同一个 RUN 里删干净，不留下层
+#
+# 为什么不重编 whisper：源码在 ghproxy 上，网一抖就 tar: invalid magic，
+# 而产物已经在 1.8 里验证过能用。要重编请用 Dockerfile。
+
+FROM repo.local.com/alpine:v3.23
+
+ENV TZ=Asia/Shanghai \
+    FPBX_TTS_MODEL=/opt/voice/models/piper-zh.onnx \
+    HTTP_PORT=18090 \
+    VOICE_TMP=/opt/voice/tmp
+
+RUN sed -i "s|https://dl-cdn.alpinelinux.org|http://repo.local.com:8080|g" /etc/apk/repositories \
+ && apk add --no-cache tzdata \
+ && cp /usr/share/zoneinfo/Asia/Shanghai /etc/localtime \
+ && echo Asia/Shanghai > /etc/timezone \
+ && apk del tzdata \
+ && apk add --no-cache python3 py3-numpy py3-onnxruntime sox espeak-ng wget \
+      pjproject pjproject-dev \
+      ffmpeg \
+ && rm -rf /var/cache/apk/* \
+ && rm -rf /usr/include \
+           /usr/share/misc \
+           /usr/share/man /usr/share/doc /usr/share/locale \
+           /usr/lib/python3.12/ensurepip \
+           /usr/lib/python3.12/pydoc_data \
+           /usr/lib/python3.12/lib2to3 \
+           /usr/lib/python3.12/site-packages/sympy \
+           /usr/lib/python3.12/site-packages/mpmath \
+           /usr/lib/python3.12/site-packages/humanfriendly \
+ && rm -rf /usr/lib/python3.12/site-packages/sympy-*.dist-info \
+ && find /usr/lib/python3.12 -name "__pycache__" -type d -prune -exec rm -rf {} + \
+ && echo "--- 清理后体积 ---" && du -sh / \
+ && du -sh /usr/lib /opt /usr/share
+
+# 编译产物与模型：直接从 1.8 取，不碰外网
+COPY --from=repo.local.com/fs-voice:1.8 /opt/voice/bin/whisper-cli /opt/voice/bin/whisper-cli
+COPY --from=repo.local.com/fs-voice:1.8 /opt/voice/models/ /opt/voice/models/
+COPY --from=repo.local.com/fs-voice:1.8 /usr/lib/python3.12/site-packages/_pjsua2.so /usr/lib/python3.12/site-packages/_pjsua2.so
+COPY --from=repo.local.com/fs-voice:1.8 /usr/lib/python3.12/site-packages/pjsua2.py /usr/lib/python3.12/site-packages/pjsua2.py
+
+COPY app/ /opt/voice/app/
+
+RUN chmod +x /opt/voice/bin/whisper-cli \
+ && mkdir -p /opt/voice/tmp \
+ && python3 -c "import pjsua2; print('pjsua2 ok')" \
+ && python3 -c "import numpy, onnxruntime; print('numpy/ort ok')" \
+ && ffmpeg -version | head -1 \
+ && sox --version | head -1 \
+ && ls -l /opt/voice/models/
+
+EXPOSE 18090 5070/udp 40000-40100/udp
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD wget -q -O /dev/null http://127.0.0.1:18090/health || exit 1
+
+CMD ["python3", "/opt/voice/app/sip_bot.py"]

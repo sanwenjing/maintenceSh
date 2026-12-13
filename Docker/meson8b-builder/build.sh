@@ -10,6 +10,9 @@ COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo nogit)"
 NOW="$(date -Iseconds)"
 IMAGE="repo.local.com/meson8b-builder:$TAG"
 
+echo "==> 前置检查（feed 里 kmod 是否已剥 BTF）"
+bash tools/check-feed-btf.sh
+
 echo "==> 打 $IMAGE"
 echo "    commit=$COMMIT  time=$NOW"
 docker build -t "$IMAGE" \

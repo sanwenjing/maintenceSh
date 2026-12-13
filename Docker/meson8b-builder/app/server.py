@@ -804,6 +804,17 @@ def reclaim(keep=None):
     for j in list(_jobs.values()):
         if j.get("status") == "failed" and not j.get("pinned"):
             shutil.rmtree(os.path.join(OUT_DIR, j["id"]), ignore_errors=True)
+    # 没有 job 记录的目录（老版本遗留、或 json 被删）也一并清掉，
+    # 否则它们永远不在回收范围内，只涨不消。
+    try:
+        known = set(_jobs)
+        for name in os.listdir(OUT_DIR):
+            p = os.path.join(OUT_DIR, name)
+            if os.path.isdir(p) and name not in known:
+                shutil.rmtree(p, ignore_errors=True)
+                print("[reclaim] 清掉没有记录的目录 %s" % name, flush=True)
+    except OSError:
+        pass
 
 
 def keys_ctx():

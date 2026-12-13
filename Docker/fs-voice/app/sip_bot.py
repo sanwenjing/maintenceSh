@@ -278,8 +278,10 @@ def _tune_audio(stats, rec=""):
             for h in hist)
         q = ("这是你最近几通电话的收话音量事实（8k、16bit，满幅 32767）：\n%s\n\n"
              "现在参数：收话增益 %+0.0fdB，说话增益 %+0.0fdB，判定\"在说话\"的门槛 = %d × %.2f。\n\n"
-             "怎么算好：说话段均方根落在 800~3000 最好；峰值别超 29000（会削顶成破音）；"
-             "空转写多说明进来的声音太弱或太糊，往上抬增益或降门槛；"
+             "怎么算好：说话段均方根落在 800~3000 最好；峰值别超 29000（满幅 32767，"
+             "峰值到 30000 以上就不是小声了，是削顶成破音——这时候识别一定坏，必须往下调收话增益）。"
+             "空转写多、可峰值已经很高，那不是声音弱，是破了，别往上抬；"
+             "空转写多、峰值也不高，才考虑抬增益或降门槛；"
              "可是门槛降太低会把底噪、回声当成有人在说话（误触发），抬太高会把小声的人整句丢掉。\n"
              "这些参数你自己定，一次只动一步，别跳。\n"
              '只回一行 JSON：{"rx_db":数值,"tx_db":数值,"vad_mult":数值,"why":"一句话"}'
@@ -304,10 +306,22 @@ def _tune_audio(stats, rec=""):
             v = max(base - step, min(base + step, v))
             return max(lo, min(hi, v))
 
-        new = {"rx_db": round(pick("rx_db", 0, 18, 6), 1),
+        new = {"rx_db": round(pick("rx_db", 0, 12, 6), 1),
                "tx_db": round(pick("tx_db", -6, 12, 6), 1),
                "vad_mult": round(pick("vad_mult", 1.0, 6.0, 1.0), 2),
                "why": str(j.get("why") or "")[:80], "at": store.now_str()}
+        # 护栏（这是"别把耳朵搞聋了"，不是替它判断音量）：
+        # 峰值顶到 32000 就是削波，削过的声音 ASR 必坏——它还一个劲往上抬，
+        # 2026-12-13 真机就是 +17dB 把对方的菜单听成"就回娘自家亲真的爱你"。
+        prev = hist[-2] if len(hist) > 1 else {}
+        prev_peak = int(prev.get("peak") or 0)
+        if prev_peak >= 30000 and new["rx_db"] > float(cur.get("rx_db") or 0):
+            log("音量护栏：上一通峰值 %d 已削顶，收话增益不许再抬（%+0.0f→%+0.0f）"
+                % (prev_peak, float(cur.get("rx_db") or 0), new["rx_db"]))
+            new["rx_db"] = float(cur.get("rx_db") or 0)
+        if prev_peak >= 30000 and new["rx_db"] >= 0:
+            new["rx_db"] = 0.0
+            log("音量护栏：削顶了（峰值 %d），收话增益先归零，靠源头的音量说话" % prev_peak)
         store.write_json("audio_tune.json", new)
         TUNE.update(new)
         log("音量自适应：收话 %+0.0fdB→%+0.0fdB，说话 %+0.0fdB→%+0.0fdB，门槛 ×%.2f→×%.2f（%s）"
@@ -2091,6 +2105,30 @@ def _t_ask_keys(args, ctx):
     return "按键等待挂上了：你把这句原样说出来——%s" % say
 
 
+def _t_press_key(args, ctx):
+    """我自己按一下键发给对面（对面在念"按 1 确认"这种菜单时用）。
+
+    只允许对机器人按：人打来要按键，那是他自己按，我不能替他按。
+    """
+    digit = str(args.get("digit") or "").strip()[:1]
+    if digit not in "0123456789*#":
+        return "键只能是 0-9、*、#，别的发不出去"
+    num = identity.digits_of(str(ctx.get("num") or ""))
+    try:
+        if num not in _robot_exts():
+            return "这是人在跟你说话，键该他自己按，我不替他按"
+    except Exception:
+        pass
+    call = ctx.get("call")
+    if call is None:
+        return "这通电话发不了按键（不是从一通真实通话打进来的）"
+    try:
+        call.dtmf_send(digit)
+    except Exception as e:
+        return "按键没发出去：%s" % str(e)[:60]
+    return "按了 %s。对面会按它的菜单办，你不用再重复按，也别再问一遍。" % digit
+
+
 def _t_what_time(args, ctx):
     """现在几点。模型自己算时间容易错。"""
     return store.now_str()
@@ -2157,11 +2195,17 @@ def _register_tools():
         write=True,
     )(_t_remember)
     d_toolbox.tool(
+        "press_key", "对面也是机器人、它在电话里念了“按 1 确认”这类菜单：我自己按一下键回它。"
+        "digit 填它说的那个键，一位。人打来的电话不许用这个——键该他自己按。",
+        {"digit": {"type": "string", "description": "要按的键，一位，如 1", "required": True}},
+        write=True,
+    )(_t_press_key)
+    d_toolbox.tool(
         "what_time", "现在几点。凡涉及时间先问它，别自己算。", {}, timeout=2,
     )(_t_what_time)
 
 
-def kg_agent(num, brief_dict=None, channel="call"):
+def kg_agent(num, brief_dict=None, channel="call", ctx_extra=None):
     """造一个脑子。电话、短信共用一套，别再各写一套规则。"""
     if behave.get("reload_agent"):
         _fresh_skills()
@@ -2176,7 +2220,8 @@ def kg_agent(num, brief_dict=None, channel="call"):
         brief_text=dbrief.render(b),
         ask=lambda msgs, sys_prompt: llm_chat(msgs, sys_prompt),
         ask_tools=(lambda msgs, sys_prompt: llm_tools(msgs, sys_prompt)) if TOOL_MODE else None,
-        tool_ctx={"num": str(num or ""), "channel": channel, "voice": VOICE_NAME},
+        tool_ctx=dict({"num": str(num or ""), "channel": channel, "voice": VOICE_NAME},
+                      **(ctx_extra or {})),
         run_skill=lambda name, arg, q: _tool_result(
             "技能", ("%s %s" % (name, arg)).strip(), q, None, num),
         save_task=lambda body, due=None, to=None: _agent_add_task(num, body, due, to),
@@ -4135,6 +4180,10 @@ class BotCall(pj.Call):
         self.created_at = time.time()
         self.keys_spec = keys or {}   # {"0": {"event": "unsub", "tag": "...", "say": "..."}}
         self.phase = phase or None    # 带菜单的通话：{"prompt":..., "replay":"9", "timeout":8}
+        # 被叫方专用：对面机器人发了按键菜单（INVITE 头 X-Voice-Menu 带键位）。
+        # 机器人之间靠"听懂"传菜单不可靠——8k 电话音过 TTS+ASR 出来是"亲亲的阿姨"，
+        # 所以菜单键位走 SIP 头这条确定通道，声音只负责给人听。
+        self.bot_menu = ""
         self.key_cb = callback or ""  # 按了之后 POST 给谁
         if self.keys_spec:
             log("这通收按键：%s%s" % (list(self.keys_spec), "（有回传地址）" if self.key_cb else ""))
@@ -4192,6 +4241,56 @@ class BotCall(pj.Call):
             # 不能马上挂：那句话还没播完，对方一个字都听不见就掉线了（真机踩到）
             threading.Thread(target=self._hangup_after_say, daemon=True).start()
         return True
+
+    def dtmf_send(self, digit):
+        """我这个机器人真按一下键发给对面。
+
+        对面是别的机器人、它在电话里念"按 1 确认"的时候，这一下就是我的回答。
+        以前只会听不会按：它念完菜单等着，我这边干听着，八秒过去记成"未确认"。
+        """
+        d = str(digit or "").strip()[:1]
+        if d not in "0123456789*#":
+            raise ValueError("键只能是 0-9、*、#")
+        self.dialDtmf(d)
+        log("已发按键 %s -> %s" % (d, self.peer))
+        try:
+            store.append_jsonl("keyevents.jsonl", {
+                "at": store.now_str(), "digit": d, "event": "sent",
+                "peer": identity.digits_of(self.peer) or str(self.peer or ""),
+                "job": str(self.job_id or ""), "tag": "机器人自己按的", "spec": {}})
+        except Exception as e:
+            log("按键留痕失败：", e)
+        return d
+
+    def _auto_press_menu(self):
+        """对面机器人给了按键菜单：我这边听完就按它列的第一位（约定 1＝收到）。
+
+        菜单键位是从 INVITE 头 X-Voice-Menu 来的，不靠听声音——8k 电话音过
+        TTS 再进 ASR，出来常是"亲亲的阿姨"，靠它认菜单必输。
+        太早按会把它播报截断，所以先让它念两三秒；没按上再补一次。
+        """
+        d = next((ch for ch in str(self.bot_menu or "") if ch in "0123456789*#"), "")
+        if not d:
+            log("菜单头里没有可按键位：%r" % self.bot_menu)
+            return
+
+        def go():
+            time.sleep(3.0)
+            for i in range(2):
+                try:
+                    if not self.isActive():
+                        return
+                except Exception:
+                    pass
+                try:
+                    self.dtmf_send(d)
+                    log("按了对面菜单：第 %d 次按 %s" % (i + 1, d))
+                except Exception as e:
+                    log("按菜单失败：", e)
+                    return
+                time.sleep(3.5)
+
+        threading.Thread(target=go, daemon=True).start()
 
     def _key_timeout(self):
         """按键菜单等到顶也没按键：记一笔未确认，说一句就收线。
@@ -4271,7 +4370,9 @@ class BotCall(pj.Call):
             return False
 
     def _mk_agent(self, num):
-        return kg_agent(num, brief_dict=self.brief, channel="call")
+        # 把这一通本身交进去：机器人之间要按键确认时，它得能真发一个 DTMF 出去
+        return kg_agent(num, brief_dict=self.brief, channel="call",
+                        ctx_extra={"call": self})
 
     def _mk_engine(self):
         try:
@@ -4667,6 +4768,8 @@ class BotCall(pj.Call):
             log("同事判定出错：", e)
         log("接通，开始对话（%s）" % (self.outbound_text[:20] if self.outbound_text else "来电"))
         self.talker.start()
+        if self.bot_menu and "".join(self.bot_menu) :
+            self._auto_press_menu()
         if not getattr(self, "_closer_on", False):
             self._closer_on = True
             threading.Thread(target=self._hangup_watch, daemon=True).start()
@@ -4891,6 +4994,15 @@ class BotAccount(pj.Account):
     def onIncomingCall(self, prm):
         log("来电：", prm.callId)
         call = BotCall(self, prm.callId)
+        # 对面机器人是不是发了按键菜单：只在 INVITE 头里认，别拿声音猜。
+        try:
+            raw = str(getattr(prm.rdata, "wholeMsg", "") or "")
+            m = re.search(r"(?im)^\s*x-voice-menu\s*:\s*([0-9*#, ]+)\s*$", raw)
+            if m:
+                call.bot_menu = "".join(ch for ch in m.group(1) if not ch.isspace())
+                log("对面发了按键菜单：%s" % call.bot_menu)
+        except Exception as e:
+            log("读菜单头失败：", e)
         op = pj.CallOpParam()
         op.statusCode = 200
         op.opt.audioCount = 1
@@ -5196,6 +5308,18 @@ class Bot:
                        keys=keys, callback=callback, phase=phase)
         self.calls[id(call)] = call
         log("外呼 %s，播报：%s" % (to, text))
+        # 对面是机器人又带菜单：键位挂 SIP 头过去，它不必靠听辨我们的 TTS。
+        try:
+            if phase and str(identity.digits_of(to)) in _robot_exts():
+                digits = "".join(str(k) for k in sorted(keys or {}) if str(k) in "0123456789*#")
+                if digits:
+                    _h = pj.SipHeader()
+                    _h.hName = "X-Voice-Menu"
+                    _h.hValue = digits
+                    prm.txOption.headers.append(_h)
+                    log("菜单键位随 INVITE 发出：%s" % digits)
+        except Exception as e:
+            log("挂菜单头失败：", e)
         call.makeCall(_target_uri(to), prm)
         # 播完之后留一段时间给对方说话（对方可能要交代事情），
         # 连续 HANGUP_SILENCE 秒完全没声音才挂断，避免"念完就掐线"
@@ -6649,7 +6773,9 @@ class Handler(BaseHTTPRequestHandler):
                 text = (_base + "。" if _base else "") + _menu_line(_menu)
                 text = text[:200]
             _keys = _menu_keys(_menu, _base) if _menu else None
-            _phase = _menu_phase(text) if _menu else None
+            # 对面是机器人：它也有一整套听清→判断→按键的流程，给它多几秒
+            _to = 12.0 if identity.digits_of(to) in _robot_exts() else 8.0
+            _phase = _menu_phase(text, _to) if _menu else None
             r = BOT.call_out(to, text, priority, job_id=job["job_id"],
                              keys=_keys, phase=_phase)
             if r.get("queued"):

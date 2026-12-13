@@ -72,6 +72,53 @@ function ext_ensure(string $ext): array
 }
 
 /**
+ * 每个分机允许几台终端同时在线。
+ * 库里是 text，空值（NULL / ''）= 没填，实际按镜像 profile 的
+ * max-registrations-per-extension（1）走。对外统一口径：
+ * 数字 = 面板上显示的值；null = 没填。
+ *
+ * 注意：这台 FusionPBX 5.6.5 的 directory.lua 不会把分机的 max_registrations
+ * 写进目录 XML（实测：改成 2 仍然第二台 403），所以有效上限只有 profile 那一个
+ * 值。这个字段现在只是"显示成 1、跟实际一致"，不能真正放开多终端。
+ */
+function ext_maxreg($v): ?int
+{
+    $s = trim((string) $v);
+    // 镜像里的 PHP 没编 ctype，用 preg 判数字
+    return ($s === '' || !preg_match('/^\d+$/', $s)) ? null : (int) $s;
+}
+
+/**
+ * 唯一的并发注册上限（profile 参数），从实际生效的 XML 读。
+ */
+function ext_reg_ceiling(): ?int
+{
+    $px = '/etc/freeswitch/sip_profiles/internal.xml';
+    if (!is_readable($px)) {
+        return null;
+    }
+    if (preg_match('#name="max-registrations-per-extension"\s+value="(\d+)"#', (string) file_get_contents($px), $m)) {
+        return (int) $m[1];
+    }
+    return null;
+}
+
+/**
+ * 分机侧只有一个值能和 profile 一致：1。传别的直接拒绝，
+ * 别让人以为"填 3 就能开三台"—— 实测填了也不生效。
+ */
+function ext_check_maxreg($v): void
+{
+    $m = (int) $v;
+    $cap = ext_reg_ceiling();
+    if ($m < 1 || ($cap !== null && $m > $cap)) {
+        throw new ApiError('bad_request',
+            '这台 PBX 的并发注册上限由镜像统一固定为 ' . ($cap ?? 1)
+            . ' 台/分机，不支持按分机放宽（填了也不生效）。要改必须改镜像 profile 参数。');
+    }
+}
+
+/**
  * 在线注册列表。
  * 与 ext_index 的区别：这里不查库，只回 FS 的实时注册表，给监控用。
  */
@@ -97,7 +144,7 @@ function ext_index(array $args): void
     $kw = trim((string) ($_GET['kw'] ?? ''));
 
     $sql = "SELECT extension, effective_caller_id_name, enabled, call_timeout,
-                   number_alias, description, password
+                   number_alias, description, password, max_registrations
             FROM v_extensions WHERE domain_uuid = ?";
     $ps = [domain_uuid()];
     if ($kw !== '') {
@@ -122,6 +169,8 @@ function ext_index(array $args): void
             'name'       => (string) $r['effective_caller_id_name'],
             'enabled'    => pg_true($r['enabled']),
             'call_timeout' => (int) $r['call_timeout'],
+            // 一号一终端：镜像默认 1。0/空 = 跟随 profile 默认（也是 1）。
+            'max_registrations' => ext_maxreg($r['max_registrations']),
             'voicemail'  => true, // 详情里再分；列表不逐条查留言箱，省一次联表
             'registered' => $regd !== null,
             'reg_ip'     => $regd['ip'] ?? '',
@@ -151,6 +200,7 @@ function ext_show(array $args): void
         'name'         => (string) $row['effective_caller_id_name'],
         'enabled'      => pg_true($row['enabled']),
         'call_timeout' => (int) $row['call_timeout'],
+        'max_registrations' => ext_maxreg($row['max_registrations'] ?? null),
         'voicemail'    => $vmEnabled !== false && pg_true($vmEnabled),
         'registered'   => $regd !== null,
         'reg'          => $regd,
@@ -171,6 +221,9 @@ function ext_create(array $args): void
     }
     $vmail = array_key_exists('voicemail', $b) ? (bool) $b['voicemail'] : true;
     $on    = array_key_exists('enabled', $b) ? (bool) $b['enabled'] : true;
+    // 一号一终端：不传就写 1。传大于 profile 上限的直接拒（实测不生效）。
+    $maxreg = array_key_exists('max_registrations', $b) ? (int) $b['max_registrations'] : 1;
+    ext_check_maxreg($maxreg);
 
     // 密码：传了就用传的（要校验），没传按策略生成
     $generated = false;
@@ -201,16 +254,17 @@ function ext_create(array $args): void
                     extension_uuid, domain_uuid, extension, password, accountcode,
                     effective_caller_id_name, effective_caller_id_number,
                     outbound_caller_id_name, outbound_caller_id_number,
-                    user_context, call_timeout, call_group, enabled, description, insert_date
+                    user_context, call_timeout, call_group, enabled, description, insert_date,
+                    max_registrations
                 ) VALUES (
                     gen_random_uuid(), ?, ?, ?, ?,
                     ?, ?, ?, ?,
-                    ?, 25, 'sales', " . ($on ? "true" : "false") . ", ?, now()
+                    ?, 25, 'sales', " . ($on ? "true" : "false") . ", ?, now(), ?
                 )";
         $pdo->prepare($sql)->execute([
             $du, $ext, $pw, $dom,
             $name, $ext, $name, $ext,
-            $dom, 'API 创建',
+            $dom, 'API 创建', (string) $maxreg,
         ]);
 
         if ($vmail) {
@@ -265,12 +319,26 @@ function ext_update(array $args): void
         $sets[] = 'call_timeout = ?';
         $ps[]   = $t;
     }
+    if (array_key_exists('max_registrations', $b)) {
+        ext_check_maxreg((int) $b['max_registrations']);
+        $sets[] = 'max_registrations = ?';
+        $ps[]   = (string) (int) $b['max_registrations'];
+    }
     if (array_key_exists('enabled', $b)) {
         $sets[] = 'enabled = ' . ((bool) $b['enabled'] ? 'true' : 'false');
     }
 
     $du = domain_uuid();
     $changed = [];
+
+    // 改终端上限时记下旧值：条目数超过新上限的不会自己消失，
+    // 得把该号的注册清掉让它按新规则重注册一次（设备会在下次 REGISTER 时回来）。
+    $oldMax = null;
+    if (in_array('max_registrations = ?', $sets, true)) {
+        $st = db()->prepare("SELECT max_registrations FROM v_extensions WHERE extension = ? AND domain_uuid = ? LIMIT 1");
+        $st->execute([$ext, $du]);
+        $oldMax = ext_maxreg($st->fetchColumn());
+    }
 
     if ($sets) {
         $ps[] = $ext;
@@ -304,6 +372,14 @@ function ext_update(array $args): void
     }
 
     $sy = sync_conf();
+    if ($oldMax !== null) {
+        $st = db()->prepare("SELECT max_registrations FROM v_extensions WHERE extension = ? AND domain_uuid = ? LIMIT 1");
+        $st->execute([$ext, $du]);
+        $newMax = ext_maxreg($st->fetchColumn());
+        if ($newMax !== $oldMax) {
+            fs_cli('sofia profile internal flush_inbound_reg ' . $ext . '@' . domain_name(), 5);
+        }
+    }
     audit('修改分机', ['ext' => $ext, 'fields' => array_keys($b), 'synced' => $sy['ok']]);
     respond_ok(['ext' => $ext, 'updated' => $changed, 'synced' => $sy['ok']]);
 }

@@ -56,13 +56,14 @@ return [
         'method' => 'POST', 'path' => '/api/v1/extensions', 'scope' => 'write', 'handler' => 'ext_create',
         'meta' => [
             'summary' => '新建分机',
-            'desc'    => '事务性建全分机本体、语音信箱，并重建配置。返回生成的密码（仅此一次）。',
+            'desc'    => '事务性建全分机本体、语音信箱，并重建配置。返回生成的密码（仅此一次）。max_registrations 不传默认 1（一号一终端）。',
             'params'  => [
                 ['name' => 'ext', 'in' => 'body', 'type' => 'string', 'required' => true, 'desc' => '分机号，3-6 位数字'],
                 ['name' => 'name', 'in' => 'body', 'type' => 'string', 'required' => false, 'desc' => '显示名'],
                 ['name' => 'password', 'in' => 'body', 'type' => 'string', 'required' => false, 'desc' => '不传则按策略生成'],
                 ['name' => 'voicemail', 'in' => 'body', 'type' => 'bool', 'required' => false, 'desc' => '是否开语音信箱，默认 true'],
                 ['name' => 'enabled', 'in' => 'body', 'type' => 'bool', 'required' => false, 'desc' => '默认 true'],
+                ['name' => 'max_registrations', 'in' => 'body', 'type' => 'int', 'required' => false, 'desc' => '可选，只能是 1（默认）。并发注册上限由镜像 profile 统一固定，传大于 1 返回 400。'],
             ],
             'returns' => ['ext' => 'string', 'password' => 'string', 'created' => 'bool'],
         ],
@@ -71,8 +72,11 @@ return [
         'method' => 'PUT', 'path' => '/api/v1/extensions/{ext}', 'scope' => 'write', 'handler' => 'ext_update',
         'meta' => [
             'summary' => '修改分机',
-            'desc'    => '只改传入的字段：name / voicemail / enabled / call_timeout。',
-            'params'  => [['name' => 'ext', 'in' => 'path', 'type' => 'string', 'required' => true, 'desc' => '分机号']],
+            'desc'    => '只改传入的字段：name / voicemail / enabled / call_timeout / max_registrations。改 max_registrations 会清掉该分机现有注册，让它按新上限重注册一次。',
+            'params'  => [
+                ['name' => 'ext', 'in' => 'path', 'type' => 'string', 'required' => true, 'desc' => '分机号'],
+                ['name' => 'max_registrations', 'in' => 'body', 'type' => 'int', 'required' => false, 'desc' => '只能是 1。上限由镜像 profile 统一固定，不按分机放开。'],
+            ],
             'returns' => ['ext' => 'string', 'updated' => 'array'],
         ],
     ],

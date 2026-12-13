@@ -1,0 +1,23 @@
+# fs-voice 2.27 —— 2.14 底座 + "该不该记成长期规矩"交给模型判断（拿掉正则）
+#
+# 相对 2.26：
+#   * 2026-12-13 用户点破：记忆里那堆"以后回电话是几点啊""不要再打了""一定要能降你缺點連…"
+#     不是模型记错，是代码用三条正则（以后|记着|不要再|一定要 + 截一段）冒充理解，
+#     问句、抱怨、ASR 乱码全进了长期规矩，再被拼进开场提示，天天触发"收袜子"这类提醒。
+#   * 正则已删（darling/memory.py 的 _RULE_RE/_PREF_RE/_NAME_RE）。改成：每句进来的话
+#     后台丢给模型判断"这有没有给我立长期规矩"，模型回 JSON，代码只负责落库和留痕。
+#     问句、抱怨、一次性的事、乱码、碎片，模型自己挡。
+#   * 机器人之间的话不进长期记忆（两台互报的事不该变成对方主人的规矩）。
+#   * 判断在后台线程跑，不拖慢这一句的回话；模型不回只记日志。
+#
+FROM repo.local.com/fs-voice:2.14
+COPY app/ /opt/voice/app/
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+LABEL org.opencontainers.image.version=$BUILD_ID \
+      org.opencontainers.image.revision=$BUILD_COMMIT \
+      org.opencontainers.image.created=$BUILD_TIME
+RUN printf '{"name":"fs-voice","version":"%s","commit":"%s","built":"%s"}\n' \
+      "$BUILD_ID" "$BUILD_COMMIT" "$BUILD_TIME" > /etc/voice-build.json \
+ && rm -f /opt/voice/app/darling/*.bak.* /opt/voice/app/*.bak.*

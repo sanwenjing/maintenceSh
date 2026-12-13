@@ -1,23 +1,43 @@
 import os
 
 ROOTFS_EXPAND = r"""#!/bin/sh
-# 首启把 rootfs 的文件系统扩到整个分区（只扩文件系统，不动分区表）
-# 坑：这台机器上 mount 显示的是 /dev/root，但 /dev 下并没有这个节点，
-# 以前按 mount 取设备名永远取不到，脚本等于空跑，7G 分区一直只有 1G 在用。
-# 正确的设备名要从 /proc/cmdline 的 root= 里拿。
+# 首启把 rootfs 扩到整个分区。
+# 为什么不用在线 resize2fs：IB 生成的根文件系统在备份 GDT 布局上跟内核在线扩容
+# 对不上，内核在 reserve_backup_gdb 处直接 EINVAL（dmesg: reserved block 64 not at
+# offset 63），永远长不大。改成：切只读 -> 用 loop 当"未挂载文件系统"离线扩 -> 重启。
+# 已经满容量就退出，不会重启循环。
 ROOT=$(sed -n 's/^.*root=\([^ ]*\).*$/\1/p' /proc/cmdline)
 [ -z "$ROOT" ] && ROOT=$(readlink -f /dev/root 2>/dev/null)
 case "$ROOT" in
-	/dev/mmcblk*|/dev/sd*|/dev/ubiblock*|/dev/ubi*) ;;
+	/dev/mmcblk*|/dev/sd*) ;;
 	*) logger -t openwrt "rootfs 扩容跳过：认不出根设备 ($ROOT)"; exit 0 ;;
 esac
-[ -e "$ROOT" ] || exit 0
+PART=$(basename "$ROOT")
+[ -r "/sys/class/block/$PART/size" ] || exit 0
+partkb=$(( $(cat "/sys/class/block/$PART/size") / 2 ))
+fskb=$(df / 2>/dev/null | tail -1 | awk '{print $2}')
+[ -n "$fskb" ] || exit 0
+[ "$fskb" -ge $((partkb * 95 / 100)) ] && exit 0
 RS=$(command -v resize2fs || echo /usr/sbin/resize2fs)
-[ -x "$RS" ] || exit 0
-before=$(df / 2>/dev/null | tail -1 | awk '{print $2}')
-"$RS" "$ROOT" >/dev/null 2>&1
-after=$(df / 2>/dev/null | tail -1 | awk '{print $2}')
-logger -t openwrt "rootfs 扩容: $ROOT ${before}K -> ${after}K"
+LS=$(command -v losetup || echo /usr/sbin/losetup)
+[ -x "$RS" ] && [ -x "$LS" ] || exit 0
+if ! mount -o remount,ro /; then
+	logger -t openwrt "rootfs 扩容跳过：根分区切只读失败（有进程在写）"
+	exit 0
+fi
+LOOP=$($LS -f)
+if $LS "$LOOP" "$ROOT"; then
+	"$RS" -f "$LOOP" >/dev/null 2>&1
+	rc=$?
+	$LS -d "$LOOP" 2>/dev/null
+	sync
+	if [ "$rc" = 0 ]; then
+		logger -t openwrt "rootfs 已扩到整分区（${fskb}K -> ${partkb}K），重启生效"
+		reboot -f
+	fi
+fi
+mount -o remount,rw / 2>/dev/null
+logger -t openwrt "rootfs 扩容失败，保持原样"
 exit 0
 """
 

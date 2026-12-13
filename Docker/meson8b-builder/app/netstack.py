@@ -111,10 +111,14 @@ for d in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([^=]*\)=wifi-d
 	else
 		setv "$d" band 2g;    setv "$d" hwmode 11n;  suf='-2.4G'
 	fi
-	# 频道必须跟频段对上：OpenWrt 默认生成的是 channel 36 + VHT80（5G 的值），
-	# 挂在 2.4G 模式下 hostapd 拿不到频道，整张卡就等于没发信标。
-	setv "$d" channel auto
-	delv "$d" htmode
+	# 频道必须跟频段对上，而且不能交给 ACS：rtw88(8821cu) 上 channel auto
+	# 走 acs_survey 跑不出结果，接口拿不到信道 -> 不发信标（手机搜不到）。
+	# 所以直接按频段写死：5G 用 36/VHT80，2G 用 6/HT20。
+	if [ "$suf" = '-5G' ]; then
+		setv "$d" channel 36; setv "$d" htmode VHT80
+	else
+		setv "$d" channel 6;  setv "$d" htmode HT20
+	fi
 
 	m6=$(mac6_of "$d" 2>/dev/null)
 	if [ -n "$m6" ]; then

@@ -1,0 +1,1507 @@
+#!/usr/bin/env python3
+"""玩客云固件构建站 —— 单容器版，纯标准库实现。
+
+职责：读 recipes.json 出配方页 -> 收勾选 -> 单线程队列跑 ImageBuilder -> 产物可下载。
+所有持久化都在 /data 下（宿主挂载），容器本身无状态。
+"""
+import html
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+import authn
+import webui
+from webui import (render_api_doc, render_keys_page, render_login_page,
+                   render_password_page, render_recover_page, render_setup_page)
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.environ.get("DATA_DIR", "/data")
+IB_DIR = os.path.join(DATA_DIR, "ib")
+OUT_DIR = os.path.join(DATA_DIR, "out")
+TMP_DIR = os.path.join(DATA_DIR, "tmp")
+JOBS_DIR = os.path.join(DATA_DIR, "jobs")
+TEMPLATE_DIR = os.path.join(DATA_DIR, "template")
+TEMPLATE = os.path.join(TEMPLATE_DIR, "meson8b-burn-template.img.gz")
+STATIC_DIR = os.path.join(DATA_DIR, "static")
+BURN_SCRIPT = os.path.join(DATA_DIR, "build_burn.py")
+PORT = int(os.environ.get("PORT", "8000"))
+BUILD_ID = os.environ.get("BUILD_ID", "") or ""
+BUILD_COMMIT = os.environ.get("BUILD_COMMIT", "") or ""
+BUILD_TIME = os.environ.get("BUILD_TIME", "") or ""
+VERSION = "0.7.0"
+
+
+def _pretty_time(raw):
+    """构建时写进来的 ISO 时间 -> 「12-13 08:20」；解析不了就原样给回去。"""
+    raw = (raw or "").strip()
+    if not raw:
+        return ""
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return dt.astimezone().strftime("%m-%d %H:%M")
+    except Exception:  # noqa: BLE001
+        return raw
+
+
+# 页面上显示的版本：优先用构建时烧进镜像的 BUILD_ID，没注入才退回代码里的 VERSION
+SHOW_VER = ("v" + BUILD_ID) if BUILD_ID and BUILD_ID != "dev" else ("v" + VERSION)
+SHOW_TIME = _pretty_time(BUILD_TIME)
+SHOW_COMMIT = BUILD_COMMIT if BUILD_COMMIT and BUILD_COMMIT != "unknown" else ""
+VER_TIP = "镜像 %s" % (BUILD_ID or VERSION)
+if SHOW_COMMIT:
+    VER_TIP += " · commit %s" % SHOW_COMMIT
+if SHOW_TIME:
+    VER_TIP += " · 构建于 %s" % SHOW_TIME
+
+for d in (OUT_DIR, TMP_DIR, JOBS_DIR):
+    os.makedirs(d, exist_ok=True)
+
+RECIPES = json.load(open(os.path.join(APP_DIR, "recipes.json"), encoding="utf-8"))
+ITEMS = {it["id"]: it for g in RECIPES["groups"] for it in g["items"]}
+GROUPS = {g["id"]: g for g in RECIPES["groups"]}
+CUSTOM_DEFAULTS = dict(RECIPES.get("defaults") or {})
+TEMPLATE_NAME = RECIPES.get("template") or os.path.basename(TEMPLATE)
+TEMPLATE = os.path.join(TEMPLATE_DIR, TEMPLATE_NAME)
+
+import re as _re
+
+IP_RE = _re.compile(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$")
+
+
+def clean_custom(raw):
+    """校验页面上那四项设置。返回 (值, 错误信息)。宁可拦住，也别把坏值写进固件。"""
+    raw = raw or {}
+    out = {
+        "lan_ip": str(raw.get("lan_ip") or CUSTOM_DEFAULTS.get("lan_ip") or "192.168.23.1").strip(),
+        "root_password": str(raw.get("root_password") or CUSTOM_DEFAULTS.get("root_password") or "admin"),
+        "wifi_ssid": str(raw.get("wifi_ssid") or "").strip(),
+        "wifi_key": str(raw.get("wifi_key") or CUSTOM_DEFAULTS.get("wifi_key") or "12345678"),
+        "brand": str(raw.get("brand") or CUSTOM_DEFAULTS.get("brand") or "OpenWrt").strip(),
+    }
+    m = IP_RE.match(out["lan_ip"])
+    if not m or any(not 0 <= int(x) <= 255 for x in m.groups()):
+        return None, "后台地址不是合法 IPv4：%s" % out["lan_ip"]
+    if out["lan_ip"].startswith("0."):
+        return None, "后台地址不能是 0.x.x.x"
+    if not 1 <= len(out["root_password"]) <= 64 or "'" in out["root_password"]:
+        return None, "后台密码 1–64 个字符，且不能含单引号"
+    if len(out["wifi_ssid"]) > 32 or "'" in out["wifi_ssid"]:
+        return None, "WiFi 名称最多 32 字节，且不能含单引号"
+    if out["wifi_key"] and (not 8 <= len(out["wifi_key"]) <= 63 or "'" in out["wifi_key"]):
+        return None, "WiFi 密码要 8–63 个字符，且不能含单引号"
+    if not _re.match(r"^[A-Za-z0-9][A-Za-z0-9_.\- ]{0,15}$", out["brand"]):
+        return None, "品牌名只允许字母/数字/下划线/点/减号/空格，1-16 个字符"
+    return out, None
+
+_lock = threading.Lock()
+_jobs = {}
+_queue = []
+_worker_started = False
+
+_avail_cache = {"mtime": None, "set": set()}
+
+
+def available_packages():
+    """读 ImageBuilder 本地包源索引，判断 recipe 里的包是否真的能装上。
+
+    没有这一步，页面会给出“点了却装不上”的假承诺。
+    """
+    idx = os.path.join(IB_DIR, "packages", "Packages")
+    try:
+        mt = os.path.getmtime(idx)
+    except OSError:
+        return set()
+    if _avail_cache["mtime"] == mt:
+        return _avail_cache["set"]
+    names = set()
+    with open(idx, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if line.startswith("Package:"):
+                names.add(line.split(":", 1)[1].strip())
+    _avail_cache["mtime"] = mt
+    _avail_cache["set"] = names
+    return names
+
+
+def missing_for(item_id):
+    have = available_packages()
+    if not have:
+        return None  # 包源还没挂上，不做判断
+    return [p for p in ITEMS[item_id]["packages"] if p not in have]
+
+
+def _now():
+    return datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
+_sha_cache = {}
+
+
+def sha256_of(path):
+    """算一次缓存住（按 mtime+size），别每次打开页面都把 47MB 模板读一遍。"""
+    st = os.stat(path)
+    key = (path, st.st_mtime, st.st_size)
+    if key not in _sha_cache:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for buf in iter(lambda: fh.read(1 << 20), b""):
+                h.update(buf)
+        _sha_cache[key] = h.hexdigest()
+    return _sha_cache[key]
+
+
+def static_files():
+    """页面上给用户直接下载的第三方工具（烧录工具等），放 /data/static 就行。"""
+    out = []
+    if not os.path.isdir(STATIC_DIR):
+        return out
+    for name in sorted(os.listdir(STATIC_DIR)):
+        fp = os.path.join(STATIC_DIR, name)
+        if not os.path.isfile(fp) or not name.lower().endswith((".exe", ".zip", ".7z", ".msi")):
+            continue
+        out.append({"name": name, "size": os.path.getsize(fp), "sha256": sha256_of(fp)})
+    return out
+
+
+def collect_packages(selected):
+    pkgs = list(RECIPES["base_packages"])
+    for gid, g in GROUPS.items():
+        picked = [i for i in selected if i in [x["id"] for x in g["items"]]]
+        if g.get("mode") == "single":
+            picked = picked[:1]
+        for iid in picked:
+            pkgs.extend(ITEMS[iid]["packages"])
+    seen, out = set(), []
+    for p in pkgs:
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    negative = ["-" + p for p in RECIPES["exclude_packages"]]
+    return out + negative
+
+
+def build_overlay(job):
+    """把页面上配的后台地址 / root 密码 / WiFi 写成"首启生效"的文件层。
+
+    路子跟 kwrt 一样：不写服务端逻辑，只往镜像里塞
+      /etc/uci-defaults/99-onecloud-defaults   首启跑一次，改完就删
+      /etc/init.d/wifiset + rc.d 软链          无线是 USB 网卡，插得晚也能补上
+    ImageBuilder 用 FILES= 把这一层原样拷进 rootfs。
+    """
+    c = job.get("custom") or {}
+    root = os.path.join(OUT_DIR, job["id"], "files")
+    if os.path.isdir(root):
+        shutil.rmtree(root)
+    ud = os.path.join(root, "etc", "uci-defaults")
+    os.makedirs(ud, exist_ok=True)
+
+    lines = ["#!/bin/sh",
+             "# 由玩客云构建站生成：%s" % job["id"],
+             "# 首次启动执行一次，跑完会被 OpenWrt 自动删除",
+             "uci -q set network.lan.ipaddr='%s/24'" % c["lan_ip"],
+             "uci -q commit network"]
+    pw = c.get("root_password")
+    if pw:
+        lines.append("(echo '%s'; sleep 1; echo '%s') | /bin/busybox passwd root "
+                     ">/dev/null 2>&1" % (pw, pw))
+    lines.append("exit 0")
+    path = os.path.join(ud, "99-onecloud-defaults")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    os.chmod(path, 0o755)
+
+    # 自动 AP（OCD-<MAC后6位>）+ USB 上网自动上游，一并写进文件层
+    from netstack import write_netstack
+    from brand import write_brand
+    from systemfix import write_systemfix
+    write_netstack(root, c.get("wifi_ssid") or "", c.get("wifi_key") or "")
+    write_brand(root, c.get("brand") or "KIXIJO")
+    write_systemfix(root)
+    print("[overlay] %s -> %s" % (c, root), flush=True)
+    return root
+
+
+ROOT_EXT4 = os.path.join(
+    IB_DIR, "build_dir/target-arm_cortex-a5+vfpv4_musl_eabi/linux-amlogic_meson8b/root.ext4")
+
+
+def __rootfs_fix(job):
+    """给 root.ext4 补 modules.dep / modules.alias（容器里没有 depmod）。"""
+    if not os.path.isfile(ROOT_EXT4):
+        print("[moduledep] 找不到 root.ext4，跳过", flush=True)
+        return
+    script = os.path.join(DATA_DIR, "moduledep.py")
+    if not os.path.isfile(script):
+        print("[moduledep] 脚本不在，跳过", flush=True)
+        return
+    mdir = os.path.join(IB_DIR, "build_dir/target-arm_cortex-a5+vfpv4_musl_eabi/linux-amlogic_meson8b")
+    kver = ""
+    for cand in ("6.18.67",):
+        kver = cand
+    print("[moduledep] %s %s" % (ROOT_EXT4, kver), flush=True)
+    subprocess.call([sys.executable, script, ROOT_EXT4, kver], cwd=DATA_DIR)
+    job["rootfs_override"] = ROOT_EXT4
+
+
+def _run_job(job):
+    job["status"] = "running"
+    job["detail"] = "编译中"
+    job["started"] = _now()
+    job["started_ts"] = int(time.time())
+    _save_job(job)
+    log_path = os.path.join(JOBS_DIR, job["id"] + ".log")
+    job["log"] = log_path
+    env = dict(os.environ)
+    env["TMPDIR"] = TMP_DIR
+    env["SOURCE_DATE_EPOCH"] = env.get("SOURCE_DATE_EPOCH") or "1735689600"
+    cmd = [
+        "make", "image",
+        "PROFILE=" + RECIPES["profile"],
+        "PACKAGES=" + " ".join(job["packages"]),
+    ]
+    overlay = build_overlay(job)
+    if overlay:
+        cmd.append("FILES=" + overlay)
+    t0 = time.time()
+    with open(log_path, "w", encoding="utf-8", errors="replace") as fh:
+        fh.write("$ cd %s && %s\n\n" % (IB_DIR, " ".join(cmd)))
+        fh.flush()
+        rc = subprocess.call(cmd, cwd=IB_DIR, env=env, stdout=fh,
+                             stderr=subprocess.STDOUT)
+    job["rc"] = rc
+    job["seconds"] = round(time.time() - t0, 1)
+    job["finished"] = _now()
+    job["finished_ts"] = int(time.time())
+    if rc != 0:
+        job["status"] = "failed"
+        job["detail"] = "编译失败"
+        _save_job(job)
+        return
+    __rootfs_fix(job)
+
+    src = os.path.join(IB_DIR, "bin/targets/amlogic/meson8b")
+    dest = os.path.join(OUT_DIR, job["id"])
+    os.makedirs(dest, exist_ok=True)
+    files = []
+    img = None
+    for name in sorted(os.listdir(src)):
+        if name.startswith("openwrt-") and (name.endswith(".img.gz") or name.endswith(".manifest")):
+            shutil.copy2(os.path.join(src, name), os.path.join(dest, name))
+            if name.endswith(".img.gz"):
+                img = os.path.join(dest, name)
+            else:
+                files.append({"name": name, "size": os.path.getsize(os.path.join(dest, name))})
+                # 在清单末尾记一行用的是哪套模板 + 哪几项定制，日后排障对得上（不写密码明文）
+                c = job.get("custom") or {}
+                with open(os.path.join(dest, name), "a", encoding="utf-8") as mfh:
+                    mfh.write("\ntemplate: %s\nlan_ip: %s\nwifi_ssid: %s\nroot_password: %s\n"
+                              % (job.get("template_name", "?"), c.get("lan_ip", "-"),
+                                 c.get("wifi_ssid") or "-",
+                                 "已设置(未记录)" if c.get("root_password") else "-"))
+
+    if img is None:
+        job["status"] = "failed"
+        job["error"] = "ImageBuilder 没出 img.gz"
+        _save_job(job)
+        return
+
+    job["stage"] = "打包烧录包"
+    job["detail"] = "打包烧录包"
+    _save_job(job)
+    cmd = [sys.executable, BURN_SCRIPT, "--img", img, "--outdir", dest,
+           "--template", job["template"]]
+    if job.get("rootfs_override"):
+        cmd += ["--rootfs", job["rootfs_override"]]
+    with open(log_path, "a", encoding="utf-8", errors="replace") as fh:
+        fh.write("\n$ %s\n" % " ".join(cmd))
+        fh.flush()
+        rc = subprocess.call(cmd, cwd=DATA_DIR, stdout=fh, stderr=subprocess.STDOUT)
+    if rc != 0:
+        job["status"] = "failed"
+        job["error"] = "烧录包打包/校验失败（裸盘镜像留在 out 里，但没生成可下载的烧录包）"
+        job["detail"] = "打包失败"
+        _save_job(job)
+        return
+    info = None
+    with open(log_path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if line.startswith("OK "):
+                info = json.loads(line[3:])
+    if not info:
+        job["status"] = "failed"
+        job["error"] = "打包脚本没报结果"
+        job["detail"] = "打包失败"
+        _save_job(job)
+        return
+    os.remove(img)  # 裸盘镜像用户用不上，别占 30MB
+    files.insert(0, {"name": info["file"], "size": info["size"], "sha256": info["sha256"]})
+    job["files"] = files
+    job["status"] = "done"
+    job["detail"] = "完成"
+    job["finished"] = _now()
+    job["finished_ts"] = int(time.time())
+    _save_job(job)
+
+
+def _worker():
+    while True:
+        job = None
+        with _lock:
+            if _queue:
+                job = _queue.pop(0)
+        if job is None:
+            time.sleep(0.5)
+            continue
+        try:
+            reclaim()           # 每次构建开始前回收旧包，失败目录整删
+            _run_job(job)
+        except Exception as exc:  # noqa: BLE001
+            job["status"] = "failed"
+            job["detail"] = "异常"
+            job["error"] = str(exc)
+            job["finished"] = _now()
+            job["finished_ts"] = int(time.time())
+            _save_job(job)
+
+
+def ensure_worker():
+    global _worker_started
+    with _lock:
+        if not _worker_started:
+            threading.Thread(target=_worker, daemon=True).start()
+            _worker_started = True
+
+
+PAGE = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>玩客云固件构建站</title>
+<style>
+:root{--fg:#1c1f23;--mut:#6b7280;--line:#e5e7eb;--acc:#1668dc;--bg:#fff}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.65 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;color:var(--fg);background:#f7f8fa}
+header{background:var(--bg);border-bottom:1px solid var(--line);padding:18px 24px}
+h1{margin:0;font-size:19px;font-weight:650;display:flex;gap:9px;align-items:baseline;flex-wrap:wrap}
+.ver{font:500 12px/1 ui-monospace,Consolas,monospace;color:#1668dc;background:#eff5ff;border:1px solid #c7dbfb;border-radius:99px;padding:4px 9px;cursor:help;letter-spacing:.2px}
+header p{margin:4px 0 0;color:var(--mut);font-size:13px}
+main{max-width:980px;margin:22px auto 60px;padding:0 20px}
+.card{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:18px 20px;margin-bottom:16px}
+.card h2{margin:0 0 4px;font-size:15px;font-weight:650;display:flex;gap:8px;align-items:center}
+.card h2 .tag{font-size:11px;font-weight:500;color:var(--mut);border:1px solid var(--line);border-radius:6px;padding:1px 6px}
+.hint{color:var(--mut);font-size:13px;margin:0 0 12px}
+.row{display:flex;gap:10px;padding:9px 10px;border:1px solid var(--line);border-radius:8px;margin-bottom:8px;cursor:pointer;align-items:flex-start}
+.row:hover{border-color:#c7d2fe;background:#fafbff}
+.row.dead{background:#fbfbfc;cursor:not-allowed;opacity:.72}
+.row .miss{color:#b45309;font-size:12px}
+.warn{border-color:#fcd34d;background:#fffbeb}
+.row input{margin:3px 0 0}
+.row .t{font-weight:550}
+.row .d{color:var(--mut);font-size:12.5px}
+.base{font-family:ui-monospace,Consolas,monospace;font-size:12.5px;color:#374151;background:#f3f4f6;border-radius:8px;padding:12px;word-break:break-all}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}
+.fld label{display:block;font-size:12.5px;color:var(--mut);margin-bottom:4px}
+.fld input{width:100%;padding:9px 10px;border:1px solid var(--line);border-radius:8px;font-size:14px;font-family:inherit}
+.fld input:focus{outline:none;border-color:var(--acc);box-shadow:0 0 0 3px rgba(22,104,220,.12)}
+.fld .e{color:#b91c1c;font-size:12px;margin-top:4px;display:none}
+button{background:var(--acc);color:#fff;border:0;border-radius:8px;padding:11px 20px;font-size:15px;cursor:pointer}
+button:disabled{background:#9ca3af;cursor:default}
+pre{background:#0f172a;color:#d1e0ff;padding:14px;border-radius:8px;overflow:auto;max-height:420px;font-size:12.5px;line-height:1.5}
+.mut{color:var(--mut);font-size:13px}
+a{color:var(--acc)}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#374151;background:#f3f4f6;border:1px solid var(--line);border-radius:6px;padding:3px 7px}
+.chip.miss{color:#b45309;border-color:#fcd34d;background:#fffbeb}
+.btn2{background:#fff;color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:10px 16px;font-size:14px;cursor:pointer}
+.btn2:hover{border-color:#c7d2fe;background:#fafbff}
+</style></head><body>
+<header><h1>玩客云固件构建站 <span class="ver" title="__VER_TIP__">__VER__</span></h1>
+__NAV__
+<p>只有一台设备：Thunder OneCloud / amlogic-meson8b。产物是 <b>*_burn.img.gz</b>，USB Burning Tool 直接导入就能烧，不用另外转换</p></header>
+<main>
+__TOOLS__
+<form id="f">
+__CUSTOM__
+__BASE_CARD__
+__GROUPS__
+<div class="card">
+  <h2>最终交给 ImageBuilder 的包</h2>
+  <p class="hint">勾选变化会实时反映到下面这行，你也可以肉眼确认没有混进不需要的东西。这一页的勾选和填写会自动记在浏览器里，下次打开还是这些。</p>
+  <div class="base" id="pk">—</div>
+  <p class="mut" id="tpl" style="margin-top:10px">烧录模板：—</p>
+  <p style="margin-top:16px"><button type="submit" id="go">开始构建</button>
+  <button type="button" class="btn2" id="rst" style="margin-left:8px">恢复默认</button>
+  <span class="mut" id="st" style="margin-left:12px"></span></p>
+</div>
+</form>
+<div class="card" id="jobcard" style="display:none">
+  <h2>构建 <span id="jid" class="tag"></span></h2>
+  <div id="jbody"></div>
+</div>
+</main>
+<script>
+const GROUPS = __GROUPS_JSON__;
+const BASE = __BASE_JSON__;
+const EXCL = __EXCL_JSON__;
+const ITEMS = {};
+GROUPS.forEach(g => g.items.forEach(i => ITEMS[i.id] = i));
+function selected(){
+  return [...document.querySelectorAll('input[name=item]:checked')].map(x=>x.value);
+}
+function pkgs(){
+  const set = new Set(BASE);
+  const sel = selected();
+  GROUPS.forEach(g=>{
+    const picked = g.items.filter(i=>sel.includes(i.id));
+    const use = g.mode === 'single' ? picked.slice(0,1) : picked;
+    use.forEach(i=>i.packages.forEach(p=>set.add(p)));
+  });
+  return [...set].concat(EXCL.map(p=>'-'+p));
+}
+function render(){
+  document.getElementById('pk').textContent = pkgs().join(' ');
+  const c = custom();
+  const bits = [`品牌 ${c.brand||'OpenWrt'}`, `后台 ${c.lan_ip}`];
+  if(c.wifi_ssid) bits.push(`WiFi ${c.wifi_ssid}`);
+  else bits.push('WiFi 自动命名');
+  document.getElementById('tpl').textContent =
+    `烧录模板：__TPL_NAME__（32MB 引导分区，内核不压缩）· ${bits.join('，')}`;
+}
+function custom(){
+  const g = id => (document.getElementById(id)||{}).value || '';
+  return {brand:g('brand').trim(), lan_ip:g('lan_ip').trim(), root_password:g('root_password'),
+          wifi_ssid:g('wifi_ssid').trim(), wifi_key:g('wifi_key')};
+}
+['brand','lan_ip','root_password','wifi_ssid','wifi_key'].forEach(id=>{
+  const el=document.getElementById(id);
+  if(el) el.addEventListener('input', render);
+});
+document.addEventListener('change', e=>{
+  if(e.target.name!=='item') return;
+  if(e.target.checked){
+    const g = GROUPS.find(g=>g.items.some(i=>i.id===e.target.value));
+    if(g && g.mode==='single'){
+      g.items.forEach(i=>{ if(i.id!==e.target.value){
+        const el=document.querySelector(`input[value="${i.id}"]`); if(el) el.checked=false; }});
+    }
+  }
+  render();
+});
+
+// ---- 记忆：勾选与填写都存在浏览器本地，下次打开还是这些 ----
+// 只存非敏感项；后台密码不落本地，永远是页面默认值（admin）。
+const LS = 'meson8b.form.v1';
+let saveT = null;
+function snapshot(){
+  const c = custom();
+  return {v:1, items:selected(),
+          custom:{brand:c.brand, lan_ip:c.lan_ip, wifi_ssid:c.wifi_ssid, wifi_key:c.wifi_key}};
+}
+function saveSoon(){
+  clearTimeout(saveT);
+  saveT = setTimeout(()=>{ try{ localStorage.setItem(LS, JSON.stringify(snapshot())); }catch(e){} }, 500);
+}
+function restoreForm(){
+  let s = null;
+  try{ s = JSON.parse(localStorage.getItem(LS) || 'null'); }catch(e){}
+  if(!s) return;
+  (s.items||[]).forEach(id=>{
+    const el = document.querySelector(`input[name=item][value="${id}"]`);
+    if(el && !el.disabled) el.checked = true;
+  });
+  const c = s.custom || {};
+  ['brand','lan_ip','wifi_ssid','wifi_key'].forEach(k=>{
+    if(c[k] === undefined) return;
+    const el = document.getElementById(k);
+    if(el) el.value = c[k];
+  });
+}
+document.addEventListener('input', saveSoon);
+document.addEventListener('change', saveSoon);
+document.getElementById('rst').addEventListener('click', ()=>{
+  try{ localStorage.removeItem(LS); }catch(e){}
+  location.reload();
+});
+restoreForm();
+render();
+let timer=null, jid=null;
+document.getElementById('f').addEventListener('submit', async ev=>{
+  ev.preventDefault();
+  const btn=document.getElementById('go'); btn.disabled=true;
+  document.getElementById('st').textContent='提交中…';
+  const r = await fetch('/api/build',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({items:selected(), custom:custom()})});
+  const j = await r.json();
+  if(!r.ok){ document.getElementById('st').textContent=j.error||'失败'; btn.disabled=false; return; }
+  jid=j.id; document.getElementById('jobcard').style.display='block';
+  document.getElementById('jid').textContent=jid;
+  document.getElementById('st').textContent='已排队，位置 '+j.queue_pos;
+  poll();
+});
+async function poll(){
+  const r = await fetch('/api/job/'+jid); const j = await r.json();
+  const el = document.getElementById('jbody');
+  if(j.status==='queued'){ el.innerHTML='<p class="mut">排队中…</p>'; }
+  else if(j.status==='running'){
+    el.innerHTML=`<p class="mut">编译中，已用 ${j.elapsed}s。首次装包约 2–4 分钟。</p><pre>${esc(j.tail||'')}</pre>`;
+  } else if(j.status==='done'){
+    const links = j.files.map(f=>`<p><a href="/out/${jid}/${f.name}">${f.name}</a> <span class="mut">${(f.size/1048576).toFixed(1)} MB</span>${f.sha256?`<br><span class="mut" style="font-family:ui-monospace,monospace;font-size:11.5px">sha256 ${f.sha256}</span>`:''}</p>`).join('');
+    el.innerHTML=`<p>✅ 完成，用时 ${j.seconds}s</p>${links}<p class="mut">刷机：拆机短接进 USB Burning Tool，选这个 <code>*_burn.img.gz</code> 烧 eMMC；刷之前先备份原机 eMMC。</p>`;
+    document.getElementById('st').textContent='完成'; document.getElementById('go').disabled=false; return;
+  } else {
+    el.innerHTML=`<p>❌ 失败（rc=${j.rc}）</p><pre>${esc(j.tail||'')}</pre>`;
+    document.getElementById('st').textContent='失败'; document.getElementById('go').disabled=false; return;
+  }
+  setTimeout(poll, 2500);
+}
+function esc(s){ return (s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+</script></body></html>"""
+
+
+def render_page(nav=""):
+    blocks = []
+    base_miss = [p for p in RECIPES["base_packages"]
+                 if available_packages() and p not in available_packages()]
+    notice = ""
+    if base_miss:
+        notice = ('<div class="card warn"><h2>本地包源缺底座包</h2>'
+                  '<p class="hint">这些包不在 ImageBuilder 的 packages 目录里，'
+                  '现在点构建必然失败：%s</p></div>' % html.escape(" ".join(base_miss)))
+    for g in RECIPES["groups"]:
+        rows = []
+        for it in g["items"]:
+            miss = missing_for(it["id"])
+            tpl_miss = bool(it.get("template")) and not os.path.isfile(
+                os.path.join(TEMPLATE_DIR, it["template"]))
+            dead = bool(miss) or tpl_miss
+            note = ""
+            if miss:
+                note = '<br><span class="miss">本地包源缺：%s</span>' % html.escape(" ".join(miss))
+            if tpl_miss:
+                note += ('<br><span class="miss">缺模板 %s（把对应烧录包放进 /data/template/）</span>'
+                         % html.escape(it["template"]))
+            rows.append(
+                '<label class="row%s"><input type="checkbox" name="item" value="%s"%s%s>'
+                '<span><span class="t">%s</span><br><span class="d">%s</span>%s</span></label>'
+                % (" dead" if dead else "", it["id"],
+                   " checked" if it.get("default") and not dead else "",
+                   " disabled" if dead else "",
+                   html.escape(it["name"]), html.escape(it["desc"]), note)
+            )
+        tag = '<span class="tag">单选</span>' if g.get("mode") == "single" else ""
+        hint = g.get("note") or ("只能选一个，避免两个组网服务抢路由" if g.get("mode") == "single" else "按需勾选，互不冲突")
+        blocks.append(
+            '<div class="card"><h2>%s %s</h2><p class="hint">%s</p>%s</div>'
+            % (html.escape(g["name"]), tag, html.escape(hint), "".join(rows))
+        )
+    tools = static_files()
+    if tools:
+        rows = []
+        for f in tools:
+            rows.append(
+                '<p style="margin:0 0 10px"><a href="/files/%s"><b>%s</b></a> '
+                '<span class="mut">%.1f MB</span><br>'
+                '<span class="mut" style="font-family:ui-monospace,monospace;font-size:11.5px">'
+                'sha256 %s</span></p>'
+                % (html.escape(f["name"]), html.escape(f["name"]),
+                   f["size"] / 1048576, f["sha256"])
+            )
+        tools_html = (
+            '<div class="card"><h2>先装刷机工具 <span class="tag">Windows</span></h2>'
+            '<p class="hint">Amlogic 官方 USB Burning Tool，我们只做内网镜像转发，不改它。'
+            '安装时它会装驱动（WorldCup Device），杀毒软件可能报风险，属正常现象。'
+            '下完先对一下上面的 sha256 再双击。</p>%s</div>' % "".join(rows)
+        )
+    else:
+        tools_html = ""
+    d = CUSTOM_DEFAULTS
+    custom_html = (
+        '<div class="card"><h2>后台与网络 <span class="tag">写进固件，首启生效</span></h2>'
+        '<p class="hint">这几项在第一次开机时应用一次（改的是 uci 配置，之后你在 LuCI 里怎么改都行，'
+        '升级固件也不会被顶回去）。WiFi 那两项现在都有默认值——玩客云本体没有无线，'
+        '插上 USB 网卡才会自动开 AP，所以默认值平时不生效，插卡即用。</p>'
+        '<div class="grid">'
+        '<div class="fld"><label>品牌名（留空=OpenWrt）</label>'
+        '<input id="brand" name="brand" value="%s" placeholder="OpenWrt"></div>'
+        '<div class="fld"><label>后台地址（LAN IP）</label>'
+        '<input id="lan_ip" name="lan_ip" value="%s" placeholder="192.168.23.1" inputmode="decimal"></div>'
+        '<div class="fld"><label>后台密码（root）</label>'
+        '<input id="root_password" name="root_password" value="%s" placeholder="admin"></div>'
+        '<div class="fld"><label>WiFi 名称（留空=自动）</label>'
+        '<input id="wifi_ssid" name="wifi_ssid" value="%s" placeholder="留空=OpenWrt-XXXXXX">'
+        '<div class="e"></div></div>'
+        '<div class="fld"><label>WiFi 密码（≥8 位）</label>'
+        '<input id="wifi_key" name="wifi_key" value="%s" placeholder="12345678">'
+        '<div class="e"></div></div>'
+        '</div>'
+        '<p class="hint" style="margin:10px 0 0">WiFi 名称留空时按网卡自己算：'
+        '<b>OpenWrt-&lt;网卡MAC后6位&gt;-2.4G</b> / <b>-5G</b>，一眼能看出连哪个频段。'
+        '默认密码 <code>12345678</code> 是公开的，连上后请到无线设置里改掉。</p>'
+        '</div>'
+        % (html.escape(str(d.get("brand") or "OpenWrt")),
+           html.escape(str(d.get("lan_ip") or "192.168.23.1")),
+           html.escape(str(d.get("root_password") or "admin")),
+           html.escape(str(d.get("wifi_ssid") or "")),
+           html.escape(str(d.get("wifi_key") or "12345678")))
+    )
+    groups_json = json.dumps([
+        {"id": g["id"], "name": g["name"], "mode": g.get("mode", "multi"),
+         "items": g["items"]} for g in RECIPES["groups"]
+    ], ensure_ascii=False)
+    packages_json = json.dumps(RECIPES["base_packages"], ensure_ascii=False)
+    excl_json = json.dumps(RECIPES["exclude_packages"], ensure_ascii=False)
+    base_html = render_base_card()
+    return (PAGE.replace("__TOOLS__", tools_html)
+                .replace("__NAV__", nav)
+                .replace("__VER_TIP__", html.escape(VER_TIP))
+                .replace("__VER__", html.escape(SHOW_VER))
+                .replace("__CUSTOM__", custom_html)
+                .replace("__BASE_CARD__", base_html)
+                .replace("__TPL_NAME__", html.escape(TEMPLATE_NAME))
+                .replace("__GROUPS__", notice + "".join(blocks))
+                .replace("__GROUPS_JSON__", groups_json)
+                .replace("__BASE_JSON__", packages_json)
+                .replace("__EXCL_JSON__", excl_json))
+
+
+def render_base_card():
+    """底座：不装就没法用、每台都要有的一层。只展示，不可勾选。"""
+    pkgs = RECIPES["base_packages"]
+    note = RECIPES.get("base_note") or ""
+    wifi_note = RECIPES.get("wifi_note") or ""
+    rows = []
+    for p in pkgs:
+        miss = bool(available_packages()) and p not in available_packages()
+        rows.append('<span class="chip%s">%s</span>'
+                    % (" miss" if miss else "", html.escape(p)))
+    return ('<div class="card"><h2>底座（不可选）<span class="tag">%d 个包</span></h2>'
+            '<p class="hint">%s</p>'
+            '<div class="chips">%s</div>'
+            '<p class="hint" style="margin:12px 0 0">%s</p></div>'
+            % (len(pkgs), html.escape(note), "".join(rows), html.escape(wifi_note)))
+
+
+_FLASH = {}
+KEEP_PKGS = 3
+DISK_MIN_GB = 4.0
+DISK_SOFT_GB = 8.0
+
+
+def public_job(job):
+    """对外/页面可见的字段。绝不带 root 密码。"""
+    out = {k: v for k, v in job.items() if k not in ("log", "custom", "template", "t0")}
+    out["has_password"] = bool((job.get("custom") or {}).get("root_password"))
+    return out
+
+
+def v1_job(job):
+    """v1 契约：顶层只有四个状态词，中文阶段放 detail。"""
+    files = []
+    for f in (job.get("files") or []):
+        files.append({"name": f.get("name"), "size": f.get("size"),
+                      "sha256": f.get("sha256"),
+                      "url": "/v1/builds/%s/files/%s" % (job.get("id"), f.get("name"))})
+    return {"id": job.get("id"), "state": job.get("status"),
+            "detail": job.get("stage") or job.get("error") or "",
+            "created_at": job.get("created"),
+            "ref": job.get("ref") or "",
+            "files": files,
+            "error": job.get("error") or "",
+            "reclaimed": bool(job.get("reclaimed"))}
+
+
+def _save_job(job):
+    """落盘一份 job 状态（不含 root 密码）。重启后外部系统还能查到老 id。"""
+    try:
+        j = {k: v for k, v in job.items() if k != "log"}
+        c = dict(job.get("custom") or {})
+        if c.get("root_password"):
+            c["root_password"] = ""
+            j["has_password"] = True
+        j["custom"] = c
+        path = os.path.join(JOBS_DIR, job["id"] + ".json")
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(j, fh, ensure_ascii=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except Exception as exc:  # noqa: BLE001
+        print("[job] 落盘失败 %s: %r" % (job.get("id"), exc), flush=True)
+
+
+def _load_jobs():
+    """启动时把历史 job 读回来。上次没跑完的一律标失败——别假装它还在跑。"""
+    n = 0
+    try:
+        names = os.listdir(JOBS_DIR)
+    except OSError:
+        return 0
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(JOBS_DIR, name)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                job = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        jid = job.get("id") or name[:-5]
+        job["id"] = jid
+        job["log"] = os.path.join(JOBS_DIR, jid + ".log")
+        job["t0"] = time.time()
+        if job.get("status") in ("queued", "running"):
+            job["status"] = "failed"
+            job["error"] = "容器重启，这个构建中断了，请重新提交"
+            _save_job(job)
+        _jobs[jid] = job
+        n += 1
+    return n
+
+
+def disk_free_gb():
+    return shutil.disk_usage(DATA_DIR).free / 1e9
+
+
+def reclaim(keep=None):
+    """回收旧包：留最近 keep 个成功包 + 所有被标记保留的。失败的目录整删。
+
+    在每次构建开始前跑，只在包体上动手（img.gz），日志和 manifest 留着。
+    """
+    keep = KEEP_PKGS if keep is None else keep
+    now_t = time.time()
+    done = [j for j in _jobs.values() if j.get("status") == "done"]
+    done.sort(key=lambda j: j.get("finished_ts") or j.get("created_ts") or 0, reverse=True)
+    kept = 0
+    for j in done:
+        pinned = bool(j.get("pinned")) or (j.get("pin_until") or 0) > now_t
+        if pinned or kept < keep:
+            kept += 1
+            continue
+        d = os.path.join(OUT_DIR, j["id"])
+        if not os.path.isdir(d):
+            continue
+        hit = False
+        for name in os.listdir(d):
+            if name.endswith(".img.gz"):
+                try:
+                    os.remove(os.path.join(d, name))
+                    hit = True
+                except OSError:
+                    pass
+        if hit:
+            j["reclaimed"] = _now()
+            _save_job(j)
+            print("[reclaim] 回收 %s 的包体（成功包只留最近 %d 个）" % (j["id"], keep), flush=True)
+    for j in list(_jobs.values()):
+        if j.get("status") == "failed" and not j.get("pinned"):
+            shutil.rmtree(os.path.join(OUT_DIR, j["id"]), ignore_errors=True)
+
+
+def keys_ctx():
+    jobs = sorted(_jobs.values(), key=lambda j: j.get("created_ts") or 0, reverse=True)
+    return {"keys": authn.list_keys(), "jobs": jobs, "audit": authn.audit_tail(6)}
+
+
+def build_meta():
+    items = []
+    for g in RECIPES["groups"]:
+        for it in g["items"]:
+            items.append({"id": it["id"], "name": it["name"], "desc": it.get("desc", ""),
+                          "group": g["id"], "single": g.get("mode") == "single",
+                          "default": bool(it.get("default")),
+                          "packages": it["packages"]})
+    return {"profile": RECIPES["profile"], "template": TEMPLATE_NAME,
+            "defaults": {k: v for k, v in CUSTOM_DEFAULTS.items() if k != "root_password"},
+            "custom_fields": ["brand", "lan_ip", "root_password", "wifi_ssid", "wifi_key"],
+            "groups": [{"id": g["id"], "name": g["name"], "mode": g.get("mode", "multi")}
+                       for g in RECIPES["groups"]],
+            "items": items, "base_packages": RECIPES["base_packages"],
+            "exclude_packages": RECIPES["exclude_packages"]}
+
+
+def diag_data():
+    """诊断要回答「为什么不能构建」，不是把原始材料堆出去。"""
+    checks = {}
+
+    def add(name, state, msg):
+        checks[name] = {"state": state, "message": msg}
+
+    ib = os.path.isfile(os.path.join(IB_DIR, "Makefile"))
+    add("imagebuilder", "ok" if ib else "down",
+        "ImageBuilder 在" if ib else "ImageBuilder 没挂进来：%s 缺 Makefile" % IB_DIR)
+    feed_pk = os.path.join(IB_DIR, "packages", "Packages")
+    try:
+        with open(feed_pk, encoding="utf-8", errors="replace") as fh:
+            n = sum(1 for ln in fh if ln.startswith("Package: "))
+        add("feed", "ok" if n else "degraded",
+            "本地包源 %d 个包" % n if n else "本地包源索引是空的")
+    except OSError:
+        add("feed", "unknown", "读不到包源索引（不是 0 个包，是查不到）")
+    tpl = os.path.isfile(TEMPLATE)
+    add("template", "ok" if tpl else "down",
+        "烧录模板在" if tpl else "缺烧录模板 %s" % TEMPLATE)
+    add("worker", "ok" if _worker_started else "down",
+        "构建线程在跑" if _worker_started else "构建线程没起来")
+    free = disk_free_gb()
+    add("disk", "ok" if free >= DISK_SOFT_GB else ("degraded" if free >= DISK_MIN_GB else "down"),
+        "剩余 %.1fG（低于 %.0fG 自动回收，低于 %.0fG 拒绝入队）" % (free, DISK_SOFT_GB, DISK_MIN_GB))
+    add("queue", "ok", "队列里 %d 个任务" % len(_queue))
+    done = [j for j in _jobs.values() if j.get("status") == "done"]
+    done.sort(key=lambda j: j.get("finished_ts") or 0, reverse=True)
+    if done:
+        add("last_build", "ok", "最近成功：%s（%s）" % (done[0]["id"], done[0].get("finished") or "?"))
+    else:
+        add("last_build", "unknown", "还没有成功构建过")
+    verdict = "ok"
+    if any(c["state"] == "down" for c in checks.values()):
+        verdict = "down"
+    elif any(c["state"] in ("degraded", "unknown") for c in checks.values()):
+        verdict = "degraded"
+    return {"verdict": verdict, "checks": checks, "version": VERSION}
+
+
+def prepare_build(payload, origin="page", key_id=None):
+    """页面和 /v1 共用的一套校验。返回 (job, (http_code, error_code, message))。"""
+    items = payload.get("items") or []
+    if not isinstance(items, list):
+        return None, (400, "bad_request", "items 要是数组")
+    if not items:
+        items = [i["id"] for i in ITEMS.values() if i.get("default")]
+    unknown = [i for i in items if i not in ITEMS]
+    if unknown:
+        return None, (400, "bad_request", "不认识的项：%s（先 GET /v1/meta 看能勾什么）" % ", ".join(map(str, unknown[:5])))
+    gaps = {}
+    for i in items:
+        m = missing_for(i)
+        if m:
+            gaps[i] = m
+    if gaps:
+        detail = "；".join("%s 缺 %s" % (k, " ".join(v)) for k, v in gaps.items())
+        return None, (400, "bad_request", "本地包源缺包，编出来会失败：" + detail)
+    custom, err = clean_custom(payload.get("custom"))
+    if err:
+        return None, (400, "bad_request", err)
+    if not os.path.isfile(os.path.join(IB_DIR, "Makefile")):
+        return None, (503, "builder_unavailable", "ImageBuilder 没挂进来：%s 缺 Makefile" % IB_DIR)
+    if not os.path.isfile(TEMPLATE):
+        return None, (503, "template_missing", "缺烧录模板：把玩客云烧录包放到 %s" % TEMPLATE)
+
+    free = disk_free_gb()
+    if free < DISK_MIN_GB:
+        reclaim(keep=1)
+        free = disk_free_gb()
+        if free < DISK_MIN_GB:
+            return None, (503, "disk_low", "磁盘只剩 %.1fG，低于 %.0fG，不再接新构建" % (free, DISK_MIN_GB))
+    elif free < DISK_SOFT_GB:
+        reclaim(keep=1)
+
+    jid = uuid.uuid4().hex[:10]
+    now_ts = int(time.time())
+    job = {"id": jid, "status": "queued", "detail": "排队中",
+           "created": _now(), "created_ts": now_ts,
+           "items": items, "packages": collect_packages(items),
+           "custom": custom, "template": TEMPLATE, "template_name": TEMPLATE_NAME,
+           "t0": time.time(), "files": [], "origin": origin, "key_id": key_id or "",
+           "pin_until": (now_ts + 7 * 86400) if origin == "api" else 0}
+    return job, None
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "meson8b-builder/" + VERSION
+
+    def _nav(self, active=""):
+        return webui.nav_html(active)
+
+    # ------------------------------------------------------------ 基础设施
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code, body, ctype="application/json; charset=utf-8", extra=None):
+        data = body if isinstance(body, bytes) else body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+        return True
+
+    def _json(self, code, obj, extra=None):
+        return self._send(code, json.dumps(obj, ensure_ascii=False), extra=extra)
+
+    def _ok(self, data, code=200):
+        return self._json(code, {"ok": True, "data": data})
+
+    def _errv1(self, http, code, msg):
+        return self._json(http, {"ok": False, "error": {"code": code, "message": msg}})
+
+    def _redirect(self, to):
+        return self._send(303, "", "text/plain; charset=utf-8", {"Location": to})
+
+    def _html(self, code, body, ctype="text/html; charset=utf-8", extra=None):
+        return self._send(code, body, ctype, extra)
+
+    def _ip(self):
+        """来源地址：默认只认直连，只有显式配了信任层数才采信转发头。"""
+        peer = self.client_address[0]
+        trust = int(os.environ.get("TRUST_PROXY_HOPS") or 0)
+        if trust > 0:
+            xff = (self.headers.get("X-Forwarded-For") or "").split(",")
+            xff = [x.strip() for x in xff if x.strip()]
+            if xff:
+                return xff[-min(trust, len(xff))]
+        return peer
+
+    def _cookie(self, name):
+        raw = self.headers.get("Cookie") or ""
+        for part in raw.split(";"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                if k.strip() == name:
+                    return v.strip()
+        return None
+
+    def _session(self):
+        return self._cookie("mbx_sess")
+
+    def _form(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n).decode("utf-8", "replace") if n else ""
+        return {k: v[0] for k, v in parse_qs(raw).items()}
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n) if n else b"{}"
+        return json.loads(raw or b"{}")
+
+    def _csrf_ok(self):
+        """同源校验：Origin/Referer 的 host 必须与本站一致；都没有则要求自定义头。"""
+        host = (self.headers.get("Host") or "").split(":")[0]
+        for hdr in ("Origin", "Referer"):
+            val = self.headers.get(hdr)
+            if val:
+                try:
+                    return urlparse(val).hostname == host
+                except ValueError:
+                    return False
+        return (self.headers.get("X-Requested-With") or "") != ""
+
+    def _authed_page(self):
+        """页面鉴权：没设过密码先去设置，没登录去登录。返回 True 表示可以继续。"""
+        if authn.setup_needed():
+            self._redirect("/setup")
+            return False
+        if not authn.session_ok(self._session()):
+            self._redirect("/login")
+            return False
+        return True
+
+    # ------------------------------------------------------------ GET
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        try:
+            if path == "/healthz":
+                return self._healthz()
+            if path.startswith("/v1/"):
+                return self._v1_get(path)
+            if path in ("/setup", "/login", "/recover"):
+                return self._auth_page(path)
+            if path == "/":
+                if not self._authed_page():
+                    return
+                return self._html(200, render_page(self._nav()))
+            if path == "/admin/keys":
+                if not self._authed_page():
+                    return
+                return self._html(200, render_keys_page(self._nav(), self._flash_take()))
+            if path == "/admin/password":
+                if not self._authed_page():
+                    return
+                return self._html(200, render_password_page(self._nav(), self._flash_take()))
+            if path == "/api-doc":
+                if not self._authed_page():
+                    return
+                return self._html(200, render_api_doc(self._nav()))
+            if path == "/api/jobs":
+                if not self._authed_page():
+                    return
+                with _lock:
+                    data = [public_job(j) for j in _jobs.values()]
+                data.sort(key=lambda j: j.get("created_ts") or 0, reverse=True)
+                return self._json(200, data)
+            if path.startswith("/api/job/"):
+                if not self._authed_page():
+                    return
+                jid = path.rsplit("/", 1)[-1]
+                job = _jobs.get(jid)
+                if not job:
+                    return self._json(404, {"error": "no such job"})
+                out = public_job(job)
+                if job.get("status") == "running":
+                    out["elapsed"] = round(time.time() - job["t0"], 1)
+                if job.get("log") and os.path.isfile(job["log"]):
+                    with open(job["log"], "rb") as fh:
+                        fh.seek(0, os.SEEK_END)
+                        fh.seek(max(0, fh.tell() - 4000))
+                        out["tail"] = fh.read().decode("utf-8", "replace")
+                return self._json(200, out)
+            if path.startswith("/files/"):
+                if not self._authed_page():
+                    return
+                name = path[len("/files/"):]
+                if "/" in name or name.startswith(".") or ".." in name:
+                    return self._json(400, {"error": "bad name"})
+                fp = os.path.join(STATIC_DIR, name)
+                if not os.path.isfile(fp):
+                    return self._json(404, {"error": "gone"})
+                return self._send_file(fp, name)
+            if path.startswith("/out/"):
+                if not self._authed_page():
+                    return
+                parts = path.split("/")
+                if len(parts) != 4:
+                    return self._json(404, {"error": "bad path"})
+                _, _, jid, name = parts
+                if "/" in name or ".." in name or "/" in jid:
+                    return self._json(400, {"error": "bad name"})
+                fp = os.path.join(OUT_DIR, jid, name)
+                if not os.path.isfile(fp):
+                    return self._json(404, {"error": "gone"})
+                return self._send_file(fp, name)
+            return self._json(404, {"error": "not found"})
+        except Exception as exc:  # noqa: BLE001
+            print("[http] GET %s -> %r" % (path, exc), flush=True)
+            return self._json(500, {"error": "internal: %s" % exc})
+
+    def _healthz(self):
+        ib_ok = os.path.isfile(os.path.join(IB_DIR, "Makefile"))
+        _pk = os.path.join(IB_DIR, "packages", "Packages")
+        try:
+            with open(_pk, encoding="utf-8", errors="replace") as _fh:
+                feed_n = sum(1 for _l in _fh if _l.startswith("Package: "))
+            feed_state = "ok" if feed_n else "empty"
+        except OSError:
+            feed_n = None
+            feed_state = "unknown"   # 读不到不等于没有，别撒谎成 0
+        st = shutil.disk_usage(DATA_DIR)
+        return self._json(200, {
+            "status": "ok" if ib_ok else "degraded",
+            "version": VERSION, "build_id": BUILD_ID,
+            "build_commit": BUILD_COMMIT, "build_time": BUILD_TIME,
+            "imagebuilder": ib_ok,
+            "feed_packages": feed_n, "feed_state": feed_state,
+            "burn_ready": os.path.isfile(TEMPLATE) and os.path.isfile(BURN_SCRIPT),
+            "disk_free_gb": round(st.free / 1e9, 1),
+            "queue": len(_queue),
+            "setup_needed": authn.setup_needed(),
+        })
+
+    # ------------------------------------------------------------ 文件下载（支持 Range）
+
+    def _send_file(self, fp, name):
+        size = os.path.getsize(fp)
+        start, end, code = 0, size - 1, 200
+        rng = self.headers.get("Range") or ""
+        if rng.startswith("bytes="):
+            try:
+                a, b = rng[6:].split("-", 1)
+                if a:
+                    start = int(a)
+                if b:
+                    end = int(b)
+                if start < 0 or start >= size or end < start:
+                    return self._send(416, "", "text/plain",
+                                      {"Content-Range": "bytes */%d" % size})
+                end = min(end, size - 1)
+                code = 206
+            except ValueError:
+                start, end, code = 0, size - 1, 200
+        length = end - start + 1
+        self.send_response(code)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(length))
+        self.send_header("Content-Disposition", 'attachment; filename="%s"' % name)
+        self.send_header("Accept-Ranges", "bytes")
+        if code == 206:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+        self.end_headers()
+        with open(fp, "rb") as fh:
+            fh.seek(start)
+            left = length
+            while left > 0:
+                buf = fh.read(min(262144, left))
+                if not buf:
+                    break
+                self.wfile.write(buf)
+                left -= len(buf)
+
+    # ------------------------------------------------------------ 登录 / 设置 / 恢复
+
+    def _auth_page(self, path):
+        if path == "/setup":
+            if not authn.setup_needed():
+                return self._redirect("/login")
+            return self._html(200, render_setup_page("", self._flash_take()))
+        if authn.setup_needed():
+            return self._redirect("/setup")
+        if path == "/login":
+            return self._html(200, render_login_page("", self._flash_take()))
+        ok, why = authn.recovery_state()
+        return self._html(200, render_recover_page(why, ok, self._flash_take()))
+
+    def _flash(self, msg, kind="ok"):
+        """一次性提示：放进内存表，取走即删。避免刷新页面重复提交。"""
+        fid = uuid.uuid4().hex[:12]
+        _FLASH[fid] = (msg, kind, time.time())
+        for k, v in list(_FLASH.items()):
+            if time.time() - v[2] > 600:
+                _FLASH.pop(k, None)
+        return fid
+
+    def _flash_take(self):
+        fid = (parse_qs(urlparse(self.path).query).get("m") or [""])[0]
+        if fid and fid in _FLASH:
+            return _FLASH.pop(fid)
+        return None
+
+    # ------------------------------------------------------------ POST
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        try:
+            if path.startswith("/v1/"):
+                return self._v1_post(path)
+            if path == "/setup":
+                return self._post_setup()
+            if path == "/login":
+                return self._post_login()
+            if path == "/logout":
+                return self._post_logout()
+            if path == "/recover":
+                return self._post_recover()
+            if path == "/admin/password":
+                return self._post_password()
+            if path == "/admin/keys":
+                return self._post_keys()
+            if path == "/admin/job":
+                return self._post_job_admin()
+            if path == "/api/build":
+                return self._post_build_page()
+            return self._json(404, {"error": "not found"})
+        except Exception as exc:  # noqa: BLE001
+            print("[http] POST %s -> %r" % (path, exc), flush=True)
+            return self._json(500, {"error": "internal: %s" % exc})
+
+    def _bad_pw(self, pw):
+        if not pw or len(pw) < 8:
+            return "密码至少 8 位"
+        if len(pw) > 200:
+            return "密码太长了"
+        return None
+
+    def _post_setup(self):
+        f = self._form()
+        pw, pw2 = f.get("pw") or "", f.get("pw2") or ""
+        err = self._bad_pw(pw) or ("两次输入不一致" if pw != pw2 else None)
+        if err:
+            return self._html(400, render_setup_page(err, None))
+        token, err = authn.create_admin(pw)
+        if err:
+            return self._html(409, render_login_page("管理员密码已经设置过了，请直接登录。", None))
+        authn.audit("human", "admin", self._ip(), "admin.setup")
+        return self._html(303, "", "text/plain", {
+            "Location": "/", "Set-Cookie": "mbx_sess=%s; Path=/; HttpOnly; SameSite=Lax" % token})
+
+    def _post_login(self):
+        ip = self._ip()
+        left = authn.blocked(ip)
+        if left:
+            authn.audit("human", "?", ip, "admin.login", "rate_limited", "locked %ds" % left)
+            return self._html(429, render_login_page("尝试次数过多，请 %d 秒后再试。" % left, None))
+        f = self._form()
+        token, err = authn.login(f.get("pw") or "")
+        if err:
+            n = authn.fail(ip)
+            authn.audit("human", "?", ip, "admin.login", "bad_password", "第 %d 次" % n)
+            msg = "密码不对。"
+            l2 = authn.blocked(ip)
+            if l2:
+                msg += "连续出错，已锁定 %d 秒。" % l2
+            return self._html(401, render_login_page(msg, None))
+        authn.clear(ip)
+        authn.audit("human", "admin", ip, "admin.login")
+        return self._html(303, "", "text/plain", {
+            "Location": "/", "Set-Cookie": "mbx_sess=%s; Path=/; HttpOnly; SameSite=Lax" % token})
+
+    def _post_logout(self):
+        if not self._csrf_ok():
+            return self._json(403, {"error": "csrf"})
+        tok = self._session()
+        if tok:
+            authn.logout(tok)
+        authn.audit("human", "admin", self._ip(), "admin.logout")
+        return self._html(303, "", "text/plain", {
+            "Location": "/login", "Set-Cookie": "mbx_sess=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"})
+
+    def _post_recover(self):
+        ip = self._ip()
+        left = authn.blocked(ip)
+        if left:
+            return self._html(429, render_recover_page("尝试次数过多，请稍后再试。", False, None))
+        f = self._form()
+        pw, pw2 = f.get("pw") or "", f.get("pw2") or ""
+        err = self._bad_pw(pw) or ("两次输入不一致" if pw != pw2 else None)
+        if not err:
+            err = authn.reset_password_via_recovery(f.get("code") or "", pw)
+        if err:
+            n = authn.fail(ip)
+            authn.audit("recovery", "-", ip, "admin.recover", "failed", "第 %d 次" % n)
+            ok, why = authn.recovery_state()
+            return self._html(400, render_recover_page(err + " " + why, ok, None))
+        authn.clear(ip)
+        authn.audit("recovery", "-", ip, "admin.recover")
+        return self._html(303, "", "text/plain", {"Location": "/login?m=" + self._flash("密码已重设，请用新密码登录。")})
+
+    def _post_password(self):
+        if not self._authed_page():
+            return
+        if not self._csrf_ok():
+            return self._json(403, {"error": "csrf"})
+        f = self._form()
+        new, new2 = f.get("new") or "", f.get("new2") or ""
+        err = self._bad_pw(new) or ("两次输入不一致" if new != new2 else None)
+        if not err:
+            err = authn.change_password(f.get("old") or "", new, self._session())
+        if err:
+            authn.audit("human", "admin", self._ip(), "admin.password", "failed", err)
+            return self._html(400, render_password_page(self._nav(), (err, "bad")))
+        authn.audit("human", "admin", self._ip(), "admin.password")
+        return self._html(303, "", "text/plain",
+                          {"Location": "/admin/password?m=" + self._flash("密码已改，其他设备的登录已全部失效。")})
+
+    def _post_keys(self):
+        if not self._authed_page():
+            return
+        if not self._csrf_ok():
+            return self._json(403, {"error": "csrf"})
+        f = self._form()
+        action = f.get("action") or ""
+        ip = self._ip()
+        if action == "create":
+            name = (f.get("name") or "").strip()[:40] or "未命名"
+            scopes = [s for s in ("read", "build", "download", "diag") if f.get("scope_" + s)]
+            if not scopes:
+                return self._html(400, render_keys_page(self._nav(), ("至少要勾一个范围", "bad")))
+            try:
+                days = int(f.get("days") or 90)
+                per_hour = int(f.get("per_hour") or 4)
+            except ValueError:
+                return self._html(400, render_keys_page(self._nav(), ("有效期和上限要填整数", "bad")))
+            days = max(1, min(days, 180))
+            per_hour = max(1, min(per_hour, 50))
+            plain, meta = authn.create_key(name, scopes, days, per_hour)
+            authn.audit("human", "admin", ip, "key.create", "ok", "%s %s" % (meta["id"], ",".join(scopes)))
+            html_msg = (
+                '<div class="card warn"><h2>新 Key 只显示这一次</h2>'
+                '<p class="hint">关掉这个页面就再也看不到了，丢了只能重新签发。</p>'
+                '<div class="base" id="newkey">%s</div>'
+                '<p style="margin-top:10px"><button class="btn2" onclick="navigator.clipboard.writeText('
+                "document.getElementById('newkey').textContent)\">复制</button></p>"
+                '<p class="hint">名称 %s · 范围 %s · 有效期至 %s</p></div>'
+                % (html.escape(plain), html.escape(name), html.escape(", ".join(scopes)),
+                   authn.ts_str(meta["expires_at"])))
+            return self._html(200, render_keys_page(self._nav(), None, extra_html=html_msg))
+        if action in ("revoke", "delete", "extend"):
+            kid = f.get("id") or ""
+            if action == "revoke":
+                ok = authn.revoke_key(kid)
+                note = "作废" if ok else "没这个 Key 或已作废"
+            elif action == "delete":
+                ok = authn.delete_key(kid)
+                note = "已删除" if ok else "只有已作废的 Key 才能删除"
+            else:
+                exp, err = authn.extend_key(kid)
+                ok = bool(exp)
+                note = ("延期到 " + authn.ts_str(exp)) if ok else err
+            authn.audit("human", "admin", ip, "key." + action, "ok" if ok else "rejected", kid + " " + note)
+            return self._html(303, "", "text/plain",
+                              {"Location": "/admin/keys?m=" + self._flash(note, "ok" if ok else "bad")})
+        return self._json(400, {"error": "unknown action"})
+
+    def _post_job_admin(self):
+        if not self._authed_page():
+            return
+        if not self._csrf_ok():
+            return self._json(403, {"error": "csrf"})
+        f = self._form()
+        job = _jobs.get(f.get("id") or "")
+        if not job:
+            return self._html(404, render_keys_page(self._nav(), ("没有这个构建", "bad")))
+        job["pinned"] = (f.get("action") == "pin")
+        _save_job(job)
+        authn.audit("human", "admin", self._ip(), "job.pin" if job["pinned"] else "job.unpin",
+                    "ok", job["id"])
+        return self._html(303, "", "text/plain",
+                          {"Location": "/admin/keys?m=" + self._flash("已标记保留" if job["pinned"] else "已取消保留")})
+
+    def _post_build_page(self):
+        if not self._authed_page():
+            return
+        if not self._csrf_ok():
+            return self._json(403, {"error": "csrf"})
+        job, err = prepare_build(self._body(), origin="page")
+        if err:
+            http, code, msg = err
+            return self._json(http, {"error": msg})
+        with _lock:
+            _jobs[job["id"]] = job
+            _queue.append(job)
+            pos = len(_queue)
+        _save_job(job)
+        authn.audit("human", "admin", self._ip(), "build.create", "ok", job["id"])
+        return self._json(200, {"id": job["id"], "queue_pos": pos})
+
+    # ------------------------------------------------------------ /v1 外部接口
+
+    def _v1_auth(self, scope=None):
+        auth = self.headers.get("Authorization") or ""
+        token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        if not token:
+            token = (parse_qs(urlparse(self.path).query).get("key") or [""])[0]
+        k, err = authn.check_key(token)
+        if err == "invalid_key":
+            return None, self._errv1(401, "invalid_key", "凭据无效或已作废")
+        if err == "expired_key":
+            authn.audit("key", "-", self._ip(), "v1.auth", "expired_key")
+            return None, self._errv1(401, "expired_key", "凭据已过期，请让管理员延期")
+        if scope and scope not in (k.get("scopes") or []):
+            authn.audit("key", k["id"], self._ip(), "v1.auth", "missing_scope", scope)
+            return None, self._errv1(403, "missing_scope", "这个 Key 没有 %s 权限" % scope)
+        return k, None
+
+    def _v1_get(self, path):
+        if path == "/v1/health":
+            st = shutil.disk_usage(DATA_DIR)
+            return self._ok({"status": "ok", "version": VERSION, "build_id": BUILD_ID,
+                             "disk_free_gb": round(st.free / 1e9, 1),
+                             "queue": len(_queue),
+                             "imagebuilder": os.path.isfile(os.path.join(IB_DIR, "Makefile")),
+                             "burn_ready": os.path.isfile(TEMPLATE) and os.path.isfile(BURN_SCRIPT)})
+        if path == "/v1/meta":
+            k, resp = self._v1_auth("read")
+            if resp:
+                return resp
+            return self._ok(build_meta())
+        if path == "/v1/diag":
+            k, resp = self._v1_auth("diag")
+            if resp:
+                return resp
+            return self._ok(diag_data())
+        if path == "/v1/builds":
+            k, resp = self._v1_auth("read")
+            if resp:
+                return resp
+            q = parse_qs(urlparse(self.path).query)
+            try:
+                limit = max(1, min(int((q.get("limit") or ["20"])[0]), 200))
+                offset = max(0, int((q.get("offset") or ["0"])[0]))
+            except ValueError:
+                return self._errv1(400, "bad_request", "limit/offset 要是整数")
+            with _lock:
+                items = [v1_job(j) for j in _jobs.values()
+                         if not j.get("key_id") or j.get("key_id") == k["id"]]
+            items.sort(key=lambda j: j.get("created_ts") or 0, reverse=True)
+            return self._ok({"items": items[offset:offset + limit], "total": len(items),
+                             "limit": limit, "offset": offset})
+        if path.startswith("/v1/builds/"):
+            rest = path[len("/v1/builds/"):].split("/")
+            jid = rest[0]
+            if len(rest) == 3 and rest[1] == "files":
+                k, resp = self._v1_auth("download")
+                if resp:
+                    return resp
+                name = rest[2]
+                job = _jobs.get(jid)
+                if not job:
+                    return self._errv1(404, "not_found", "没有这个构建")
+                if job.get("status") != "done":
+                    return self._errv1(409, "conflict", "构建还没完成（%s）" % job.get("status"))
+                fp = os.path.join(OUT_DIR, jid, name)
+                if "/" in name or ".." in name or not os.path.isfile(fp):
+                    return self._errv1(404, "not_found", "文件不在了，可能已被回收（默认只留最近 3 个）")
+                authn.audit("key", k["id"], self._ip(), "v1.download", "ok", "%s %s" % (jid, name))
+                return self._send_file(fp, name)
+            k, resp = self._v1_auth("read")
+            if resp:
+                return resp
+            job = _jobs.get(jid)
+            if not job:
+                return self._errv1(404, "not_found", "没有这个构建")
+            out = v1_job(job)
+            if job.get("status") == "running":
+                out["elapsed"] = round(time.time() - job.get("t0", time.time()), 1)
+            return self._ok(out)
+        return self._errv1(404, "not_found", "没有这个接口")
+
+    def _v1_post(self, path):
+        if path != "/v1/builds":
+            return self._errv1(404, "not_found", "没有这个接口")
+        k, resp = self._v1_auth("build")
+        if resp:
+            return resp
+        try:
+            payload = self._body()
+        except ValueError:
+            return self._errv1(400, "bad_request", "body 不是合法 JSON")
+        ref = str(payload.get("ref") or "").strip()[:64]
+        if ref:
+            with _lock:
+                for j in _jobs.values():
+                    if j.get("ref") == ref and j.get("key_id") == k["id"]:
+                        return self._ok(v1_job(j))
+        if authn.key_quota(k, need_build=True) == 0:
+            authn.audit("key", k["id"], self._ip(), "v1.build", "rate_limited", ref)
+            return self._json(429, {"ok": False, "error": {"code": "rate_limited",
+                                                           "message": "这个 Key 每小时最多 %d 次构建"
+                                                                      % int(k.get("per_hour") or 4)}},
+                              {"Retry-After": "600"})
+        job, err = prepare_build(payload, origin="api", key_id=k["id"])
+        if err:
+            http, code, msg = err
+            authn.audit("key", k["id"], self._ip(), "v1.build", "rejected", msg)
+            return self._errv1(http, code, msg)
+        job["ref"] = ref
+        with _lock:
+            _jobs[job["id"]] = job
+            _queue.append(job)
+            pos = len(_queue)
+        _save_job(job)
+        authn.bump_build_total(k["id"])
+        authn.audit("key", k["id"], self._ip(), "v1.build", "ok", "%s ref=%s" % (job["id"], ref or "-"))
+        return self._ok({"id": job["id"], "state": "queued", "queue_pos": pos,
+                         "created_at": job["created"]}, 202)
+
+
+if __name__ == "__main__":
+    print("[boot] version=%s build=%s" % (VERSION, BUILD_ID or "-"), flush=True)
+    print("[boot] 读回历史构建 %d 条" % _load_jobs(), flush=True)
+    print("[boot] 管理员口令：%s" % ("未设置，首访会引导设置" if authn.setup_needed() else "已设置"), flush=True)
+    webui.KEYS_PROVIDER = keys_ctx
+    authn.rotate_recovery()      # 每次启动换新码，5 分钟窗口，只打 stdout
+    ensure_worker()
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    print("listening on %d, IB=%s" % (PORT, IB_DIR), flush=True)
+    srv.serve_forever()

@@ -1,0 +1,186 @@
+# meson8b-builder（玩客云固件构建站，一个容器搞定）
+
+给「只想给玩客云刷个够用固件」这件事做的本地站点：浏览器勾选需要的功能，服务端用 OpenWrt
+ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.img.gz`，点一下下载，USB Burning Tool 直接导入烧进 eMMC。
+对标 openwrt.ai 的功能，但只服务一台设备（Thunder OneCloud / amlogic-meson8b），砍掉在线商店和
+上万种组合，保留真正的选择权（共享 / 打印 / 组网 / 无线网卡）。
+
+镜像 `repo.local.com/meson8b-builder:0.4`，容器 `meson8b-builder`，
+目录 `/root/git/maintenceSh/Docker/meson8b-builder/`，监听宿主 `8099`。
+
+0.4 相对 0.3 的三处实质改动（都是照着 openwrt.ai 的 kwrt 12.08 玩客云包对齐的）：
+
+1. 引导分区改成 32MB、内核不压缩（见「踩过的坑」里 `mkfs.fat: Disk full` 那条）；
+2. 烧录模板换成 kwrt 官方 12.08 包（48MB，sha256 `6b26a211…324`）；
+3. 页面新增「后台与网络」四项：后台地址（默认 `192.168.23.1`）、root 密码（默认 `admin`）、
+   WiFi 名称、WiFi 密码；写进镜像的做法是 `/etc/uci-defaults` + 一个 `S95wifiset` 开机脚本，
+   跟 kwrt 一样，不写服务端逻辑。
+
+## 做什么 / 不做什么
+
+- 做：单一 target（amlogic/meson8b）、单一 profile（thunder-onecloud）的固件定制与编译；
+  勾选项 → 包列表 → ImageBuilder → 裸盘镜像 → 套模板打 Amlogic v2 烧录包 →
+  `*_burn.img.gz` + `.manifest` 下载；任务串行排队，日志可回看。
+- 做：「文件与打印共享」不再当勾选项，直接进底座必装：`kmod-fs-ksmbd` + `ksmbd-server`
+  （真能共享，不只是内核模块）、`kmod-usb-printer` + `p910nd`、`automount` + UAS、
+  `kmod-fs-ntfs3`（NTFS 读写走内核原生，不依赖 ntfs-3g）。
+- 做：页面第一屏给 Windows 刷机工具的下载（`/files/<名>`，附大小与 sha256），
+  工具本身放在 `/data/static`，换版本不用重打镜像。
+- 做：后台与网络四项（后台 IP / root 密码 / WiFi 名密码）做成表单，默认 `192.168.23.1` + `admin`，
+  允许改。落地方式：`/etc/uci-defaults/99-onecloud-defaults`（首启一次，改完自动删）改
+  `network.lan.ipaddr` 和 root 密码；`/etc/init.d/wifiset`（`S95`，带 `/etc/.onecloud-wifi-done`
+  标记）在每次开机补配无线——玩客云本体没无线，这是给 USB 网卡用的，插得晚也能补上。
+  升级固件不会把用户改过的设置顶回去（脚本只在首启那一次生效）。
+- 做：构建前用 ImageBuilder 的本地包索引核对勾选项，缺包直接在页面上标出来并拒绝提交，
+  不给出「点了却编不出来」的假承诺。
+- 不做：OTA / sysupgrade（玩客云没有 sysupgrade 分区方案，只能拆机刷）；
+  不做多设备、多架构、在线包商店；不做固件推送与设备管理。
+- 不做：源码编译。镜像里不含 gcc/工具链，扩展性受本地 ipk 包源限制（见第 9 节）。
+
+## 身份
+
+| 项 | 值 |
+|---|---|
+| 镜像 | `repo.local.com/meson8b-builder:0.4` |
+| 容器 | `meson8b-builder` |
+| 宿主端口 | `8099` → 容器 `8000` |
+| 网络 | bridge（`docker run`/compose 默认），无 privileged、无 docker.sock |
+| 资源上限 | `--memory 6g --cpus 8` |
+| 底座 | `repo.local.com/ssh-ubuntu:1.0`（Ubuntu 24.04 + py3.12） |
+
+## 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/` | 配方页（勾选项、实际包列表实时预览） |
+| GET | `/healthz` | 探活：`status` / `imagebuilder` / `burn_ready` / `disk_free_gb` / `queue` |
+| POST | `/api/build` | body `{"items":["zerotier","wpad",…],"custom":{"lan_ip":"192.168.23.1","root_password":"admin","wifi_ssid":"","wifi_key":""}}` → `{"id":"…","queue_pos":1}`；缺包或参数不合法返回 400 |
+| GET | `/api/job/<id>` | 状态、耗时、产物列表，运行中附 `tail`（日志尾 4KB） |
+| GET | `/api/jobs` | 全部任务摘要 |
+| GET | `/out/<id>/<文件名>` | 下载产物（`Content-Disposition: attachment`） |
+
+`/api/build` 的 400 形态：`{"error":"本地包源缺包，编出来会失败：p910nd 缺 luci-app-p910nd"}`。
+
+## 目录与挂载
+
+| 宿主机 | 容器内 | 读写 | 内容 |
+|---|---|---|---|
+| `/srv/meson8b-builder` | `/data` | 读写 | 全部状态，容器无状态 |
+| `/srv/meson8b-builder/ib` | `/data/ib` | 读写 | ImageBuilder 解包树（337MB），`make image` 在它里面跑 |
+| `/srv/meson8b-builder/ib/packages` | `/data/ib/packages` | 读写 | 本地 ipk 包源 + `Packages` 索引（360 个，40MB） |
+| `/srv/meson8b-builder/template` | `/data/template` | 读写 | `meson8b-burn-template.img.gz`（**kwrt 官方 12.08 玩客云包，48MB**，boot 分区 32MB），打包烧录包的骨架；旧的 05-31 包留在 `meson8b-burn-template-0501.img.gz.bak`（boot 只有 16MB，别再用） |
+| `/srv/meson8b-builder/static` | `/data/static` | 读 | 给用户直接下载的第三方工具（`Amlogic-USB-Burning-Tool-v2.1.6.8.exe`，8.1MB） |
+| `/srv/meson8b-builder/build_burn.py` | `/data/build_burn.py` | 读 | 拆分区 → 取内核去压缩 → 套 32MB 引导分区 → 打包 → 三重校验 → 压缩，`server.py` 在 make 成功后调它 |
+| `/srv/meson8b-builder/out/<job>/files` | `/data/out/<job>/files` | 写 | 本次任务的文件层（`etc/uci-defaults/99-onecloud-defaults`、`etc/init.d/wifiset`），用 `FILES=` 交给 ImageBuilder，跑完留着便于复查 |
+| `/srv/meson8b-builder/amltool.py` | `/data/amltool.py` | 读 | Amlogic v2 包的解析/重建/打 sparse，`build_burn.py` 依赖它 |
+| `/srv/meson8b-builder/out/<job>` | `/data/out/<job>` | 读写 | 产物 `.img.gz` / `.manifest`，删掉即释放 |
+| `/srv/meson8b-builder/jobs/<job>.log` | 同 | 读写 | 每次构建的完整 make 日志 |
+| `/srv/meson8b-builder/tmp` | `/data/tmp` | 读写 | `TMPDIR`，解包临时区 |
+
+镜像里只有 `app/server.py` 和 `app/recipes.json`（约 20KB）。ImageBuilder 与包源都在宿主上，
+换 ImageBuilder 版本只换目录、重启容器即可，不用重打镜像。
+
+## 启动
+
+```bash
+cd /root/git/maintenceSh/Docker/meson8b-builder
+docker build --network host -t repo.local.com/meson8b-builder:0.4 .
+./run.sh                       # 本机 docker 是 29.x + compose v1，走 docker run（见第 8 节）
+# 等价于：docker run -d --name meson8b-builder --restart unless-stopped \
+#   -p 8099:8000 -v /srv/meson8b-builder:/data --memory 6g --cpus 8 \
+#   repo.local.com/meson8b-builder:0.4
+```
+
+- 看日志：`docker logs -f meson8b-builder`
+- 探活：`curl -s localhost:8099/healthz`
+- 停：`docker rm -f meson8b-builder`
+- 页面：`http://192.168.31.33:8099/`
+
+## 配置
+
+| key | 默认 | 作用 |
+|---|---|---|
+| `DATA_DIR` | `/data` | 数据根，`ib/`、`out/`、`jobs/`、`tmp/` 都在它下面 |
+| `PORT` | `8000` | 容器内监听端口 |
+| `BUILD_ID` / `BUILD_COMMIT` / `BUILD_TIME` | `dev` / `unknown` / `unknown` | 构建元信息，`/healthz` 可见 |
+| `SOURCE_DATE_EPOCH` | `1735689600` | 产物可复现用的固定时间戳（见第 8 节） |
+
+无密钥、无外部账号、不联外网。
+
+## 踩过的坑
+
+- 症状：`prepare_rootfs` 报 `bash: syntax error near unexpected token ';'`。
+  原因：IB 的 `include/rootfs.mk` 里 apk 分支用 `$(if $(IB),,…)` 展开成空语句，
+  `if [ -z "" ]; then fi` 直接语法错。解法：改成 `$(if $(IB),true,…)`（`patch_ib.py` 已落进 IB 目录）。
+- 症状：`mkfs.fat: SOURCE_DATE_EPOCH is too big or contains non-digits: ""`。
+  原因：IB 打包时 `include/version.mk` 里的 `SOURCE_DATE_EPOCH:=` 没被替换成真值，
+  子 make 重新 include 时把环境变量覆盖成空串。解法：改成
+  `SOURCE_DATE_EPOCH:=$(or $(SOURCE_DATE_EPOCH),1735689600)`，并在 `run` 环境里也兜一个值。
+- 症状：`Cannot install package opkg.` / `Unknown package 'xxx'`。
+  原因：IB 自带 `.config` 里开着 `CONFIG_USE_APK`，而包源是 ipk；且 `repositories.conf` 的
+  `file:packages` 是相对 **IB 目录**的，外部拷到 `/srv/.../packages` 的 ipk 它看不到。
+  解法：用 opkg 配置重出 ImageBuilder，ipk 灌进 `ib/packages/`，再 `make package_index` 重建索引。
+- 症状：`docker-compose up -d` 报 `KeyError: 'ContainerConfig'`。
+  原因：本机 docker 29.x + docker-compose v1，v1 读新镜像的 inspect 结果缺键。
+  解法：用 `run.sh` 里的 `docker run`；compose 文件留作声明用途。
+- 症状：勾了 ksmbd/iperf3 之类的项，构建才失败。
+  原因：本地包源只有 357 个 ipk，远不是全量 feed。解法：页面用 `ib/packages/Packages` 做前置校验，
+  缺包项置灰并写明缺哪些，`/api/build` 直接 400。
+- 症状：`make -j8 package/feeds/packages/samba4/compile` 长时间不动。
+  原因：拉源码卡在 github（31.33 到 github 只有 40KB/s 量级），`curl` 挂住不返回。
+  解法：先把 tarball 从 `mirrors.aliyun.com` 灌进 `dl/` 再编；或干脆接受「包源只覆盖已编过的包」。
+- 症状：USB Burning Tool 导入产物直接「解析烧录固件失败」。
+  原因：ImageBuilder 出的是 ptgen 画的裸 MBR 盘镜像（`0x1B8` 处有 `OWRT`），
+  Burning Tool 只认 magic `0x27b51956` 的 Amlogic v2 包。解法：以 kwrt 真包为模板，
+  把 boot/rootfs 换成我们的、重算 crc 与 VERIFY sha1（`amltool.py` + `build_burn.py`）。
+- 症状：IB 出镜像时 `mkfs.fat: Disk full`，内核 19.98MB 塞不进 16MB 的 boot 分区。
+  当时的解法（错的）：把内核真 gzip 成 7.2MB 再 `mkimage -C gzip`。能打包、能烧到 100%，
+  但**机器起不来**：灯常亮、网口无 link、没有 IP——u-boot 那一步是过的，内核没跑起来。
+  正解（0.4 起的做法）：不要压内核，把 boot 分区做到 32MB。依据是拆 kwrt 官方 12.08 包：
+  它的 boot 分区 32MB、内核 19.1MB `comp=0`，同一台机器（同一套 bootloader，sha1 一致）
+  用户实测能刷能起；而 05-31 那版模板才是 16MB + 14.3MB 内核。所以
+  `build_burn.py` 现在改成：从模板取 32MB 的 FAT（含 kwrt 的 `boot.scr`、DTB 原件不动），
+  把 IB 的 uImage 解压、重算 size/dcrc/hcrc（`comp=0`）后原地写回，
+  只改目录项长度，簇链不动；内核 19.06MB 对 32MB 分区余量足够。
+  校验：回读 uImage 头 + `data crc` + 目录项三者一致，任何一项不符就不出包。
+- 症状：`Cannot install package ksmbd-server.`（`pkg_hash_check_unresolved: cannot find dependency flock / umdns`）。
+  原因：上游把 `umdns`（mDNS 广播）和 `flock` 写进 `Depends`，而本地包源里没有名字叫 `flock` 的包
+  —— `flock` 实际是 busybox applet（镜像里 `bin/flock` 本来就有）。
+  解法：编出 `ksmbd-server` + `libnl-core200` + `libnl-genl200` 塞进包源，
+  再用 `fix_deps.py` 从 control 里摘掉这两个名字后重打 ipk。
+- 症状：`make package/feeds/packages/ksmbd-server/compile` 报 `No rule to make target`。
+  原因：feed 目录名是 `ksmbd-tools`（PKG_NAME），子包才叫 `ksmbd-server`；
+  且 `.config` 里 `CONFIG_PACKAGE_ksmbd-server` 未开时 `make` 直接「Nothing to be done」。
+  解法：开 `CONFIG_PACKAGE_ksmbd-server=m` + `libnl-core=m` + `libnl-genl=m`，
+  目标写 `package/feeds/packages/ksmbd-tools/compile`。
+
+## 已知取舍
+
+- 包源是本地 360 个 ipk（40MB），不是全量 feed（arm_cortex-a5_vfpv4 全量约 9917 个 / 4.39GB）。
+  好处是断网也能编、速度快；代价是配方里只能出现「已编过」的包，Samba4 / vsftpd / iperf3 /
+  luci-app-zerotier 这类现在点不了。扩包源是下一步，不是本版能力。
+- 烧录包是「以 kwrt 真包为模板」拼出来的：头、u-boot（UBOOT_COMP）、DDR 参数、
+  bootloader/resource、`boot.scr`、DTB 用的都是模板里的原件，只有内核和 rootfs 是我们编的。
+  这换来了 Burning Tool 一定认，代价是模板的 u-boot 版本跟着 kwrt 走，我们不能单独升级它。
+  顺带：模板的 boot 分区是 32MB、我们 rootfs 是 1004MB（kwrt 官方只放 400MB，靠首启
+  `resize2fs` 撑满）。两边尺寸不一致没问题——烧录工具按包里的镜像建分区；只是要记住
+  「boot 一定要比内核大出余量」这条硬约束。
+- 只出一个产物 `*_burn.img.gz`（拆机烧）。在线 `dd` 版没做：用户明确说「搞一个烧录包就行了」。
+- 刷机工具是 Amlogic 的官方 exe，我们只做内网转发、不改它，页面上给 sha256
+  让人能核对。它装驱动、可能被杀软报风险，这个锅我们背不了，只能写清楚。
+- 玩客云只有 1.0 / 1.1 两个硬件版本，但**只有一个模板**：两版用同一份 u-boot / DDR 参数，
+  同一个烧录包通刷（用户实测确认，2026-12-12 起页面上的「硬件版本」单选已删除）。
+  真要分版本，值得分的是 kernel/DTS 而不是烧录模板。
+- 后台 IP / root 密码 / WiFi 只做「首启写一次」：之后用户在 LuCI 里怎么改都不受我们影响。
+  代价是不能替用户「锁定」配置；想要每次升级都强制回写，得改成常驻脚本，没做。
+- WiFi 只在 `/etc/config/wireless` 已存在时生效（也就是插着 USB 网卡开过机）。
+  没插网卡时脚本什么都不做，下次开机再试——所以插上新网卡后可能需要重启一次。
+- `ksmbd-server` 的 `umdns`/`flock` 依赖被摘掉：`flock` 由 busybox 提供，
+  `umdns` 只影响 mDNS 广播，不影响 SMB 本身。要恢复就重编这两个包再重建索引。
+- 任务严格串行（单 worker）。ImageBuilder 装包是 IO 密集，并发只会把内存和盘打满，收益不值。
+- 镜像不烤 ImageBuilder（337MB），全靠 `/data` 挂载。代价：`/data/ib` 目录结构对了容器才能用，
+  `/healthz` 里 `imagebuilder:false` 就是这里没挂好。
+- 每次构建的输出目录不去重、不自动清理，产物堆在 `/srv/meson8b-builder/out/`，得手工删。
+- 没有鉴权。内网自用；要暴露到公网，得自己在前面加一层认证。
+- 玩客云 1.0 / 1.1 共用同一个 profile（`thunder-onecloud`，DTS 为 `meson8b-onecloud`）
+  和同一个烧录模板，页面不再区分硬件版本。

@@ -8,6 +8,7 @@ import html
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -38,7 +39,7 @@ PORT = int(os.environ.get("PORT", "8000"))
 BUILD_ID = os.environ.get("BUILD_ID", "") or ""
 BUILD_COMMIT = os.environ.get("BUILD_COMMIT", "") or ""
 BUILD_TIME = os.environ.get("BUILD_TIME", "") or ""
-VERSION = "0.9.8"
+VERSION = "0.9.10"
 
 
 def _pretty_time(raw):
@@ -274,6 +275,42 @@ def __seed_kernel():
         print("[seed] %s" % d_, flush=True)
 
 
+ROOTFS_MIN_MB = 512
+
+
+def __ensure_rootfs_size(need_mb=0):
+    """IB 的 rootfs 分区大小写死在 .config 里。包一多就装不下（ext4_allocate 报 out of space）。
+    保底 512M；需要更大就改这个值，改完当场生效（make 每次都重新读配置）。返回当前值 GB。"""
+    cfg = os.path.join(IB_DIR, ".config")
+    try:
+        with open(cfg, encoding="utf-8") as fh:
+            txt = fh.read()
+    except OSError:
+        return 0
+    m = re.search(r"^CONFIG_TARGET_ROOTFS_PARTSIZE=(\d+)$", txt, re.M)
+    cur = int(m.group(1)) if m else 0
+    want = max(ROOTFS_MIN_MB, int(need_mb or 0))
+    if cur >= want:
+        return cur
+    line = "CONFIG_TARGET_ROOTFS_PARTSIZE=%d" % want
+    txt = (txt.replace(m.group(0), line) if m else txt + "\n" + line + "\n")
+    tmp = cfg + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(txt)
+    os.replace(tmp, cfg)
+    print("[rootfs] 分区 %dM -> %dM" % (cur, want), flush=True)
+    return want
+
+
+def __make_image(cmd, log_path, env, append=False):
+    mode = "a" if append else "w"
+    with open(log_path, mode, encoding="utf-8", errors="replace") as fh:
+        fh.write("$ cd %s && %s\n\n" % (IB_DIR, " ".join(cmd)))
+        fh.flush()
+        return subprocess.call(cmd, cwd=IB_DIR, env=env, stdout=fh,
+                               stderr=subprocess.STDOUT)
+
+
 def _run_job(job):
     job["status"] = "running"
     job["detail"] = "编译中"
@@ -294,12 +331,25 @@ def _run_job(job):
     overlay = build_overlay(job)
     if overlay:
         cmd.append("FILES=" + overlay)
+    cur = __ensure_rootfs_size()
     t0 = time.time()
-    with open(log_path, "w", encoding="utf-8", errors="replace") as fh:
-        fh.write("$ cd %s && %s\n\n" % (IB_DIR, " ".join(cmd)))
-        fh.flush()
-        rc = subprocess.call(cmd, cwd=IB_DIR, env=env, stdout=fh,
-                             stderr=subprocess.STDOUT)
+    rc = __make_image(cmd, log_path, env)
+    if rc != 0:
+        # rootfs 分区装不下：装备层看到 ext4_allocate / out of space，把分区翻倍再试一次
+        try:
+            tail = open(log_path, encoding="utf-8", errors="replace").read()[-4000:]
+        except OSError:
+            tail = ""
+        if "ext4_allocate" in tail or "out of space" in tail:
+            bigger = __ensure_rootfs_size(max(cur * 2, ROOTFS_MIN_MB * 2))
+            rf = os.path.join(
+                IB_DIR,
+                "build_dir/target-arm_cortex-a5+vfpv4_musl_eabi/linux-amlogic_meson8b/root.ext4")
+            if os.path.exists(rf):
+                os.remove(rf)
+            with open(log_path, "a", encoding="utf-8", errors="replace") as fh:
+                fh.write("\n[rootfs] %dM 装不下，改成 %dM 重试\n\n" % (cur, bigger))
+            rc = __make_image(cmd, log_path, env, append=True)
     job["rc"] = rc
     job["seconds"] = round(time.time() - t0, 1)
     job["finished"] = _now()

@@ -37,7 +37,7 @@ PORT = int(os.environ.get("PORT", "8000"))
 BUILD_ID = os.environ.get("BUILD_ID", "") or ""
 BUILD_COMMIT = os.environ.get("BUILD_COMMIT", "") or ""
 BUILD_TIME = os.environ.get("BUILD_TIME", "") or ""
-VERSION = "0.9.5"
+VERSION = "0.9.7"
 
 
 def _pretty_time(raw):
@@ -252,11 +252,33 @@ def __rootfs_fix(job):
     job["rootfs_override"] = ROOT_EXT4
 
 
+
+def __seed_kernel():
+    """ImageBuilder 树里没有内核镜像与 dtb，从 DATA_DIR/prebuilt 铺进构建目录。"""
+    kdir = os.path.join(
+        IB_DIR, "build_dir/target-arm_cortex-a5+vfpv4_musl_eabi/linux-amlogic_meson8b")
+    src = os.path.join(DATA_DIR, "prebuilt")
+    pairs = [
+        (os.path.join(src, "thunder-onecloud-kernel.bin"),
+         os.path.join(kdir, "thunder-onecloud-kernel.bin")),
+        (os.path.join(src, "meson8b-onecloud.dtb"),
+         os.path.join(kdir, "linux-6.18.67/arch/arm/boot/dts/amlogic/meson8b-onecloud.dtb")),
+    ]
+    for s_, d_ in pairs:
+        if not os.path.isfile(s_):
+            print("[seed] 缺 %s，跳过" % s_, flush=True)
+            continue
+        os.makedirs(os.path.dirname(d_), exist_ok=True)
+        shutil.copy2(s_, d_)
+        print("[seed] %s" % d_, flush=True)
+
+
 def _run_job(job):
     job["status"] = "running"
     job["detail"] = "编译中"
     job["started"] = _now()
     job["started_ts"] = int(time.time())
+    __seed_kernel()
     _save_job(job)
     log_path = os.path.join(JOBS_DIR, job["id"] + ".log")
     job["log"] = log_path

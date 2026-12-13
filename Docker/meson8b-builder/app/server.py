@@ -39,7 +39,7 @@ PORT = int(os.environ.get("PORT", "8000"))
 BUILD_ID = os.environ.get("BUILD_ID", "") or ""
 BUILD_COMMIT = os.environ.get("BUILD_COMMIT", "") or ""
 BUILD_TIME = os.environ.get("BUILD_TIME", "") or ""
-VERSION = "0.9.17"
+VERSION = "0.9.18"
 
 
 def _pretty_time(raw):
@@ -225,7 +225,7 @@ def build_overlay(job):
     from netstack import write_netstack
     from brand import write_brand
     from systemfix import write_systemfix
-    write_netstack(root, c.get("wifi_ssid") or "", c.get("wifi_key") or "")
+    write_netstack(root, c.get("wifi_ssid") or "OpenWrt", c.get("wifi_key") or "")
     write_brand(root, c.get("brand") or "KIXIJO")
     write_systemfix(root)
     print("[overlay] %s -> %s" % (c, root), flush=True)

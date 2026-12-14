@@ -7,6 +7,7 @@ uci -q set ksmbd.globals.interface='lan'
 uci -q set ksmbd.globals.allow_guest_ipc='1'
 uci -q commit ksmbd
 mkdir -p /mnt
-/etc/init.d/ksmbd enable >/dev/null 2>&1
+[ -x /etc/init.d/ksmbd ] && /etc/init.d/ksmbd enable >/dev/null 2>&1
+[ -x /etc/init.d/diskmgr ] && /etc/init.d/diskmgr enable >/dev/null 2>&1
 /usr/sbin/diskmgr rescan >/dev/null 2>&1
 exit 0

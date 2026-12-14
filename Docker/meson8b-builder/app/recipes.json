@@ -11,7 +11,6 @@
   },
   "base_packages": [
     "luci",
-    "luci-i18n-base-zh-cn",
     "dnsmasq-full",
     "zram-swap",
     "kmod-usb-net-rndis",

@@ -139,7 +139,7 @@ def feed_sources():
                 if not line.startswith("src "):
                     continue
                 parts = line.split()
-                if len(parts) >= 3:
+                if len(parts) >= 3 and parts[2].startswith("http"):
                     out.append((parts[1], parts[2]))
     except OSError:
         pass

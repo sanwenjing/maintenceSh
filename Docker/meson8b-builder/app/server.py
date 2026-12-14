@@ -18,6 +18,7 @@ import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
+import urllib.request
 
 import authn
 import webui
@@ -117,27 +118,74 @@ _worker_started = False
 _avail_cache = {"mtime": None, "set": set()}
 
 
-def available_packages():
-    """读 ImageBuilder 本地包源索引，判断 recipe 里的包是否真的能装上。
+ONLINE_FEED = os.environ.get(
+    "ONLINE_FEED", "https://dl.openwrt.ai/releases/25.12/packages/arm_cortex-a5_vfpv4")
+ONLINE_SUBS = ("base", "packages", "luci", "routing")
+ONLINE_DIR = os.path.join(DATA_DIR, "onlineidx")
+ONLINE_TTL = 6 * 3600
+_online_cache = {"t": 0.0, "set": set()}
 
-    没有这一步，页面会给出“点了却装不上”的假承诺。
+
+def online_packages():
+    """上游在线包源里的包名（下载一次，缓存 6 小时）。
+
+    本地包源只有目标侧 kmod 加几十个预置 ipk；zerotier、tailscale、ksmbd-server
+    这类是构建阶段才从上游拉的，只查本地会把它们误判成缺包。
+    """
+    now = time.time()
+    if _online_cache["set"] and now - _online_cache["t"] < 3600:
+        return _online_cache["set"]
+    names = set()
+    try:
+        os.makedirs(ONLINE_DIR, exist_ok=True)
+    except OSError:
+        pass
+    for sub in ONLINE_SUBS:
+        fn = os.path.join(ONLINE_DIR, sub + ".txt")
+        fresh = os.path.isfile(fn) and (now - os.path.getmtime(fn)) < ONLINE_TTL
+        if not fresh:
+            try:
+                with urllib.request.urlopen("%s/%s/Packages" % (ONLINE_FEED, sub), timeout=20) as r:
+                    open(fn, "wb").write(r.read())
+            except Exception as e:
+                print("[onlineidx] %s 拉取失败：%s" % (sub, e), flush=True)
+        if os.path.isfile(fn):
+            with open(fn, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if line.startswith("Package:"):
+                        names.add(line.split(":", 1)[1].strip())
+    if names:
+        _online_cache["t"] = now
+        _online_cache["set"] = names
+    return names
+
+
+def available_packages():
+    """本地包源 ∪ 上游在线包源。两处都没有，才算真的缺。
+
+    只查本地会给出“点了却装不上”的假承诺的反面：明明能装却被判缺包。
     """
     idx = os.path.join(IB_DIR, "packages", "Packages")
+    names = set()
     try:
         mt = os.path.getmtime(idx)
     except OSError:
-        return set()
-    if _avail_cache["mtime"] == mt:
-        return _avail_cache["set"]
-    names = set()
-    with open(idx, encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            if line.startswith("Package:"):
-                names.add(line.split(":", 1)[1].strip())
-    _avail_cache["mtime"] = mt
-    _avail_cache["set"] = names
+        mt = None
+    if mt is not None:
+        if _avail_cache["mtime"] == mt:
+            names = set(_avail_cache["set"])
+        else:
+            try:
+                with open(idx, encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        if line.startswith("Package:"):
+                            names.add(line.split(":", 1)[1].strip())
+            except OSError:
+                pass
+            _avail_cache["mtime"] = mt
+            _avail_cache["set"] = set(names)
+    names |= online_packages()
     return names
-
 
 def missing_for(item_id):
     have = available_packages()
@@ -1057,7 +1105,7 @@ def prepare_build(payload, origin="page", key_id=None):
             gaps[i] = m
     if gaps:
         detail = "；".join("%s 缺 %s" % (k, " ".join(v)) for k, v in gaps.items())
-        return None, (400, "bad_request", "本地包源缺包，编出来会失败：" + detail)
+        return None, (400, "bad_request", "包源里没有这些包，编出来会失败：" + detail)
     custom, err = clean_custom(payload.get("custom"))
     if err:
         return None, (400, "bad_request", err)

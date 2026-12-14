@@ -1,0 +1,128 @@
+#!/bin/sh
+# diskmgr —— 外接盘挂载与共享编排
+# 规则：
+#   1. 只认 USB 存储（/dev/sd* 的分区），绝不碰 eMMC 上的 boot/rootfs
+#   2. 同一块盘按序列号记住编号，首次出现顺序分配 disk1、disk2…（重插不变号）
+#   3. 挂载点固定 /mnt/diskN，并同步成 ksmbd 的共享 diskN（默认匿名可读）
+MAP=/etc/diskmap.conf
+GUEST_RO=${GUEST_RO:-1}          # 1=匿名只读（默认），0=匿名可写
+
+log() { logger -t diskmgr "$*"; }
+[ -f "$MAP" ] || : > "$MAP"
+
+parent_of() { echo "/dev/$(basename "$1" | sed 's/[0-9]*$//')"; }
+
+serial_of() {
+	local p
+	p=$(basename "$(parent_of "$1")")
+	cat "/sys/block/$p/serial" 2>/dev/null | tr -d ' \t\n'
+}
+
+fs_of() {
+	block info "$1" 2>/dev/null | tr ' ' '\n' | sed -n 's/^TYPE=//p' | head -1 | tr -d '"'
+}
+
+usb_parts() {
+	for d in /dev/sd*; do
+		[ -b "$d" ] || continue
+		case "${d##*/}" in
+			sd?[0-9]|sd??[0-9]) echo "$d" ;;
+		esac
+	done
+}
+
+used_index() {
+	awk -F: -v i="$1" '$2==i {f=1} END {exit f ? 0 : 1}' "$MAP"
+}
+
+want_mount_here() {   # 打印该盘已经记录的编号
+	awk -F: -v s="$1" '$1==s {print $2; exit}' "$MAP"
+}
+
+assign_index() {
+	local ser="$1" idx=1
+	while used_index "$idx"; do idx=$((idx + 1)); done
+	echo "$ser:$idx" >> "$MAP"
+	echo "$idx"
+}
+
+mount_one() {
+	local dev="$1" ser idx mp now fstype
+	ser=$(serial_of "$dev")
+	[ -n "$ser" ] || ser="dev:$(basename "$dev")"
+
+	idx=$(want_mount_here "$ser")
+	[ -n "$idx" ] || idx=$(assign_index "$ser")
+	mp="/mnt/disk$idx"
+
+	now=$(awk -v d="$dev" '$1==d {print $2}' /proc/mounts | head -1)
+	[ "$now" = "$mp" ] && { log "$dev 已在 $mp"; return 0; }
+	[ -n "$now" ] && { umount "$now" 2>/dev/null; log "$dev 先从 $now 卸下"; }
+
+	mkdir -p "$mp"
+	fstype=$(fs_of "$dev")
+	if [ -z "$fstype" ]; then
+		log "$dev 看不出文件系统类型，跳过（可能是没分区或未格式化）"
+		return 1
+	}
+	if mount -t "$fstype" "$dev" "$mp" 2>/dev/null; then
+		log "$dev -> $mp ($fstype)"
+		return 0
+	fi
+	log "$dev 挂载失败（$fstype）"
+	return 1
+}
+
+prune_gone() {
+	local mp dev
+	for mp in /mnt/disk*; do
+		[ -d "$mp" ] || continue
+		mountpoint -q "$mp" || continue
+		dev=$(awk -v m="$mp" '$2==m {print $1}' /proc/mounts | head -1)
+		[ -b "$dev" ] || { umount "$mp" 2>/dev/null; log "$dev 已拔出，卸下 $mp"; }
+	done
+}
+
+sync_shares() {
+	local s n mp ro
+	for s in $(uci show ksmbd 2>/dev/null | awk -F'[.=]' '$1=="ksmbd" && $3=="share" {print $2}'); do
+		case "$s" in
+			disk[0-9]*) uci -q delete "ksmbd.$s" ;;
+		esac
+	done
+	ro='no'
+	[ "$GUEST_RO" = "1" ] && ro='yes'
+	for mp in /mnt/disk*; do
+		[ -d "$mp" ] || continue
+		mountpoint -q "$mp" || continue
+		n=${mp##*/}
+		uci -q set "ksmbd.$n=share"
+		uci -q set "ksmbd.$n.name=$n"
+		uci -q set "ksmbd.$n.path=$mp"
+		uci -q set "ksmbd.$n.browseable=yes"
+		uci -q set "ksmbd.$n.guest_ok=yes"
+		uci -q set "ksmbd.$n.read_only=$ro"
+		uci -q set "ksmbd.$n.create_mask=0666"
+		uci -q set "ksmbd.$n.dir_mask=0777"
+	done
+	uci -q commit ksmbd
+	if [ -x /etc/init.d/ksmbd ]; then
+		/etc/init.d/ksmbd reload >/dev/null 2>&1 || /etc/init.d/ksmbd restart >/dev/null 2>&1
+	fi
+	log "共享同步完成：$(uci show ksmbd 2>/dev/null | awk -F= '/\.name=/ {print $2}' | tr '\n' ' ')"
+}
+
+rescan() {
+	prune_gone
+	for d in $(usb_parts); do
+		mount_one "$d" || true
+	done
+	sync_shares
+}
+
+case "${1:-rescan}" in
+	rescan) rescan ;;
+	mount)  rescan ;;
+	*)      echo "用法: diskmgr [rescan]" >&2; exit 1 ;;
+esac
+exit 0

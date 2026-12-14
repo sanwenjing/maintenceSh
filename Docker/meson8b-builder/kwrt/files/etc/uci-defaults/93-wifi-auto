@@ -1,23 +1,56 @@
 #!/bin/sh
-# 首启：探测显卡（phy）并生成 wireless 配置，然后配成 5G AP 并打开
+# 首启：探测 phy → 选频段（有 5G 用 5G，没有才退 2.4G）→ 建 AP。
+# 不写死 path：驱动重建接口后这份配置仍然有效。
+[ -f /etc/wifi-defaults.conf ] && . /etc/wifi-defaults.conf
+SSID="${SSID:-OpenWrt}"
+KEY="${KEY:-}"
+
 /sbin/wifi config >/dev/null 2>&1
-RAD=""
-for s in $(uci show wireless 2>/dev/null | sed -n 's/^wireless\.\(radio[0-9]*\)\.type=.*/\1/p'); do
-	RAD="$RAD $s"
+
+PHYS=""
+for p in /sys/class/ieee80211/phy*; do
+	[ -e "$p" ] || continue
+	PHYS="$PHYS $(basename $p)"
 done
-for r in $RAD; do
+
+RADIOS=$(uci show wireless 2>/dev/null | awk -F= '/^wireless\.radio[0-9]+\.type=/ {split($1,a,"."); print a[2]}')
+
+i=0
+for r in $RADIOS; do
+	i=$((i + 1))
+	phy=$(echo $PHYS | awk -v n=$i '{print $n}')
+	[ -n "$phy" ] || phy=$(echo $PHYS | awk '{print $1}')
+
+	# 默认按 2.4G 来；这张卡真的报得出 5180MHz 才用 5G
+	band='2g'
+	chan='6'
+	ht='HT20'
+	if [ -n "$phy" ] && iw phy "$phy" info 2>/dev/null | grep -q '5180 MHz'; then
+		band='5g'
+		chan='36'
+		ht='VHT80'
+	fi
+
 	uci -q set wireless.$r.disabled='0'
 	uci -q set wireless.$r.country='CN'
-	uci -q set wireless.$r.band='5g'
-	uci -q set wireless.$r.channel='36'
-	uci -q set wireless.$r.htmode='VHT80'
+	uci -q set wireless.$r.band="$band"
+	uci -q set wireless.$r.channel="$chan"
+	uci -q set wireless.$r.htmode="$ht"
+
 	uci -q set wireless.default_$r=wifi-iface
 	uci -q set wireless.default_$r.device="$r"
 	uci -q set wireless.default_$r.network='lan'
 	uci -q set wireless.default_$r.mode='ap'
-	uci -q set wireless.default_$r.ssid='OpenWrt-330BC9'
-	uci -q set wireless.default_$r.encryption='psk2'
-	uci -q set wireless.default_$r.key='00000000000'
+	uci -q set wireless.default_$r.ssid="$SSID"
+	if [ -n "$KEY" ]; then
+		uci -q set wireless.default_$r.encryption='psk2'
+		uci -q set wireless.default_$r.key="$KEY"
+	else
+		uci -q set wireless.default_$r.encryption='none'
+		uci -q delete wireless.default_$r.key 2>/dev/null
+	fi
 done
+
 uci -q commit wireless
+logger -t wifi-auto "band per radio: $(for r in $RADIOS; do echo -n "$r=$(uci -q get wireless.$r.band) "; done)"
 exit 0

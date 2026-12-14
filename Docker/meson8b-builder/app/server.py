@@ -224,17 +224,11 @@ def build_overlay_kwrt(job):
     p = os.path.join(ud, "92-buildstation-defaults")
     open(p, "w", encoding="utf-8").write("\n".join(lines) + "\n")
     os.chmod(p, 0o755)
-    # 无线：沿用底座那份 93-wifi-auto，只把 SSID/密码替换成本次勾选的值
-    wf = os.path.join(ud, "93-wifi-auto")
-    if os.path.isfile(wf):
-        t = open(wf, encoding="utf-8").read()
-        t = t.replace("ssid='OpenWrt-330BC9'", "ssid='%s'" % ssid)
-        if key:
-            t = t.replace("encryption='psk2'", "encryption='psk2'").replace("key='00000000000'", "key='%s'" % key)
-        else:
-            t = t.replace("uci -q set wireless.default_$r.encryption='psk2'", "uci -q set wireless.default_$r.encryption='none'")
-            t = t.replace("uci -q set wireless.default_$r.key='00000000000'", "uci -q delete wireless.default_$r.key")
-        open(wf, "w", encoding="utf-8").write(t)
+    # 无线：首启由 etc/uci-defaults/93-wifi-auto 读这份配置（有 5G 用 5G，没有才退 2.4G）
+    wc = os.path.join(root, "etc", "wifi-defaults.conf")
+    os.makedirs(os.path.dirname(wc), exist_ok=True)
+    with open(wc, "w", encoding="utf-8") as fh:
+        fh.write("SSID='%s'\nKEY='%s'\n" % (ssid.replace("'", ""), key.replace("'", "")))
     print("[overlay-kwrt] %s -> %s" % (c, root), flush=True)
     return root
 

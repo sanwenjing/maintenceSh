@@ -1,0 +1,12 @@
+#!/bin/sh
+# 首启：文件共享立即可用（匿名可读），共享条目由 diskmgr 按盘生成
+uci -q set ksmbd.globals=globals
+uci -q set ksmbd.globals.workgroup='WORKGROUP'
+uci -q set ksmbd.globals.description='OpenWrt'
+uci -q set ksmbd.globals.interface='lan'
+uci -q set ksmbd.globals.allow_guest_ipc='1'
+uci -q commit ksmbd
+mkdir -p /mnt
+/etc/init.d/ksmbd enable >/dev/null 2>&1
+/usr/sbin/diskmgr rescan >/dev/null 2>&1
+exit 0

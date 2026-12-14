@@ -1,0 +1,8 @@
+#!/bin/sh /etc/rc.common
+# 开机把已插着的盘挂好、共享开出来
+START=96
+STOP=10
+USE_PROCD=0
+
+start() { /usr/sbin/diskmgr rescan; }
+stop() { :; }

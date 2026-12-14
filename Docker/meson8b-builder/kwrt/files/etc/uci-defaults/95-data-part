@@ -1,0 +1,23 @@
+#!/bin/sh
+# 首启：内部分区（镜像若带 data 卷）挂到 /mnt/data 并共享为 data。
+# 现在镜像只有 boot + rootfs，这个脚本是预留钩子；分区存在才会动作。
+DEV=""
+for d in /dev/mmcblk0p3 /dev/mmcblk0p4 /dev/mmcblk1p3; do
+	[ -b "$d" ] && DEV="$d"
+done
+[ -n "$DEV" ] || exit 0
+T=$(block info "$DEV" 2>/dev/null | tr ' ' '\n' | sed -n 's/^TYPE=//p' | head -1 | tr -d '"')
+[ -n "$T" ] || { logger -t data-part "$DEV 没有文件系统，暂不挂载"; exit 0; }
+mkdir -p /mnt/data
+mountpoint -q /mnt/data || mount -t "$T" "$DEV" /mnt/data 2>/dev/null || exit 0
+uci -q set ksmbd.data=share
+uci -q set ksmbd.data.name='data'
+uci -q set ksmbd.data.path='/mnt/data'
+uci -q set ksmbd.data.browseable='yes'
+uci -q set ksmbd.data.guest_ok='yes'
+uci -q set ksmbd.data.read_only='no'
+uci -q set ksmbd.data.create_mask='0666'
+uci -q set ksmbd.data.dir_mask='0777'
+uci -q commit ksmbd
+logger -t data-part "$DEV -> /mnt/data ($T)"
+exit 0

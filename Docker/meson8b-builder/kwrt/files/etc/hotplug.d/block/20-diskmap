@@ -1,0 +1,6 @@
+#!/bin/sh
+# block 热插拔：U 盘插入/拔出时重新编排 disk1、disk2… 与 ksmbd 共享
+case "$ACTION" in
+	add|remove|change) /usr/sbin/diskmgr rescan ;;
+esac
+exit 0

@@ -64,7 +64,7 @@ mount_one() {
 	if [ -z "$fstype" ]; then
 		log "$dev 看不出文件系统类型，跳过（可能是没分区或未格式化）"
 		return 1
-	}
+	fi
 	if mount -t "$fstype" "$dev" "$mp" 2>/dev/null; then
 		log "$dev -> $mp ($fstype)"
 		return 0

@@ -24,9 +24,10 @@ if [ -d /opt/kwrt ] && [ -z "$(ls -A /data/kwrt 2>/dev/null)" ]; then
     mkdir -p /data/kwrt
     rsync -a /opt/kwrt/ /data/kwrt/ || cp -a /opt/kwrt/. /data/kwrt/
 fi
-if [ -d /opt/kwrt-files ] && [ -z "$(ls -A /data/kwrt-files 2>/dev/null)" ]; then
+if [ -d /opt/kwrt-files ]; then
     mkdir -p /data/kwrt-files
-    cp -a /opt/kwrt-files/. /data/kwrt-files/
+    # 每次启动按校验和覆盖：镜像升级要能把新脚本带进来；不用 --delete，手工补的文件留着
+    rsync -a --checksum /opt/kwrt-files/ /data/kwrt-files/ || cp -a /opt/kwrt-files/. /data/kwrt-files/
 fi
 
 # 5) 模板与打包脚本

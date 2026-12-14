@@ -160,30 +160,40 @@ def online_packages():
     return names
 
 
-def available_packages():
-    """本地包源 ∪ 上游在线包源。两处都没有，才算真的缺。
+_idx_cache = {}
 
-    只查本地会给出“点了却装不上”的假承诺的反面：明明能装却被判缺包。
-    """
-    idx = os.path.join(IB_DIR, "packages", "Packages")
+
+def _names_from_index(path):
+    """读一个 Packages 索引的包名（按 mtime 缓存）。"""
+    try:
+        mt = os.path.getmtime(path)
+    except OSError:
+        return set()
+    hit = _idx_cache.get(path)
+    if hit and hit[0] == mt:
+        return hit[1]
     names = set()
     try:
-        mt = os.path.getmtime(idx)
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("Package:"):
+                    names.add(line.split(":", 1)[1].strip())
     except OSError:
-        mt = None
-    if mt is not None:
-        if _avail_cache["mtime"] == mt:
-            names = set(_avail_cache["set"])
-        else:
-            try:
-                with open(idx, encoding="utf-8", errors="replace") as fh:
-                    for line in fh:
-                        if line.startswith("Package:"):
-                            names.add(line.split(":", 1)[1].strip())
-            except OSError:
-                pass
-            _avail_cache["mtime"] = mt
-            _avail_cache["set"] = set(names)
+        pass
+    _idx_cache[path] = (mt, names)
+    return names
+
+
+def available_packages():
+    """三处索引合起来：当前底座的 packages、我们自己的 /data/ib 包库、上游在线源。
+
+    底座目录里只有目标侧 kmod（1300 多个）；luci、主题、i18n、dockerd 这些
+    在 /data/ib 包库里，另一些只有上游在线才有。少查一处就会误报"缺包"。
+    """
+    names = set(_names_from_index(os.path.join(IB_DIR, "packages", "Packages")))
+    feed_dir = os.path.join(DATA_DIR, "ib", "packages", "Packages")
+    if os.path.abspath(feed_dir) != os.path.abspath(os.path.join(IB_DIR, "packages", "Packages")):
+        names |= _names_from_index(feed_dir)
     names |= online_packages()
     return names
 
@@ -777,7 +787,7 @@ def render_page(nav=""):
                  if available_packages() and p not in available_packages()]
     notice = ""
     if base_miss:
-        notice = ('<div class="card warn"><h2>本地包源缺底座包</h2>'
+        notice = ('<div class="card warn"><h2>包源缺底座包</h2>'
                   '<p class="hint">这些包不在 ImageBuilder 的 packages 目录里，'
                   '现在点构建必然失败：%s</p></div>' % html.escape(" ".join(base_miss)))
     for g in RECIPES["groups"]:
@@ -789,7 +799,7 @@ def render_page(nav=""):
             dead = bool(miss) or tpl_miss
             note = ""
             if miss:
-                note = '<br><span class="miss">本地包源缺：%s</span>' % html.escape(" ".join(miss))
+                note = '<br><span class="miss">包源缺：%s</span>' % html.escape(" ".join(miss))
             if tpl_miss:
                 note += ('<br><span class="miss">缺模板 %s（把对应烧录包放进 /data/template/）</span>'
                          % html.escape(it["template"]))

@@ -77,9 +77,10 @@ start() {
 	apply
 
 	# 只 reload 一次、等足 15 秒再看结果。连续 reload 会互相打断，越 reload 越起不来。
+	# 最多等 60 秒让 netifd 就绪（首启时它起得慢），再 reload；失败重试 2 次
 	n=0
-	while [ $n -lt 3 ]; do
-		ubus list 2>/dev/null | grep -qx 'network' || { sleep 3; n=$((n + 1)); continue; }
+	while [ $n -lt 12 ]; do
+		ubus list 2>/dev/null | grep -qx 'network' || { sleep 5; n=$((n + 1)); continue; }
 		wifi reload >/dev/null 2>&1
 		sleep 15
 		air_ok && break

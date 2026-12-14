@@ -5,6 +5,7 @@
 所有持久化都在 /data 下（宿主挂载），容器本身无状态。
 """
 import html
+import gzip
 import hashlib
 import json
 import os
@@ -118,82 +119,82 @@ _worker_started = False
 _avail_cache = {"mtime": None, "set": set()}
 
 
-ONLINE_FEED = os.environ.get(
-    "ONLINE_FEED", "https://dl.openwrt.ai/releases/25.12/packages/arm_cortex-a5_vfpv4")
-ONLINE_SUBS = ("base", "packages", "luci", "routing")
 ONLINE_DIR = os.path.join(DATA_DIR, "onlineidx")
 ONLINE_TTL = 6 * 3600
 _online_cache = {"t": 0.0, "set": set()}
 
 
-def online_packages():
-    """上游在线包源里的包名（下载一次，缓存 6 小时）。
+def feed_sources():
+    """底座 repositories.conf 里的每个 src，就是构建时真正会去找包的地方。
 
-    本地包源只有目标侧 kmod 加几十个预置 ipk；zerotier、tailscale、ksmbd-server
-    这类是构建阶段才从上游拉的，只查本地会把它们误判成缺包。
+    别自己写死 URL：kmod 在 targets/<board>/<kver> 那条，luci/i18n 在 luci，
+    dockerd 这类只在 kiddin9。少一条就会把能装的包判成缺包。
     """
+    out = []
+    conf = os.path.join(IB_DIR, "repositories.conf")
+    try:
+        with open(conf, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line.startswith("src "):
+                    continue
+                parts = line.split()
+                if len(parts) >= 3:
+                    out.append((parts[1], parts[2]))
+    except OSError:
+        pass
+    return out
+
+
+def online_packages():
+    """把底座所有远端源里的包名拉下来合并（每条缓存 6 小时，拉不到用旧缓存）。"""
     now = time.time()
     if _online_cache["set"] and now - _online_cache["t"] < 3600:
         return _online_cache["set"]
-    names = set()
     try:
         os.makedirs(ONLINE_DIR, exist_ok=True)
     except OSError:
         pass
-    for sub in ONLINE_SUBS:
-        fn = os.path.join(ONLINE_DIR, sub + ".txt")
+    names = set()
+    for name, url in feed_sources():
+        fn = os.path.join(ONLINE_DIR, name + ".txt")
         fresh = os.path.isfile(fn) and (now - os.path.getmtime(fn)) < ONLINE_TTL
         if not fresh:
-            try:
-                with urllib.request.urlopen("%s/%s/Packages" % (ONLINE_FEED, sub), timeout=20) as r:
-                    open(fn, "wb").write(r.read())
-            except Exception as e:
-                print("[onlineidx] %s 拉取失败：%s" % (sub, e), flush=True)
+            got = False
+            for suffix in ("Packages", "Packages.gz"):
+                try:
+                    with urllib.request.urlopen("%s/%s" % (url, suffix), timeout=25) as r:
+                        data = r.read()
+                    if suffix.endswith(".gz"):
+                        data = gzip.decompress(data)
+                    open(fn, "wb").write(data)
+                    got = True
+                    break
+                except Exception as e:
+                    print("[onlineidx] %s %s 拉取失败：%s" % (name, suffix, e), flush=True)
+            if not got and not os.path.isfile(fn):
+                continue
         if os.path.isfile(fn):
-            with open(fn, encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    if line.startswith("Package:"):
-                        names.add(line.split(":", 1)[1].strip())
+            try:
+                with open(fn, encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        if line.startswith("Package:"):
+                            names.add(line.split(":", 1)[1].strip())
+            except OSError:
+                pass
     if names:
         _online_cache["t"] = now
         _online_cache["set"] = names
     return names
 
 
-_idx_cache = {}
-
-
-def _names_from_index(path):
-    """读一个 Packages 索引的包名（按 mtime 缓存）。"""
-    try:
-        mt = os.path.getmtime(path)
-    except OSError:
-        return set()
-    hit = _idx_cache.get(path)
-    if hit and hit[0] == mt:
-        return hit[1]
-    names = set()
-    try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                if line.startswith("Package:"):
-                    names.add(line.split(":", 1)[1].strip())
-    except OSError:
-        pass
-    _idx_cache[path] = (mt, names)
-    return names
-
-
 def available_packages():
-    """三处索引合起来：当前底座的 packages、我们自己的 /data/ib 包库、上游在线源。
+    """底座本地 packages 索引 ∪ repositories.conf 里所有远端源的包名。
 
-    底座目录里只有目标侧 kmod（1300 多个）；luci、主题、i18n、dockerd 这些
-    在 /data/ib 包库里，另一些只有上游在线才有。少查一处就会误报"缺包"。
+    底座目录里只有目标侧 kmod 加预置 ipk；luci、主题、i18n、dockerd 这些在远端源里。
+    只查本地会误报"缺包"，把 /data/ib 里另一套内核编的包算进来又会误报"能装"。
     """
     names = set(_names_from_index(os.path.join(IB_DIR, "packages", "Packages")))
-    feed_dir = os.path.join(DATA_DIR, "ib", "packages", "Packages")
-    if os.path.abspath(feed_dir) != os.path.abspath(os.path.join(IB_DIR, "packages", "Packages")):
-        names |= _names_from_index(feed_dir)
     names |= online_packages()
     return names
 

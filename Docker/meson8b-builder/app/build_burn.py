@@ -347,7 +347,7 @@ def main():
         check(raw_pkg, parts)
 
         base = os.path.basename(a.img)
-        for suffix in ("-ext4-emmc.img.gz", ".img.gz"):
+        for suffix in ("-ext4-emmc_burn.img.gz", "-ext4-emmc.img.gz", "_burn.img.gz", ".img.gz"):
             if base.endswith(suffix):
                 base = base[: -len(suffix)]
                 break

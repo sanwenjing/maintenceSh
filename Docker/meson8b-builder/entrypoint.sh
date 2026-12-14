@@ -19,7 +19,17 @@ fi
 # 3) 重建索引（每次启动都重建，保证与目录一致）
 python3 /app/feedindex.py "$PKG"
 
-# 4) 模板与打包脚本
+# 4) kwrt 底座：镜像里带一份干净的 ImageBuilder，首启同步到 /data/kwrt（构建要写，不能直接用只读层）
+if [ -d /opt/kwrt ] && [ -z "$(ls -A /data/kwrt 2>/dev/null)" ]; then
+    mkdir -p /data/kwrt
+    rsync -a /opt/kwrt/ /data/kwrt/ || cp -a /opt/kwrt/. /data/kwrt/
+fi
+if [ -d /opt/kwrt-files ] && [ -z "$(ls -A /data/kwrt-files 2>/dev/null)" ]; then
+    mkdir -p /data/kwrt-files
+    cp -a /opt/kwrt-files/. /data/kwrt-files/
+fi
+
+# 5) 模板与打包脚本
 mkdir -p /data/template
 if [ -d /opt/template ] && [ -z "$(ls -A /data/template 2>/dev/null)" ]; then
     cp -a /opt/template/. /data/template/

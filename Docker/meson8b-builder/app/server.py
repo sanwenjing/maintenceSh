@@ -28,6 +28,11 @@ from webui import (render_api_doc, render_keys_page, render_login_page,
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 IB_DIR = os.path.join(DATA_DIR, "ib")
+# 底座：legacy = 我们自己 6.18 内核那套；kwrt = 照 openwrt.ai 的做法（6.12 内核 + 它编的 rtw88 + 首启探测无线）
+STACK = (os.environ.get("STACK") or "legacy").strip().lower()
+KWRT_DIR = os.path.join(DATA_DIR, "kwrt")
+if STACK == "kwrt":
+    IB_DIR = KWRT_DIR
 OUT_DIR = os.path.join(DATA_DIR, "out")
 TMP_DIR = os.path.join(DATA_DIR, "tmp")
 JOBS_DIR = os.path.join(DATA_DIR, "jobs")
@@ -39,7 +44,7 @@ PORT = int(os.environ.get("PORT", "8000"))
 BUILD_ID = os.environ.get("BUILD_ID", "") or ""
 BUILD_COMMIT = os.environ.get("BUILD_COMMIT", "") or ""
 BUILD_TIME = os.environ.get("BUILD_TIME", "") or ""
-VERSION = "0.9.21"
+VERSION = BUILD_ID or "0.10.2"
 
 
 def _pretty_time(raw):
@@ -191,6 +196,49 @@ def collect_packages(selected):
     return out + negative
 
 
+def build_overlay_kwrt(job):
+    """kwrt 底座的文件层：底座自带的默认文件 + 按本次勾选改的地址/密码/无线。
+    无线沿用 kwrt 的做法：不写死 path，首启 wifi config 探测后再配。"""
+    c = job.get("custom") or {}
+    src = os.path.join(DATA_DIR, "kwrt-files")
+    root = os.path.join(OUT_DIR, job["id"], "files")
+    if os.path.isdir(root):
+        shutil.rmtree(root)
+    if os.path.isdir(src):
+        shutil.copytree(src, root)
+    else:
+        os.makedirs(root, exist_ok=True)
+    ud = os.path.join(root, "etc", "uci-defaults")
+    os.makedirs(ud, exist_ok=True)
+    pw = c.get("root_password") or ""
+    ssid = c.get("wifi_ssid") or "OpenWrt"
+    key = c.get("wifi_key") or ""
+    lines = ["#!/bin/sh", "# 由玩客云构建站生成（kwrt 底座）：%s" % job["id"],
+             "uci -q get network.lan >/dev/null && uci -q set network.lan.ipaddr='%s'" % c["lan_ip"],
+             "uci -q commit network",
+             "uci -q set system.@system[0].hostname='%s'" % (c.get("brand") or "OpenWrt"),
+             "uci -q commit system"]
+    if pw:
+        lines.append("(echo '%s'; sleep 1; echo '%s') | /bin/busybox passwd root >/dev/null 2>&1" % (pw, pw))
+    lines.append("exit 0")
+    p = os.path.join(ud, "92-buildstation-defaults")
+    open(p, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+    os.chmod(p, 0o755)
+    # 无线：沿用底座那份 93-wifi-auto，只把 SSID/密码替换成本次勾选的值
+    wf = os.path.join(ud, "93-wifi-auto")
+    if os.path.isfile(wf):
+        t = open(wf, encoding="utf-8").read()
+        t = t.replace("ssid='OpenWrt-330BC9'", "ssid='%s'" % ssid)
+        if key:
+            t = t.replace("encryption='psk2'", "encryption='psk2'").replace("key='00000000000'", "key='%s'" % key)
+        else:
+            t = t.replace("uci -q set wireless.default_$r.encryption='psk2'", "uci -q set wireless.default_$r.encryption='none'")
+            t = t.replace("uci -q set wireless.default_$r.key='00000000000'", "uci -q delete wireless.default_$r.key")
+        open(wf, "w", encoding="utf-8").write(t)
+    print("[overlay-kwrt] %s -> %s" % (c, root), flush=True)
+    return root
+
+
 def build_overlay(job):
     """把页面上配的后台地址 / root 密码 / WiFi 写成"首启生效"的文件层。
 
@@ -316,7 +364,8 @@ def _run_job(job):
     job["detail"] = "编译中"
     job["started"] = _now()
     job["started_ts"] = int(time.time())
-    __seed_kernel()
+    if STACK != "kwrt":
+        __seed_kernel()
     _save_job(job)
     log_path = os.path.join(JOBS_DIR, job["id"] + ".log")
     job["log"] = log_path
@@ -328,12 +377,18 @@ def _run_job(job):
         "PROFILE=" + RECIPES["profile"],
         "PACKAGES=" + " ".join(job["packages"]),
     ]
-    overlay = build_overlay(job)
+    overlay = (build_overlay_kwrt if STACK == "kwrt" else build_overlay)(job)
     if overlay:
         cmd.append("FILES=" + overlay)
-    cur = __ensure_rootfs_size()
+    cur = 0 if STACK == "kwrt" else __ensure_rootfs_size()
     t0 = time.time()
     rc = __make_image(cmd, log_path, env)
+    if rc != 0 and STACK == "kwrt":
+        job["rc"] = rc
+        job["status"] = "failed"
+        job["detail"] = "编译失败"
+        _save_job(job)
+        return
     if rc != 0:
         # rootfs 分区装不下：装备层看到 ext4_allocate / out of space，把分区翻倍再试一次
         try:
@@ -359,7 +414,8 @@ def _run_job(job):
         job["detail"] = "编译失败"
         _save_job(job)
         return
-    __rootfs_fix(job)
+    if STACK != "kwrt":
+        __rootfs_fix(job)
 
     src = os.path.join(IB_DIR, "bin/targets/amlogic/meson8b")
     dest = os.path.join(OUT_DIR, job["id"])
@@ -367,7 +423,8 @@ def _run_job(job):
     files = []
     img = None
     for name in sorted(os.listdir(src)):
-        if name.startswith("openwrt-") and (name.endswith(".img.gz") or name.endswith(".manifest")):
+        if (name.startswith("openwrt-") or name.startswith("kwrt-")) \
+                and (name.endswith(".img.gz") or name.endswith(".manifest")):
             shutil.copy2(os.path.join(src, name), os.path.join(dest, name))
             if name.endswith(".img.gz"):
                 img = os.path.join(dest, name)

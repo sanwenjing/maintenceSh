@@ -32,8 +32,12 @@ WORKDIR /app
 COPY app/server.py app/authn.py app/webui.py app/recipes.json app/build_burn.py app/amltool.py app/netstack.py app/brand.py app/systemfix.py /app/
 
 # 内置包源与烧录模板：构建时不再联网取包，换机器也不丢
+# 底座 A（legacy）：我们自己的 6.18 内核 + 内置包源
 COPY feed /opt/feed
 COPY template /opt/template
+# 底座 B（kwrt）：照 openwrt.ai 的做法 —— 它的 ImageBuilder（6.12 内核 + 配套 rtw88）与首启探测无线的文件层
+COPY kwrt/ib /opt/kwrt
+COPY kwrt/files /opt/kwrt-files
 COPY app/feedindex.py /app/feedindex.py
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh

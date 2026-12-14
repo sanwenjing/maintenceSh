@@ -1,0 +1,23 @@
+#!/bin/sh
+# 首启：探测显卡（phy）并生成 wireless 配置，然后配成 5G AP 并打开
+/sbin/wifi config >/dev/null 2>&1
+RAD=""
+for s in $(uci show wireless 2>/dev/null | sed -n 's/^wireless\.\(radio[0-9]*\)\.type=.*/\1/p'); do
+	RAD="$RAD $s"
+done
+for r in $RAD; do
+	uci -q set wireless.$r.disabled='0'
+	uci -q set wireless.$r.country='CN'
+	uci -q set wireless.$r.band='5g'
+	uci -q set wireless.$r.channel='36'
+	uci -q set wireless.$r.htmode='VHT80'
+	uci -q set wireless.default_$r=wifi-iface
+	uci -q set wireless.default_$r.device="$r"
+	uci -q set wireless.default_$r.network='lan'
+	uci -q set wireless.default_$r.mode='ap'
+	uci -q set wireless.default_$r.ssid='OpenWrt-330BC9'
+	uci -q set wireless.default_$r.encryption='psk2'
+	uci -q set wireless.default_$r.key='00000000000'
+done
+uci -q commit wireless
+exit 0

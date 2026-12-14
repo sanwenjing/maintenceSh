@@ -1,0 +1,7 @@
+#!/bin/sh
+# 首启：把 wifi-auto 注册成开机服务，并在本次启动里立刻拉起来。
+# 不能用 93-wifi-auto 那种同步写法：uci-defaults 阶段 USB 网卡还没枚举，
+# 那时调 /sbin/wifi config 会卡住，后面 94/95 全部不执行。
+[ -x /etc/init.d/wifi-auto ] && /etc/init.d/wifi-auto enable >/dev/null 2>&1
+[ -x /etc/init.d/wifi-auto ] && /etc/init.d/wifi-auto start >/dev/null 2>&1 &
+exit 0

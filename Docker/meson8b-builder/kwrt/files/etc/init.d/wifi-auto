@@ -1,0 +1,76 @@
+#!/bin/sh /etc/rc.common
+# 首启/开机：按硬件能力配置无线（有 5G 用 5G，没有才退 2.4G）。
+# SSID/密码取自 /etc/wifi-defaults.conf（构建站写入，LuCI 可改）。
+# 关键点：不在 uci-defaults 阶段跑，那时 USB 网卡还没枚举完成；
+# 这里等 phy 出现再配，避免拿到空配置或被 netifd 的默认值覆盖。
+START=95
+STOP=10
+
+start() {
+	[ -e /etc/wifi-auto.done ] && return 0
+
+	n=0
+	while [ $n -lt 40 ]; do
+		[ -e /sys/class/ieee80211/phy0 ] && break
+		sleep 1; n=$((n + 1))
+	done
+	[ -e /sys/class/ieee80211/phy0 ] || { logger -t wifi-auto "phy0 未出现，放弃"; return 1; }
+
+	SSID='OpenWrt'
+	KEY=''
+	[ -f /etc/wifi-defaults.conf ] && . /etc/wifi-defaults.conf
+	SSID="${SSID:-OpenWrt}"
+
+	dev=$(readlink -f /sys/class/ieee80211/phy0/device 2>/dev/null)
+	p0=${dev#/sys/devices/}
+	[ -n "$p0" ] && [ "$p0" != "$dev" ] || p0=$(uci -q get wireless.radio0.path)
+	[ -n "$p0" ] || { logger -t wifi-auto "拿不到 phy path，放弃"; return 1; }
+
+	if iw phy phy0 info 2>/dev/null | grep -q '5180\.0 MHz'; then
+		band=5g; chan=36; ht=VHT80
+	else
+		band=2g; chan=6; ht=HT20
+	fi
+
+	uci -q delete wireless.radio1
+	uci -q set wireless.radio0=wifi-device
+	uci -q set wireless.radio0.type='mac80211'
+	uci -q set wireless.radio0.path="$p0"
+	uci -q set wireless.radio0.band="$band"
+	uci -q set wireless.radio0.channel="$chan"
+	uci -q set wireless.radio0.htmode="$ht"
+	uci -q set wireless.radio0.country='CN'
+	uci -q set wireless.radio0.disabled='0'
+
+	uci -q set wireless.default_radio0=wifi-iface
+	uci -q set wireless.default_radio0.device='radio0'
+	uci -q set wireless.default_radio0.network='lan'
+	uci -q set wireless.default_radio0.mode='ap'
+	uci -q set wireless.default_radio0.ssid="$SSID"
+	uci -q set wireless.default_radio0.disabled='0'
+	if [ -n "$KEY" ]; then
+		uci -q set wireless.default_radio0.encryption='psk2'
+		uci -q set wireless.default_radio0.key="$KEY"
+	else
+		uci -q set wireless.default_radio0.encryption='none'
+		uci -q delete wireless.default_radio0.key
+	fi
+	uci -q commit wireless
+
+	n=0
+	while [ $n -lt 60 ]; do
+		ubus -S list 2>/dev/null | grep -q '"network"' || { sleep 3; n=$((n + 3)); continue; }
+		wifi reload >/dev/null 2>&1
+		sleep 6
+		iw dev 2>/dev/null | grep -q "ssid $SSID" && break
+		sleep 6; n=$((n + 12))
+	done
+
+	logger -t wifi-auto "band=$band ch=$chan htmode=$ht ssid=$SSID enc=$([ -n "$KEY" ] && echo psk2 || echo none)"
+	touch /etc/wifi-auto.done
+	return 0
+}
+
+stop() {
+	:
+}

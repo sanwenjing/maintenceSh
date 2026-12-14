@@ -188,6 +188,30 @@ def online_packages():
     return names
 
 
+_idx_cache = {}
+
+
+def _names_from_index(path):
+    """读一个 Packages 索引里的包名（按 mtime 缓存）。"""
+    try:
+        mt = os.path.getmtime(path)
+    except OSError:
+        return set()
+    hit = _idx_cache.get(path)
+    if hit and hit[0] == mt:
+        return hit[1]
+    names = set()
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if line.startswith("Package:"):
+                    names.add(line.split(":", 1)[1].strip())
+    except OSError:
+        pass
+    _idx_cache[path] = (mt, names)
+    return names
+
+
 def available_packages():
     """底座本地 packages 索引 ∪ repositories.conf 里所有远端源的包名。
 

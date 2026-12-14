@@ -30,6 +30,12 @@ if [ -d /opt/kwrt-files ]; then
     rsync -a --checksum /opt/kwrt-files/ /data/kwrt-files/ || cp -a /opt/kwrt-files/. /data/kwrt-files/
 fi
 
+# 4.5) 离线兜底源：/data/kwrt/dl 里留着的 ipk 直接当本地源用（断网时的最后一层）
+CONF=/data/kwrt/repositories.conf
+if [ -f "$CONF" ] && ! grep -q "^src offline " "$CONF"; then
+    printf '\nsrc offline file:/data/kwrt/dl\n' >> "$CONF"
+fi
+
 # 5) 模板与打包脚本
 mkdir -p /data/template
 if [ -d /opt/template ] && [ -z "$(ls -A /data/template 2>/dev/null)" ]; then

@@ -36,6 +36,11 @@ if [ -f "$CONF" ] && ! grep -q "^src offline " "$CONF"; then
     printf '\nsrc offline file:/data/kwrt/dl\n' >> "$CONF"
 fi
 
+# 4.6) 给离线源重建索引：dl 里攒的 ipk 要有一份 Packages 才找得到
+if [ -d /data/kwrt/dl ] && ls /data/kwrt/dl/*.ipk >/dev/null 2>&1; then
+    python3 /app/feedindex.py /data/kwrt/dl >/dev/null 2>&1 || true
+fi
+
 # 5) 模板与打包脚本
 mkdir -p /data/template
 if [ -d /opt/template ] && [ -z "$(ls -A /data/template 2>/dev/null)" ]; then

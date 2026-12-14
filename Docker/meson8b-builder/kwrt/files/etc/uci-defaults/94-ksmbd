@@ -1,6 +1,7 @@
 #!/bin/sh
 # 首启：文件共享立即可用（匿名可读），共享条目由 diskmgr 按盘生成
 uci -q set ksmbd.globals=globals
+uci -q set ksmbd.globals.enabled='1'
 uci -q set ksmbd.globals.workgroup='WORKGROUP'
 uci -q set ksmbd.globals.description='OpenWrt'
 uci -q set ksmbd.globals.interface='lan'

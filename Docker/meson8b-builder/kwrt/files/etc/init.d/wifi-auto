@@ -1,44 +1,22 @@
 #!/bin/sh /etc/rc.common
 # 首启/开机：按硬件能力配置无线（有 5G 用 5G，没有才退 2.4G）。
 # SSID/密码取自 /etc/wifi-defaults.conf（构建站写入，LuCI 可改）。
-# 关键点：不在 uci-defaults 阶段跑，那时 USB 网卡还没枚举完成；
-# 这里等 phy 出现再配，避免拿到空配置或被 netifd 的默认值覆盖。
-START=95
+#
+# 两个坑都实测过，别再踩：
+#  1. uci-defaults 阶段（系统刚起、网卡未枚举）调 wifi config/up 会卡死，连累后续脚本；
+#  2. reload 发得太早（rcS 中途、netifd 未就绪）会被忽略 —— 配置写对了，空口还是旧的。
+# 所以：START=99，等 phy、等 netifd，reload 后必须验证到空口真的对才收工。
+START=99
 STOP=10
 
-start() {
-	[ -e /etc/wifi-auto.done ] && return 0
-
-	n=0
-	while [ $n -lt 40 ]; do
-		[ -e /sys/class/ieee80211/phy0 ] && break
-		sleep 1; n=$((n + 1))
-	done
-	[ -e /sys/class/ieee80211/phy0 ] || { logger -t wifi-auto "phy0 未出现，放弃"; return 1; }
-
-	SSID='OpenWrt'
-	KEY=''
-	[ -f /etc/wifi-defaults.conf ] && . /etc/wifi-defaults.conf
-	SSID="${SSID:-OpenWrt}"
-
-	dev=$(readlink -f /sys/class/ieee80211/phy0/device 2>/dev/null)
-	p0=${dev#/sys/devices/}
-	[ -n "$p0" ] && [ "$p0" != "$dev" ] || p0=$(uci -q get wireless.radio0.path)
-	[ -n "$p0" ] || { logger -t wifi-auto "拿不到 phy path，放弃"; return 1; }
-
-	if iw phy phy0 info 2>/dev/null | grep -q '5180\.0 MHz'; then
-		band=5g; chan=36; ht=VHT80
-	else
-		band=2g; chan=6; ht=HT20
-	fi
-
+apply() {
 	uci -q delete wireless.radio1
 	uci -q set wireless.radio0=wifi-device
 	uci -q set wireless.radio0.type='mac80211'
-	uci -q set wireless.radio0.path="$p0"
-	uci -q set wireless.radio0.band="$band"
-	uci -q set wireless.radio0.channel="$chan"
-	uci -q set wireless.radio0.htmode="$ht"
+	uci -q set wireless.radio0.path="$P0"
+	uci -q set wireless.radio0.band="$BAND"
+	uci -q set wireless.radio0.channel="$CHAN"
+	uci -q set wireless.radio0.htmode="$HT"
 	uci -q set wireless.radio0.country='CN'
 	uci -q set wireless.radio0.disabled='0'
 
@@ -56,19 +34,64 @@ start() {
 		uci -q delete wireless.default_radio0.key
 	fi
 	uci -q commit wireless
+}
+
+# 空口是否真的按期望在广播（这两个都要对，只查 uci 不算数）
+air_ok() {
+	iw dev 2>/dev/null | grep -q "ssid $SSID" || return 1
+	if [ -n "$KEY" ]; then
+		grep -q '^wpa=2' /var/run/hostapd-phy0.conf 2>/dev/null || return 1
+	fi
+	return 0
+}
+
+start() {
+	SSID='OpenWrt'
+	KEY=''
+	[ -f /etc/wifi-defaults.conf ] && . /etc/wifi-defaults.conf
+	SSID="${SSID:-OpenWrt}"
+	BAND=2g; CHAN=6; HT=HT20
 
 	n=0
-	while [ $n -lt 60 ]; do
-		ubus -S list 2>/dev/null | grep -q '"network"' || { sleep 3; n=$((n + 3)); continue; }
+	while [ $n -lt 40 ]; do
+		[ -e /sys/class/ieee80211/phy0 ] && break
+		sleep 1; n=$((n + 1))
+	done
+	[ -e /sys/class/ieee80211/phy0 ] || { logger -t wifi-auto "phy0 未出现，放弃"; return 1; }
+
+	dev=$(readlink -f /sys/class/ieee80211/phy0/device 2>/dev/null)
+	P0=${dev#/sys/devices/}
+	[ -n "$P0" ] && [ "$P0" != "$dev" ] || P0=$(uci -q get wireless.radio0.path)
+	[ -n "$P0" ] || { logger -t wifi-auto "拿不到 phy path，放弃"; return 1; }
+
+	if iw phy phy0 info 2>/dev/null | grep -q '5180\.0 MHz'; then
+		BAND=5g; CHAN=36; HT=VHT80
+	fi
+
+	# 快速路径：配置和空口都已经对了就什么都不做（避免每次开机把无线断一下）
+	if [ "$(uci -q get wireless.default_radio0.ssid)" = "$SSID" ] && air_ok; then
+		logger -t wifi-auto "已就绪：$SSID ($BAND)"
+		return 0
+	fi
+
+	apply
+
+	# 只 reload 一次、等足 15 秒再看结果。连续 reload 会互相打断，越 reload 越起不来。
+	n=0
+	while [ $n -lt 3 ]; do
+		ubus list 2>/dev/null | grep -qx 'network' || { sleep 3; n=$((n + 1)); continue; }
 		wifi reload >/dev/null 2>&1
-		sleep 6
-		iw dev 2>/dev/null | grep -q "ssid $SSID" && break
-		sleep 6; n=$((n + 12))
+		sleep 15
+		air_ok && break
+		n=$((n + 1))
 	done
 
-	logger -t wifi-auto "band=$band ch=$chan htmode=$ht ssid=$SSID enc=$([ -n "$KEY" ] && echo psk2 || echo none)"
-	touch /etc/wifi-auto.done
-	return 0
+	if air_ok; then
+		logger -t wifi-auto "已应用：$SSID band=$BAND ch=$CHAN enc=$([ -n "$KEY" ] && echo psk2 || echo none)"
+		return 0
+	fi
+	logger -t wifi-auto "警告：配置已写入但空口未生效（$SSID）"
+	return 1
 }
 
 stop() {

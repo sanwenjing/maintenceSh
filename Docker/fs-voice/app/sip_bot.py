@@ -42,6 +42,7 @@ import vision
 import zh
 import voice_core as vc
 import behave
+import ttsfallback
 
 # 语音转写等确认：号码 -> 转出来的话
 _SMS_PENDING = {}
@@ -3548,6 +3549,11 @@ class Talker(threading.Thread):
         self.early = None         # 早转写的结果，稍纵即逝，只对得上长度才用
         self.announce = False     # 同事打来通报：听完就挂，别你来我往
         self.hangup_requested = False
+        # TTS 兜底提示音：这通里合成了几次失败的、有没有正常说出过一句、
+        # 兜底收场句播完要不要挂（见 say / _tts_fallback）
+        self._tts_fail = 0
+        self._spoke = False
+        self._hangup_when_done = ""
         # 这通的电平事实：结束交给模型看，增益它自己定
         self.audio = {"frames": 0, "loud": 0, "lv": 0.0, "lv2": 0.0,
                       "peak": 0, "asr": 0, "empty": 0}
@@ -3741,12 +3747,43 @@ class Talker(threading.Thread):
             wav = vc.synthesize(text, rate=SR)
         except Exception as e:
             log("合成失败，这句不说了：%s" % str(e)[:60])
+            self._tts_fallback()
             return
         if not wav:
+            self._tts_fallback()
             return
         pcm, _ = vc.pcm_of_wav(wav)
         self.port.push_tx(pcm)
         self.speaking = True
+        self._tts_fail = 0
+        self._spoke = True
+        # TTS 这会是通的：顺手看一眼兜底提示音齐不齐，缺了后台补做
+        ttsfallback.heal_async(VOICE_NAME, DATA_DIR)
+
+    def _tts_fallback(self):
+        """TTS 没合成出来：放提前存好的提示音，别让对方干等。
+
+        同一通里连着两次合成不出来，第二次改放收场句、播完挂断——
+        一直"卡"下去没意义。兜底音文件也没有就维持原样（这句空着）。
+        """
+        self._tts_fail = getattr(self, "_tts_fail", 0) + 1
+        if self._tts_fail >= 2:
+            key, end = "bye", "TTS 连续失败"
+        elif not getattr(self, "_spoke", False):
+            key, end = "open", ""
+        else:
+            key, end = "busy", ""
+        pcm = ttsfallback.get(DATA_DIR, key)
+        if not pcm:
+            log("TTS 兜底音也没有（%s），这句只能空着" % key)
+            if end:
+                self._hangup(end)
+            return
+        self.port.push_tx(pcm)
+        self.speaking = True
+        log("TTS 兜底：放预录提示音 %s（第 %d 次）" % (key, self._tts_fail))
+        if end:
+            self._hangup_when_done = end
 
     def _hangup(self, why=""):
         """要挂电话：这里只举手，真发 BYE 交给 watch 线程。
@@ -3973,6 +4010,11 @@ class Talker(threading.Thread):
             if self.speaking and self.port.tx_len() <= FRAME:
                 self.speaking = False
                 log("播完了，开始听")
+                # 兜底收场句播完了：该挂了（_tts_fallback 里立的口令）
+                if getattr(self, "_hangup_when_done", ""):
+                    _why = self._hangup_when_done
+                    self._hangup_when_done = ""
+                    self._hangup(_why)
 
             chunk = self.port.take_rx(FRAME)
             if not chunk:
@@ -5310,6 +5352,13 @@ class Bot:
         顺带把 ASR 也预热一遍：whisper-cli 是独立进程，每通电话第一次调用要现读模型，
         冷启实测能吃掉十几秒，对方就听到一大段空白。拿一秒静音先跑一趟，把路踩热。
         """
+        # TTS 兜底提示音：趁着刚起来 TTS 肯定是通的，提前合成好存盘
+        # （<data>/tts_fallback/，镜像里不带音频）。单独开线程，别耽误下面
+        try:
+            threading.Thread(target=ttsfallback.ensure,
+                             args=(VOICE_NAME, DATA_DIR), daemon=True).start()
+        except Exception as e:
+            log("预热 TTS 兜底音失败：", e)
         try:
             if hold.PROMPT_AT <= 0 or not hold.PROMPT_TEXT:
                 return

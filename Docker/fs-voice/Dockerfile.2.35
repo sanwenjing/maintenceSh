@@ -1,0 +1,21 @@
+# fs-voice 2.35 —— 2.34 底座 + TTS 挂了不再静默：预合成兜底提示音
+#
+# 相对 2.34 只动 TTS 兜底这一条线：
+#   1. 新增 app/ttsfallback.py：三段固定话术（开场 / 卡 / 收场）运行时用当前 TTS
+#      服务合成、存到 <data>/tts_fallback/，镜像里不带音频；指纹（文案+TTS地址+
+#      音色）变了自动重合成，正常合成成功一次就顺手补缺。
+#   2. sip_bot.py：say() 合成失败不再直接空着，改放预录兜底；开场失败放开场、
+#      中途失败放"卡了"、同一通连续两次失败放收场并挂断；启动预热时起线程合成。
+#   3. 只覆盖 say()；按键提示音（_push_text）/ 等待口播仍走原路，不在这版范围。
+#
+FROM repo.local.com/fs-voice:2.34
+COPY app/ /opt/voice/app/
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+LABEL org.opencontainers.image.version=$BUILD_ID \
+      org.opencontainers.image.revision=$BUILD_COMMIT \
+      org.opencontainers.image.created=$BUILD_TIME
+RUN printf '{"name":"fs-voice","version":"%s","commit":"%s","built":"%s"}\n' \
+      "$BUILD_ID" "$BUILD_COMMIT" "$BUILD_TIME" > /etc/voice-build.json \
+ && rm -f /opt/voice/app/darling/*.bak.* /opt/voice/app/*.bak.*

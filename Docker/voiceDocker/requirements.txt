@@ -1,0 +1,13 @@
+# 2026-12-11 与线上瘦身环境（/opt/sensevoice/venv_new）逐一对齐的版本
+# 注意：python-multipart 是 FastAPI UploadFile/File 的隐式必需，元数据里查不到；
+#       sherpa_onnx 自带 libonnxruntime.so，不要另装 onnxruntime；
+#       uvloop/httptools 是 uvicorn loop=auto 会选中的，删了等于悄悄换事件循环。
+fastapi==0.165.1
+uvicorn==0.55.0
+sherpa-onnx==2.0.3
+numpy==1.26.4
+soundfile==0.14.0
+requests==2.34.2
+python-multipart==0.0.34
+uvloop==0.23.0
+httptools==0.9.0

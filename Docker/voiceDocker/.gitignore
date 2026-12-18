@@ -1,0 +1,5 @@
+# 3MB 静态 ffmpeg 从 fs-voice 镜像里取，不入库（build.sh 会自动抠出来）
+ffmpeg-static
+models/
+*.log
+.env

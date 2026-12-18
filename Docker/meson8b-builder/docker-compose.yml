@@ -1,0 +1,24 @@
+version: "3.7"
+
+services:
+  meson8b-builder:
+    image: repo.local.com/meson8b-builder:0.3
+    build:
+      context: .
+      args:
+        BUILD_ID: ${BUILD_ID:-dev}
+        BUILD_COMMIT: ${BUILD_COMMIT:-nogit}
+        BUILD_TIME: ${BUILD_TIME:-unknown}
+    container_name: meson8b-builder
+    restart: unless-stopped
+    ports:
+      - "8099:8000"
+    volumes:
+      # IB（337MB）+ 包源 + 产物都在宿主上，镜像里一个字节都不放，换版本不用重打镜像
+      - /srv/meson8b-builder:/data
+    environment:
+      DATA_DIR: /data
+      PORT: "8000"
+    # ImageBuilder 解包 + 装包是内存/IO 活，别让它把宿主机吃穿
+    mem_limit: 6g
+    cpus: "8"

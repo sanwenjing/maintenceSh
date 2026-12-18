@@ -1,0 +1,32 @@
+#!/bin/sh
+# 容器启动：把镜像内置的包源同步进 /data/ib/packages，重建索引，再起服务。
+set -e
+
+FEED=/opt/feed
+PKG=/data/ib/packages
+mkdir -p "$PKG"
+
+# 1) 镜像内的包源为准（多退少不补：--checksum 覆盖同名，--delete 不用于保留热加包）
+if [ -d "$FEED" ] && [ -n "$(ls -A "$FEED" 2>/dev/null)" ]; then
+    rsync -a --checksum "$FEED"/ "$PKG"/ || cp -a "$FEED"/. "$PKG"/
+fi
+
+# 2) 热加目录：临时试包放 /data/feed-extra，不用重打镜像
+if [ -d /data/feed-extra ]; then
+    rsync -a --checksum /data/feed-extra/ "$PKG"/ || true
+fi
+
+# 3) 重建索引（每次启动都重建，保证与目录一致）
+python3 /app/feedindex.py "$PKG"
+
+# 4) 模板与打包脚本
+mkdir -p /data/template
+if [ -d /opt/template ] && [ -z "$(ls -A /data/template 2>/dev/null)" ]; then
+    cp -a /opt/template/. /data/template/
+fi
+for f in build_burn.py amltool.py; do
+    if [ -f "/app/$f" ]; then cp -f "/app/$f" "/data/$f"; fi
+done
+
+echo "[entrypoint] feed=$(grep -c '^Package: ' "$PKG/Packages" 2>/dev/null || echo 0) template=$(ls /data/template 2>/dev/null | tr '\n' ' ')"
+exec python3 -u /app/server.py

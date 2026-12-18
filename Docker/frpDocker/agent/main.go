@@ -228,6 +228,7 @@ func (a *agent) tick() {
 		"image_version": bi.ImageVersion,
 		"build_commit":  bi.BuildCommit,
 		"built_at":      bi.BuiltAt,
+		"arch":          bi.Arch,
 		"applied_rev":   itoa(a.currentRev()),
 		"server_id":     itoa(a.o.serverID),
 		"tunnels":       tunnelsJSON(a.proc.Tunnels()),

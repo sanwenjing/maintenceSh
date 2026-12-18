@@ -128,7 +128,9 @@ curl -s http://127.0.0.1:8080/healthz
 | Debian/Ubuntu | sources 里 `deb http://<host>:8080/debian ...` |
 | yum/dnf | baseurl 指到 `http://<host>:8080/centos/...` 等对应通道前缀 |
 
-## 环境变量（`env.example` 可覆盖）
+## 环境变量（`env.example`）
+
+`docker-compose.yml` 为兼容 CentOS 7 上的 `docker-compose 1.13`，端口/挂载/环境变量写的是生产默认实值（8080、`/home/data/repo`、`/home/data/repo-cache`），改部署参数直接改 compose 文件。下面的变量用于直接 `docker run` 或镜像内默认值。
 
 | 变量 | 默认 | 说明 |
 |---|---|---|

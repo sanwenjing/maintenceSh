@@ -1,0 +1,50 @@
+FROM repo.local.com/ssh-ubuntu:1.0
+
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+
+LABEL org.opencontainers.image.title="meson8b-builder" \
+      org.opencontainers.image.description="玩客云(amlogic-meson8b)固件构建站：Web 勾选 -> ImageBuilder -> emmc.img.gz；包源内置，构建全程离线" \
+      org.opencontainers.image.build-id="${BUILD_ID}" \
+      org.opencontainers.image.revision="${BUILD_COMMIT}" \
+      org.opencontainers.image.created="${BUILD_TIME}"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    DATA_DIR=/data \
+    PORT=8000 \
+    BUILD_ID=${BUILD_ID} \
+    BUILD_COMMIT=${BUILD_COMMIT} \
+    BUILD_TIME=${BUILD_TIME} \
+    PYTHONUNBUFFERED=1
+
+# ImageBuilder 自身要用的宿主工具：bash/perl/python3 用于脚本，gzip/xz/tar/cpio 用于打包
+RUN sed -i 's#http://archive.ubuntu.com#http://mirrors.cloud.tencent.com#g; s#http://security.ubuntu.com#http://mirrors.cloud.tencent.com#g' \
+      /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null || true; \
+    apt-get update && \
+    apt-get install -y --no-install-recommends \
+      bash perl python3 gzip xz-utils tar cpio bzip2 unzip util-linux \
+      rsync file findutils diffutils patch make wget ca-certificates \
+      zlib1g-dev libncurses5-dev && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY app/server.py app/authn.py app/webui.py app/recipes.json app/build_burn.py app/amltool.py app/netstack.py app/brand.py app/systemfix.py /app/
+
+# 内置包源与烧录模板：构建时不再联网取包，换机器也不丢
+COPY feed /opt/feed
+COPY template /opt/template
+COPY app/feedindex.py /app/feedindex.py
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+
+# 底座镜像自带 ENTRYPOINT /bin/sh /np.start，会吃掉 CMD，必须清掉
+ENTRYPOINT []
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD python3 -c "import urllib.request,json,sys; \
+d=json.load(urllib.request.urlopen('http://127.0.0.1:8000/healthz',timeout=4)); \
+sys.exit(0 if d['status']=='ok' else 1)"
+
+EXPOSE 8000
+ENTRYPOINT ["/bin/sh", "/entrypoint.sh"]

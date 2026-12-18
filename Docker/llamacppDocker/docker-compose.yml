@@ -44,9 +44,19 @@ services:
       - q8_0
       - --cache-type-v
       - q8_0
+      - --temp
+      - "0.6"
+      - --top-p
+      - "0.95"
+      - --top-k
+      - "20"
+      - --min-p
+      - "0.05"
+      - --repeat-penalty
+      - "1.05"
 
     environment:
-      LLAMA_ARG_REASONING: "off"
+      LLAMA_ARG_REASONING: "on"
       NVIDIA_VISIBLE_DEVICES: "all"
       NVIDIA_DRIVER_CAPABILITIES: "compute,utility"
 

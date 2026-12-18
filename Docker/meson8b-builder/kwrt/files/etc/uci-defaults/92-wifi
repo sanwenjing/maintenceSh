@@ -1,0 +1,52 @@
+#!/bin/sh
+# 首启：用纯 uci set 把无线配置写进 /etc/config/wireless（开箱即用）。
+# 不在 uci-defaults 阶段调 wifi config / wifi up / wifi reload：
+#   - 那时 USB 网卡可能还没枚举完，wifi config 会卡死，连累后面的 94/95；
+#   - 也不需要 reload：netifd 在 S20network 才启动，它读到的就是我们写好的这份。
+# 如果此刻 phy0 还没出现（或读不到频段），不写，交给开机后的 wifi-auto 兜底。
+[ -f /etc/wifi-defaults.conf ] && . /etc/wifi-defaults.conf
+SSID="${SSID:-OpenWrt}"
+KEY="${KEY:-}"
+
+[ -e /sys/class/ieee80211/phy0 ] || exit 0
+
+dev=$(readlink -f /sys/class/ieee80211/phy0/device 2>/dev/null)
+P0=${dev#/sys/devices/}
+[ -n "$P0" ] && [ "$P0" != "$dev" ] || exit 0
+
+INFO=$(iw phy phy0 info 2>/dev/null)
+BAND=2g; CHAN=6; HT=HT20
+if echo "$INFO" | grep -q '5180\.0 MHz'; then
+	BAND=5g; CHAN=36; HT=VHT80
+elif ! echo "$INFO" | grep -q '2412\.0 MHz'; then
+	# 频段还没读出来，交给 wifi-auto 兜底，别猜
+	exit 0
+fi
+
+[ -f /etc/config/wireless ] || touch /etc/config/wireless
+uci -q delete wireless.radio1
+uci -q set wireless.radio0=wifi-device
+uci -q set wireless.radio0.type='mac80211'
+uci -q set wireless.radio0.path="$P0"
+uci -q set wireless.radio0.band="$BAND"
+uci -q set wireless.radio0.channel="$CHAN"
+uci -q set wireless.radio0.htmode="$HT"
+uci -q set wireless.radio0.country='CN'
+uci -q set wireless.radio0.disabled='0'
+
+uci -q set wireless.default_radio0=wifi-iface
+uci -q set wireless.default_radio0.device='radio0'
+uci -q set wireless.default_radio0.network='lan'
+uci -q set wireless.default_radio0.mode='ap'
+uci -q set wireless.default_radio0.ssid="$SSID"
+uci -q set wireless.default_radio0.disabled='0'
+if [ -n "$KEY" ]; then
+	uci -q set wireless.default_radio0.encryption='psk2'
+	uci -q set wireless.default_radio0.key="$KEY"
+else
+	uci -q set wireless.default_radio0.encryption='none'
+	uci -q delete wireless.default_radio0.key
+fi
+uci -q commit wireless
+logger -t wifi-init "written: ssid=$SSID band=$BAND ch=$CHAN enc=$([ -n "$KEY" ] && echo psk2 || echo none)"
+exit 0

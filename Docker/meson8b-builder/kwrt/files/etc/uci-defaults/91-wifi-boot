@@ -1,7 +1,7 @@
 #!/bin/sh
-# 首启：把 wifi-auto 注册成开机服务，并在本次启动里补一次。
+# 首启：把 wifi-auto 注册成开机服务，并在本次启动里补一次（兜底）。
 # rcS 在启动时就展开了 /etc/rc.d/S* 列表，这时新建的 S99wifi-auto 本轮不会被跑到，
 # 所以在后台等系统起来再手动跑一次；下次开机就由 S99 正常接管。
 [ -x /etc/init.d/wifi-auto ] && /etc/init.d/wifi-auto enable >/dev/null 2>&1
-( sleep 20; [ -x /etc/init.d/wifi-auto ] && /etc/init.d/wifi-auto start ) >/dev/null 2>&1 &
+( sleep 25; [ -x /etc/init.d/wifi-auto ] && /etc/init.d/wifi-auto start ) >/dev/null 2>&1 &
 exit 0

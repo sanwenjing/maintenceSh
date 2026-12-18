@@ -1,11 +1,7 @@
 #!/bin/sh /etc/rc.common
-# 首启/开机：按硬件能力配置无线（有 5G 用 5G，没有才退 2.4G）。
-# SSID/密码取自 /etc/wifi-defaults.conf（构建站写入，LuCI 可改）。
-#
-# 两个坑都实测过，别再踩：
-#  1. uci-defaults 阶段（系统刚起、网卡未枚举）调 wifi config/up 会卡死，连累后续脚本；
-#  2. reload 发得太早（rcS 中途、netifd 未就绪）会被忽略 —— 配置写对了，空口还是旧的。
-# 所以：START=99，等 phy、等 netifd，reload 后必须验证到空口真的对才收工。
+# 开机兜底：如果 uci-defaults 阶段（92-wifi）没能把无线配置写对，这里等网卡和
+# netifd 就绪后补写并 reload；配置和空口都已经是对的，就什么都不做。
+# 用户之后在 LuCI 改过无线（/etc/wifi-auto.done 已存在）就不再碰。
 START=99
 STOP=10
 
@@ -36,7 +32,7 @@ apply() {
 	uci -q commit wireless
 }
 
-# 空口是否真的按期望在广播（这两个都要对，只查 uci 不算数）
+# 空口是否真的按期望在广播（只查 uci 不够）
 air_ok() {
 	iw dev 2>/dev/null | grep -q "ssid $SSID" || return 1
 	if [ -n "$KEY" ]; then
@@ -46,6 +42,8 @@ air_ok() {
 }
 
 start() {
+	[ -e /etc/wifi-auto.done ] && return 0
+
 	SSID='OpenWrt'
 	KEY=''
 	[ -f /etc/wifi-defaults.conf ] && . /etc/wifi-defaults.conf
@@ -68,29 +66,42 @@ start() {
 		BAND=5g; CHAN=36; HT=VHT80
 	fi
 
-	# 快速路径：配置和空口都已经对了就什么都不做（避免每次开机把无线断一下）
-	if [ "$(uci -q get wireless.default_radio0.ssid)" = "$SSID" ] && air_ok; then
-		logger -t wifi-auto "已就绪：$SSID ($BAND)"
-		return 0
+	# 配置已是目标（92-wifi 写过）：先等空口自己起来，别急着动它
+	if [ "$(uci -q get wireless.default_radio0.ssid)" = "$SSID" ] && \
+	   [ "$(uci -q get wireless.radio0.band)" = "$BAND" ]; then
+		n=0
+		while [ $n -lt 6 ]; do
+			if air_ok; then
+				logger -t wifi-auto "已就绪：$SSID ($BAND)"
+				touch /etc/wifi-auto.done
+				return 0
+			fi
+			sleep 5; n=$((n + 1))
+		done
 	fi
 
 	apply
 
-	# 只 reload 一次、等足 15 秒再看结果。连续 reload 会互相打断，越 reload 越起不来。
-	# 最多等 60 秒让 netifd 就绪（首启时它起得慢），再 reload；失败重试 2 次
+	# 等 netifd 就绪（最多 60 秒），reload 一次等 15 秒校验，失败最多再试 2 次。
+	# 不要连着重试：连续 reload 会互相打断。
 	n=0
 	while [ $n -lt 12 ]; do
-		ubus list 2>/dev/null | grep -qx 'network' || { sleep 5; n=$((n + 1)); continue; }
+		ubus list 2>/dev/null | grep -qx 'network' && break
+		sleep 5; n=$((n + 1))
+	done
+
+	n=0
+	while [ $n -lt 3 ]; do
 		wifi reload >/dev/null 2>&1
 		sleep 15
-		air_ok && break
+		if air_ok; then
+			logger -t wifi-auto "已应用：$SSID band=$BAND ch=$CHAN enc=$([ -n "$KEY" ] && echo psk2 || echo none)"
+			touch /etc/wifi-auto.done
+			return 0
+		fi
 		n=$((n + 1))
 	done
 
-	if air_ok; then
-		logger -t wifi-auto "已应用：$SSID band=$BAND ch=$CHAN enc=$([ -n "$KEY" ] && echo psk2 || echo none)"
-		return 0
-	fi
 	logger -t wifi-auto "警告：配置已写入但空口未生效（$SSID）"
 	return 1
 }

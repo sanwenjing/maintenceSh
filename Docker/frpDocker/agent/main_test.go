@@ -31,7 +31,8 @@ func TestBuildInfoParses(t *testing.T) {
   "image": "repo.local.com/alpine-frp:1.0.0",
   "image_version": "1.0.0",
   "build_commit": "a1b2c3d",
-  "built_at": "2026-12-13T14:22:31+08:00"
+  "built_at": "2026-12-13T14:22:31+08:00",
+  "arch": "armv7"
 }`
 	if err := os.WriteFile(p, []byte(raw), 0o644); err != nil {
 		t.Fatal(err)
@@ -44,6 +45,9 @@ func TestBuildInfoParses(t *testing.T) {
 	}
 	if bi.Image != "repo.local.com/alpine-frp:1.0.0" || bi.BuildCommit != "a1b2c3d" {
 		t.Fatalf("镜像/commit 不对: %+v", bi)
+	}
+	if bi.Arch != "armv7" {
+		t.Fatalf("arch 解析不对: %+v", bi)
 	}
 }
 

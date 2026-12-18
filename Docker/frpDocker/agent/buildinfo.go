@@ -31,6 +31,9 @@ type buildInfo struct {
 	ImageVersion string `json:"image_version"`
 	BuildCommit  string `json:"build_commit"`
 	BuiltAt      string `json:"built_at"`
+	// Arch 是镜像变体的架构标记（amd64 / armv7）。后台按它给不同架构的机器
+	// 选升级候选；老版本的 build.json 没有这一项，读出来是空串。
+	Arch string `json:"arch"`
 }
 
 var (
@@ -59,6 +62,7 @@ func loadBuildInfo() buildInfo {
 			ImageVersion: strings.TrimSpace(bi.ImageVersion),
 			BuildCommit:  strings.TrimSpace(bi.BuildCommit),
 			BuiltAt:      strings.TrimSpace(bi.BuiltAt),
+			Arch:         strings.TrimSpace(bi.Arch),
 		}
 	})
 	return biCache

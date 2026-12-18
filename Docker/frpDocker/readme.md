@@ -3,7 +3,8 @@
 把本机端口挂到 frps，并让 Host 后台（`modules/host`「远程主机」）管起来。
 容器**不接受任何入站连接**：frpc 只出站，管理面 7400 绑回环，配置由中心下发。
 
-镜像 `repo.local.com/alpine-frp:1.0.0`，同一 digest 也在 `registry.cn-hangzhou.aliyuncs.com/sanwenjing/alpine-frp:1.0.0`；容器 `frpc`，目录 `/root/git/maintenceSh/Docker/frpDocker/`。
+镜像 `repo.local.com/alpine-frp:1.0.0`（amd64），同一 digest 也在 `registry.cn-hangzhou.aliyuncs.com/sanwenjing/alpine-frp:1.0.0`；容器 `frpc`，目录 `/root/git/maintenceSh/Docker/frpDocker/`。
+armv7（32 位 ARM，玩客云等）变体：`repo.local.com/alpine-frp:1.0.0-armv7`（27.4MB，`arch=arm variant=v7`），见下文「armv7 变体」；同一 digest 也在 `registry.cn-hangzhou.aliyuncs.com/sanwenjing/alpine-frp:1.0.0-armv7`。
 
 > **tag 语义**：`1.0.0` 是**发布版本**（我们自己的号），不是 frp 版本。
 > 里面装的 frp 是什么版本由 `frpc -v` 现读后上报，两者刻意分开 ——
@@ -42,21 +43,23 @@ PID 1  entrypoint.sh
 
 ```json
 {
-  "agent": "0.2.0",
+  "agent": "0.2.1",
   "frpc": "0.69.1",
-  "image": "repo.local.com/alpine-frp:1.0.0",
+  "image": "repo.local.com/alpine-frp:1.0.0-armv7",
   "image_version": "1.0.0",
-  "build_commit": "a542aa3",
-  "built_at": "2026-12-13T06:42:52+08:00"
+  "build_commit": "233fcb3",
+  "built_at": "2026-12-18T13:51:34+08:00",
+  "arch": "armv7"
 }
 ```
 
-- `frpc` 是构建时 `frpc -v` 的结果；**心跳里的 `frpc_version` 是运行时再执行一次 `frpc -v`**（每次心跳都读，不缓存），读不到才退到 build.json，还读不到就留空字符串。
-- `image` 是构建时指定的规范名。容器里看不到自己被 tag 成什么，所以只能构建期给；事后 retag（`1.0.0-a542aa3`、别名 `alpine-frps`）**不会**改写它。
+- `frpc` 是构建时 `frpc -v` 的结果（armv7 变体用 `FRP_VERSION` 参数，因为 arm 二进制在构建机上执行不了）；**心跳里的 `frpc_version` 是运行时再执行一次 `frpc -v`**（每次心跳都读，不缓存），读不到才退到 build.json，还读不到就留空字符串。
+- `image` 是构建时指定的规范名。容器里看不到自己被 tag 成什么，所以只能构建期给；事后 retag（`1.0.0-armv7-233fcb3`）**不会**改写它。
 - `build_commit` 取 `git rev-parse --short HEAD`，工作区不干净时带 `-dirty`，事后能判断"这个镜像是不是那版代码"。
-- 文件缺失或 JSON 坏掉：六个字段全空，心跳照常，**不会填 `unknown`、不会报错退出**。
+- `arch` 是镜像变体架构（`amd64` / `armv7`），后台据此给不同架构的机器选升级候选。**`1.0.0`（amd64，2026-12-13 构建的那版）没有这个字段，心跳里 `arch` 为空**；从下一个 amd64 版本起带 `amd64`。
+- 文件缺失或 JSON 坏掉：字段全空，心跳照常，**不会填 `unknown`、不会报错退出**。
 
-心跳字段（`action=frp_state`）里对应的六个：`agent_version`、`frpc_version`、`frpc_image`、`image_version`、`build_commit`、`built_at`。
+心跳字段（`action=frp_state`）里对应的：`agent_version`、`frpc_version`、`frpc_image`、`image_version`、`build_commit`、`built_at`、`arch`。
 容器启动日志里有一行自检，装完直接对：
 
 ```
@@ -68,17 +71,39 @@ PID 1  entrypoint.sh
 ```bash
 docker build -t repo.local.com/alpine-frp:1.0.0 \
   --build-arg FRP_VERSION=0.69.1 \
-  --build-arg AGENT_VERSION=0.2.0 \
+  --build-arg AGENT_VERSION=0.2.1 \
   --build-arg BUILD_ID=1.0.0 \
   --build-arg BUILD_COMMIT="$(git rev-parse --short HEAD)" \
   --build-arg BUILD_TIME="$(date +%Y-%m-%dT%H:%M:%S%:z)" \
   --build-arg IMAGE_REF=repo.local.com/alpine-frp:1.0.0 \
   --build-arg IMAGE_VERSION=1.0.0 \
+  --build-arg ARCH=amd64 \
   .
 ```
 
-`BUILD_TIME` 必须走 build-arg，不能在 Dockerfile 里 `date`：层缓存命中时会停在第一次构建的时刻。`IMAGE_VERSION` 可省，省了就从 `IMAGE_REF` 的 tag 推。
+`BUILD_TIME` 必须走 build-arg，不能在 Dockerfile 里 `date`：层缓存命中时会停在第一次构建的时刻。`IMAGE_VERSION` 可省，省了就从 `IMAGE_REF` 的 tag 推。`ARCH` 默认 `amd64`。
 单元测试跑在 builder 阶段，不过不出镜像。
+
+## armv7 变体（`1.0.0-armv7`）
+
+玩客云等 32 位 ARMv7 设备用这一版：`repo.local.com/alpine-frp:1.0.0-armv7` / `registry.cn-hangzhou.aliyuncs.com/sanwenjing/alpine-frp:1.0.0-armv7`，digest 同（`sha256:ceff2640…1131067`），27.4MB，`arch=arm variant=v7`。内容与 amd64 版一致（同一套 entrypoint / healthcheck / frpc.toml / agent 源码），**只是二进制是 ARM 的、`build.json` 的 `image` 带 `-armv7`、`arch=armv7`、`image_version` 仍是 `1.0.0`**（后台比版本用它，别拿带后缀的 tag 去比）。
+
+- `Dockerfile.armv7`：最终阶段**零 `RUN`、只有 `COPY`**。构建机没有 qemu，任何 `RUN` 执行 arm 指令都会失败，所以：builder 阶段（强制 `--platform=linux/amd64`）用 amd64 的 go 跑 `go vet` / `go test`（宿主架构），再 `GOARCH=arm GOARM=7` 交叉编译 `frpc-agent`；tzdata 直接 COPY amd64 的 `/usr/share/zoneinfo`（数据包，与架构无关）；`build.json` 也在 builder 里生成。
+- 底座是 `repo.local.com/alpine:v3.23-armv7`（5.47MB）—— 由 `Docker/alpine-armv7/build.sh` 用官方 `alpine-minirootfs-3.23.3-armv7.tar.gz` 导入（内网 `alpine:v3.23` 只有 amd64）。
+- 上下文里的 arm 二进制是 `frpc.armv7`（GitHub `frp_0.69.1_linux_arm.tar.gz` 解出的 `frpc`，15.2MB，静态 ELF32 ARM EABI5），不进 git（`.gitignore`）。
+- 构建命令：
+
+```bash
+docker build -f Dockerfile.armv7 --platform linux/arm/v7 \
+  -t repo.local.com/alpine-frp:1.0.0-armv7 \
+  --build-arg FRP_VERSION=0.69.1 --build-arg AGENT_VERSION=0.2.1 \
+  --build-arg BUILD_ID=1.0.0 --build-arg BUILD_COMMIT="$(git rev-parse --short HEAD)" \
+  --build-arg BUILD_TIME="$(date +%Y-%m-%dT%H:%M:%S%:z)" \
+  --build-arg IMAGE_REF=repo.local.com/alpine-frp:1.0.0-armv7 \
+  --build-arg IMAGE_VERSION=1.0.0 --build-arg ARCH=armv7 .
+```
+
+- 验证边界：构建机跑不了 arm 二进制，只做了结构性自检（`arch=arm variant=v7`、ELF32 ARM、文件/权限/脚本语法/build.json 内容）；**真机运行验证还没做**（有 armv7 设备时补：拉镜像、看自检行、心跳、healthy）。
 
 ## 目录与挂载
 

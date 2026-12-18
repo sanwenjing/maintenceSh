@@ -32,6 +32,8 @@ ARG BUILD_TIME=unknown
 # 容器里拿不到自己的 tag，只能在这里给；给空就上报空字符串。
 ARG IMAGE_REF=
 ARG IMAGE_VERSION=
+# 镜像变体的架构标记，写进 build.json 的 arch 字段（armv7 版是 armv7）
+ARG ARCH=amd64
 # builder 阶段的 ARG 不会自动带到这个阶段，必须重新声明（否则 build.json 里 agent 是空的）
 ARG AGENT_VERSION=dev
 
@@ -56,8 +58,8 @@ COPY --chmod=0755 healthcheck.sh /usr/local/bin/healthcheck.sh
 RUN mkdir -p /data/logs /data/dots \
  && FRPC_VER="$(frpc -v)" \
  && IMG_VER="${IMAGE_VERSION:-${IMAGE_REF##*:}}" \
- && printf '{\n  "agent": "%s",\n  "frpc": "%s",\n  "image": "%s",\n  "image_version": "%s",\n  "build_commit": "%s",\n  "built_at": "%s"\n}\n' \
-      "$AGENT_VERSION" "$FRPC_VER" "$IMAGE_REF" "$IMG_VER" "$BUILD_COMMIT" "$BUILD_TIME" > /etc/frp/build.json \
+ && printf '{\n  "agent": "%s",\n  "frpc": "%s",\n  "image": "%s",\n  "image_version": "%s",\n  "build_commit": "%s",\n  "built_at": "%s",\n  "arch": "%s"\n}\n' \
+      "$AGENT_VERSION" "$FRPC_VER" "$IMAGE_REF" "$IMG_VER" "$BUILD_COMMIT" "$BUILD_TIME" "$ARCH" > /etc/frp/build.json \
  && cat /etc/frp/build.json
 
 ENV TZ=Asia/Shanghai \

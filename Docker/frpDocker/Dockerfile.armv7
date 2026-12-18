@@ -1,0 +1,89 @@
+# frpc —— armv7（32 位 ARM，玩客云等）变体
+#
+# 和 Dockerfile（amd64）的唯一区别是构建方式，运行内容一模一样：
+#   构建机没有 qemu、binfmt 没注册 arm → 任何 RUN 里执行 arm 二进制都会直接失败。
+#   所以这一份的约束是：**最终阶段一条 RUN 都不能有，只允许 COPY**。
+#     builder 阶段（强制 linux/amd64）：
+#       1. amd64 的 go：go vet / go test 在 amd64 上跑（测试二进制不能在 arm 上跑），
+#          再交叉编译 GOARCH=arm GOARM=7 的 frpc-agent（CGO_ENABLED=0，纯标准库）
+#       2. amd64 的 tzdata 包（数据包，与架构无关）：COPY 它的 /usr/share/zoneinfo
+#       3. 生成 build.json（含 arch=armv7）与 /data 目录
+#     final 阶段：FROM repo.local.com/alpine:v3.23-armv7（minirootfs 导入，见 Docker/alpine-armv7/）
+#   构建时必须带 --platform linux/arm/v7（否则 BuildKit 按宿主 amd64 校验基底镜像会报不匹配）：
+#     docker build -f Dockerfile.armv7 --platform linux/arm/v7 -t repo.local.com/alpine-frp:1.0.0-armv7 \
+#       --build-arg AGENT_VERSION=0.2.1 --build-arg BUILD_ID=1.0.0 --build-arg BUILD_COMMIT=<sha> \
+#       --build-arg BUILD_TIME=<ISO8601> --build-arg IMAGE_REF=repo.local.com/alpine-frp:1.0.0-armv7 \
+#       --build-arg IMAGE_VERSION=1.0.0 --build-arg ARCH=armv7 .
+#   上下文里的 arm 版 frpc 二进制文件名是 frpc.armv7（不进 git，见 .gitignore）。
+FROM --platform=linux/amd64 repo.local.com/alpine:v3.23 AS builder
+
+RUN sed -i "s|https://dl-cdn.alpinelinux.org|http://repo.local.com:8080|g" /etc/apk/repositories \
+ && apk add --no-cache go tzdata \
+ && rm -rf /var/cache/apk/* /tmp/*
+
+WORKDIR /src
+COPY agent/ /src/
+
+ARG AGENT_VERSION=dev
+
+# 测试用宿主架构（amd64）跑；产物用 GOARCH=arm GOARM=7 编
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet ./... \
+ && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go test ./... \
+ && CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath \
+      -ldflags "-s -w -X main.agentVersion=${AGENT_VERSION}" \
+      -o /out/frpc-agent . \
+ && mkdir -p /out/data/logs /out/data/dots
+
+ARG FRP_VERSION=0.69.1
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+ARG IMAGE_REF=
+ARG IMAGE_VERSION=
+ARG ARCH=armv7
+
+# build.json 在 builder 里生成好，final 阶段只 COPY（那里不能 RUN）
+# frp 版本用 FRP_VERSION 参数：arm 的 frpc 二进制在这台构建机上执行不了，读不了 frpc -v
+RUN IMG_VER="${IMAGE_VERSION:-${IMAGE_REF##*:}}" \
+ && printf '{\n  "agent": "%s",\n  "frpc": "%s",\n  "image": "%s",\n  "image_version": "%s",\n  "build_commit": "%s",\n  "built_at": "%s",\n  "arch": "%s"\n}\n' \
+      "$AGENT_VERSION" "$FRP_VERSION" "$IMAGE_REF" "$IMG_VER" "$BUILD_COMMIT" "$BUILD_TIME" "$ARCH" > /out/build.json \
+ && cat /out/build.json
+
+
+FROM repo.local.com/alpine:v3.23-armv7
+
+ARG FRP_VERSION=0.69.1
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+
+LABEL org.opencontainers.image.title="frpc" \
+      org.opencontainers.image.description="frp 客户端 + 上报 agent（armv7 变体），只出站；隧道由中心下发到 /data/frpc.toml" \
+      org.opencontainers.image.version="${BUILD_ID}" \
+      org.opencontainers.image.revision="${BUILD_COMMIT}" \
+      org.opencontainers.image.created="${BUILD_TIME}" \
+      frp.version="${FRP_VERSION}" \
+      frp.arch="armv7"
+
+# ---- 以下只有 COPY，没有 RUN（构建机执行不了 arm 指令）----
+COPY --from=builder /usr/share/zoneinfo /usr/share/zoneinfo
+COPY --chmod=0755 frpc.armv7 /usr/local/bin/frpc
+COPY --from=builder --chmod=0755 /out/frpc-agent /usr/local/bin/frpc-agent
+COPY frpc.toml /etc/frp/frpc.toml
+COPY --chmod=0755 entrypoint.sh /usr/local/bin/entrypoint.sh
+COPY --chmod=0755 healthcheck.sh /usr/local/bin/healthcheck.sh
+COPY --from=builder /out/build.json /etc/frp/build.json
+COPY --from=builder /out/data /data
+
+ENV TZ=Asia/Shanghai \
+    FRP_SERVER_PORT=7000 \
+    FRP_LOG_LEVEL=info \
+    FRP_HEARTBEAT=60
+
+VOLUME ["/data"]
+
+# 没有 EXPOSE：这个容器不接受任何入站连接
+HEALTHCHECK --interval=30s --timeout=4s --start-period=10s --retries=3 \
+  CMD /usr/local/bin/healthcheck.sh
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

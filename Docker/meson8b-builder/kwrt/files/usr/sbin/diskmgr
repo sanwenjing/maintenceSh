@@ -10,6 +10,9 @@ MAP=/etc/diskmap.conf
 GUEST_RO=${GUEST_RO:-1}          # 1=匿名只读（默认），0=匿名可写
 
 log() { logger -t diskmgr "$*"; }
+is_mounted() {   # /proc/mounts 里有没有这个挂载点（本机 busybox 没有 mountpoint 命令）
+	awk -v m="$1" '$2==m {f=1} END {exit f ? 0 : 1}' /proc/mounts
+}
 [ -f "$MAP" ] || : > "$MAP"
 
 disk_of() {   # 分区名 -> 整盘名
@@ -125,7 +128,7 @@ prune_gone() {
 	local mp dev
 	for mp in /mnt/disk*; do
 		[ -d "$mp" ] || continue
-		mountpoint -q "$mp" || continue
+		is_mounted "$mp" || continue
 		dev=$(awk -v m="$mp" '$2==m {print $1}' /proc/mounts | head -1)
 		[ -b "$dev" ] || { umount "$mp" 2>/dev/null; log "$dev 已拔出，卸下 $mp"; }
 	done
@@ -153,7 +156,7 @@ sync_shares() {
 	[ "$GUEST_RO" = "1" ] && ro='yes'
 	for mp in /mnt/disk*; do
 		[ -d "$mp" ] || continue
-		mountpoint -q "$mp" || continue
+		is_mounted "$mp" || continue
 		n=${mp##*/}
 		uci -q set "ksmbd.$n=share"
 		uci -q set "ksmbd.$n.name=$n"

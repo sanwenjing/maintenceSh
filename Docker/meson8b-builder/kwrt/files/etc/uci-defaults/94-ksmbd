@@ -1,18 +1,16 @@
 #!/bin/sh
-# 首启：文件共享立即可用（匿名可读），共享条目由 diskmgr 按盘生成
-uci -q set ksmbd.globals=globals
-uci -q set ksmbd.globals.enabled='1'
-uci -q set ksmbd.globals.workgroup='WORKGROUP'
-uci -q set ksmbd.globals.description='OpenWrt'
-uci -q set ksmbd.globals.interface='lan'
-uci -q set ksmbd.globals.allow_guest_ipc='1'
-# 关掉 ksmbd 自带的自动共享：它会把 /mnt 下所有 rw 挂载都导出（连 eMMC boot 分区都不放过）
-uci -q set ksmbd.globals.autoshare='0'
-uci -q set ksmbd.@globals[0].autoshare='0'
+# 首启：文件共享开箱可用
+# 说明：
+#  - 只改 @globals[0]（底座原来那一节）。千万不要 `uci set ksmbd.globals=globals` 新建同名段——
+#    多出一节会让 LuCI「网络共享」页把「常规设置 / 编辑模板」渲染成两套（0.13.10 踩过）。
+#    （万一旧配置里已经有那个多余段，这里顺手删掉。）
+#  - 「自动共享」autoshare 保持勾选=1（用户要求）。anon_mount 已由 zz-storage 关掉，/mnt 下只有
+#    diskmgr 挂的 diskN，ksmbd 自动共享按 name/path 匹配到 diskmgr 建的 diskN 后不会再重复建。
+uci -q delete ksmbd.globals
+uci -q set ksmbd.@globals[0].enabled='1'
+uci -q set ksmbd.@globals[0].autoshare='1'
 uci -q commit ksmbd
 mkdir -p /mnt
 [ -x /etc/init.d/ksmbd ] && /etc/init.d/ksmbd enable >/dev/null 2>&1
 [ -x /etc/init.d/diskmgr ] && /etc/init.d/diskmgr enable >/dev/null 2>&1
-# 这里不再调 diskmgr rescan：uci-defaults 阶段（S10boot）跑 diskmgr 会让整机起不来（0.13.9 踩过），
-# 挂载和共享交给 S96diskmgr 与 block hotplug（那时系统已起来，blockd 也在）。
 exit 0

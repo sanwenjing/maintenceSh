@@ -279,6 +279,14 @@ def collect_packages(selected):
     return out + negative
 
 
+def _shadow_sed(pw):
+    """首启改 root 密码：直接改 /etc/shadow 里 root 那行的哈希。
+    kwrt 底座的 busybox 没编 passwd applet，busybox passwd 会静默失败（0.13.2 的教训）。"""
+    import crypt
+    h = crypt.crypt(str(pw).replace("'", ""), crypt.mksalt(crypt.METHOD_SHA256))
+    return "sed -i 's|^root:[^:]*:|root:%s:|' /etc/shadow" % h
+
+
 def build_overlay_kwrt(job):
     """kwrt 底座的文件层：底座自带的默认文件 + 按本次勾选改的地址/密码/无线。
     无线沿用 kwrt 的做法：不写死 path，首启 wifi config 探测后再配。"""
@@ -302,7 +310,7 @@ def build_overlay_kwrt(job):
              "uci -q set system.@system[0].hostname='%s'" % (c.get("brand") or "OpenWrt"),
              "uci -q commit system"]
     if pw:
-        lines.append("(echo '%s'; sleep 1; echo '%s') | /bin/busybox passwd root >/dev/null 2>&1" % (pw, pw))
+        lines.append(_shadow_sed(pw))
     lines.append("exit 0")
     p = os.path.join(ud, "92-buildstation-defaults")
     open(p, "w", encoding="utf-8").write("\n".join(lines) + "\n")
@@ -338,8 +346,7 @@ def build_overlay(job):
              "uci -q commit network"]
     pw = c.get("root_password")
     if pw:
-        lines.append("(echo '%s'; sleep 1; echo '%s') | /bin/busybox passwd root "
-                     ">/dev/null 2>&1" % (pw, pw))
+        lines.append(_shadow_sed(pw))
     lines.append("exit 0")
     path = os.path.join(ud, "99-onecloud-defaults")
     with open(path, "w", encoding="utf-8") as fh:

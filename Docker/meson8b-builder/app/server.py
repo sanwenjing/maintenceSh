@@ -309,12 +309,20 @@ def build_overlay_kwrt(job):
              "uci -q commit network",
              "uci -q set system.@system[0].hostname='%s'" % (c.get("brand") or "OpenWrt"),
              "uci -q commit system"]
-    if pw:
-        lines.append(_shadow_sed(pw))
     lines.append("exit 0")
     p = os.path.join(ud, "92-buildstation-defaults")
     open(p, "w", encoding="utf-8").write("\n".join(lines) + "\n")
     os.chmod(p, 0o755)
+    # root 密码要排在 99-default-settings 之后改：kwrt 底座的 /etc/uci-defaults/99-default-settings
+    # 首启会跑 "(echo root; echo root) | passwd root" 把 root 密码重置成 root，
+    # 0.13.4 实测 92 里改好的 shadow 被它覆盖（密码变回 root）。所以密码单独放一个
+    # zz- 前缀的脚本，字典序排在 99-default-settings 之后。
+    if pw:
+        pw_lines = ["#!/bin/sh", "# 由玩客云构建站生成（kwrt 底座）：%s" % job["id"],
+                    _shadow_sed(pw), "exit 0"]
+        pp = os.path.join(ud, "zz-buildstation-rootpw")
+        open(pp, "w", encoding="utf-8").write("\n".join(pw_lines) + "\n")
+        os.chmod(pp, 0o755)
     # 无线：首启由 etc/uci-defaults/93-wifi-auto 读这份配置（有 5G 用 5G，没有才退 2.4G）
     wc = os.path.join(root, "etc", "wifi-defaults.conf")
     os.makedirs(os.path.dirname(wc), exist_ok=True)

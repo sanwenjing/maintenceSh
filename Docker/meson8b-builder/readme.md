@@ -236,7 +236,9 @@ docker build --network host -t repo.local.com/meson8b-builder:0.13.9 .
 - 服务：`uci get zerotier.global.enabled` = 1；`ps w | grep -E zerotier\|dockerd\|tether-ensure`
 - tether：`uci show network.tether`、`ip link`（usb0）、`logread | grep tether`
 - U 盘挂载：先看内核有没有认到盘（`cat /proc/partitions`、`ls /sys/bus/usb/devices`、`dmesg`），再看 `cat /proc/mounts | grep /mnt/disk` 和 `uci show ksmbd`。实测 sda1(ext4) → /mnt/disk1 + ksmbd 自动多一条 disk1 共享；没认到盘多半是没插好 / 供电 / hub，不是 diskmgr 的问题。
-- SD 卡挂载：`cat /proc/mounts | grep /mnt/disk2`；`/proc/partitions` 应有 mmcblk0 + mmcblk0p1；不该再有 `/mnt/mmcblk1p1` 或 ksmbd 里的 mmcblk1p1 共享（那是 eMMC boot 分区）+ 插卡无 p1 时 diskmgr 会自动 `partx -u`（`logread -t diskmgr`）
+- SD 卡挂载：`cat /proc/mounts | grep /mnt/disk`；`/proc/partitions` 应有 mmcblk0 + mmcblk0p1；不该再有 `/mnt/mmcblk1p1` 或 ksmbd 里的 mmcblk1p1 共享（那是 eMMC boot 分区）+ 插卡无 p1 时 diskmgr 会自动 `partx -u`（`logread -t diskmgr`）
+- 共享（0.13.11 起）：`uci show ksmbd` 应有 `ksmbd.diskN=share`（path=/mnt/diskN、guest_ok=yes、read_only=yes），`/var/etc/ksmbd/ksmbd.conf` 有 `[diskN]`；`logread -t diskmgr | tail` 最后一行「共享同步完成：'diskN'」不是空的；只有一个 globals 段
+- SD 卡认不出先看 dmesg：`Card stuck being busy` / `error -110 whilst initialising SD card` / `error -22 no support for card's volts` = 卡/卡座硬件层，`/sys/block` 里没 mmcblk0，脚本无解。别在设备上 unbind SD 控制器（`meson-mx-sdio` 的 bind 会卡 D 状态，只能断电重启）
 
 ### 版本足迹
 
@@ -244,5 +246,7 @@ docker build --network host -t repo.local.com/meson8b-builder:0.13.9 .
 - 0.13.5 → 0.13.6：密码脚本改 `zz-buildstation-rootpw`；Argon Dark；ZeroTier 加 LuCI 页；搬入 tether-up / hotplug
 - 0.13.7：zerotier enabled=1；tether-ensure 看门狗上线（实测 tether 拿到 DHCP、dockerd / zerotier-one / tether-ensure 都在跑）
 - 0.13.8：底座移除 filebrowser
-- 0.13.9（当前）：diskmgr 接管 SD 卡（type=SD，缺分区节点时 partx -u，编号 disk2）；关 fstab anon_mount 与 ksmbd autoshare（不再挂出/共享 eMMC boot 分区 mmcblk1p1）；修 diskmap 重复行
+- 0.13.9：diskmgr 接管 SD 卡（type=SD，缺分区节点时 partx -u，编号 disk2）；关 fstab anon_mount 与 ksmbd autoshare（不再挂出/共享 eMMC boot 分区 mmcblk1p1）；修 diskmap 重复行（**此版起不来：首启 uci-defaults 里调 diskmgr rescan，已弃用**）
+- 0.13.10：storage 首启改 `zz-storage`（排到底座 `99-default-settings` 之后，anon_mount=0 才真生效）；`94-ksmbd` 去掉 diskmgr rescan（0.13.9 起不来的修复）
+- 0.13.11（当前）：diskmgr 用 `is_mounted()` 读 `/proc/mounts` 判断挂载点（本机 busybox **没有 mountpoint 命令**，0.13.9/0.13.10 共享同步全被跳过：SD 挂到 /mnt/disk2 但 ksmbd 没共享）；`94-ksmbd` 不再 `uci set ksmbd.globals=globals`（多余 globals 段会让 LuCI 网络共享页「常规设置/编辑模板」两套），只改 `@globals[0]`；`autoshare` 保持勾选=1（用户要求，anon_mount 已关，安全）
 - 取舍没变：legacy 底座（/opt/feed 125M）保留，`STACK=legacy` 还能出包；内部 7G 数据分区仍未做

@@ -1,0 +1,28 @@
+version: "2"
+# alpine-repo-cache 一键启动
+#
+#   docker compose up -d        （老机器可用 docker-compose up -d）
+#   docker compose logs -f
+#   docker compose down         # 缓存与配置在宿主机目录里，不会丢
+#
+# version "2" 兼容 CentOS 7 上的 docker-compose 1.x；如需改端口/挂载路径，改环境变量或下面的默认值。
+
+services:
+  alpine-repo-cache:
+    image: repo.local.com/alpine-repo-cache:0.2
+    container_name: alpine-repo-cache
+    restart: unless-stopped
+    ports:
+      - "${BIND_ADDR:-0.0.0.0}:${PORT:-8080}:8080"
+
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      PUBLIC_PORT: "8080"
+      ADMIN_PORT: "9090"
+
+    volumes:
+      # 现有仓库根目录（只读）：kwrt/、alpine x86_64 等原样提供
+      - ${REPO_DIR:-/home/data/repo}:/data/repo:ro
+      # 回源缓存 + 配置/审计（可读写）：缓存上限由 settings.json 的 cache.max_size_mb 控制
+      - ${DATA_DIR:-/home/data/repo-cache}/cache:/data/cache
+      - ${DATA_DIR:-/home/data/repo-cache}/config:/data/config

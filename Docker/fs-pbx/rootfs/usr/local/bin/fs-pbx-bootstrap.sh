@@ -143,10 +143,10 @@ else
                   effective_caller_id_name, effective_caller_id_number,
                   outbound_caller_id_name, outbound_caller_id_number,
                   user_context, call_timeout, call_group, enabled, description, insert_date,
-                  directory_visible, directory_exten_visible)
+                  directory_visible, directory_exten_visible, max_registrations)
                 VALUES ('$EXT_UUID', '$DOM_UUID', '$EXT', '$PW', '$DOMAIN',
                   '$EXT', '$EXT', '$EXT', '$EXT', '$DOMAIN', 30, 'sales', 'true', '默认分机', now(),
-                  'true', 'true');" >/dev/null
+                  'true', 'true', '1');" >/dev/null
       psqld -c "INSERT INTO v_voicemails (voicemail_uuid, domain_uuid, voicemail_id, voicemail_password,
                   voicemail_enabled, voicemail_file, voicemail_local_after_email, voicemail_description, insert_date)
                 VALUES ('$VM_UUID', '$DOM_UUID', '$EXT', '$EXT', 'true', 'attach', 'true', '默认分机留言', now());" >/dev/null

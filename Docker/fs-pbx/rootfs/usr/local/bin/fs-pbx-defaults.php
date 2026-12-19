@@ -34,6 +34,10 @@ try {
 $defaults = [
     ['directory_visible',       'boolean', 'true'],
     ['directory_exten_visible', 'boolean', 'true'],
+    // 新建分机默认"一号一终端"：面板里的 Max Registrations，写 1。
+    // 真正兜底的是 profile 里的 max-registrations-per-extension=1（见 fix-conf 3.5），
+    // 这里只是让面板显示和实际行为一致，别让人以为还能开 3 台。
+    ['max_registrations',       'text',    '1'],
 ];
 foreach ($defaults as [$sub, $type, $val]) {
     $st = $pdo->prepare("SELECT 1 FROM v_default_settings
@@ -47,6 +51,19 @@ foreach ($defaults as [$sub, $type, $val]) {
             ->execute([':s' => $sub, ':t' => $type, ':v' => $val]);
         say("默认设置 extension/{$sub} = {$val}");
     }
+}
+
+// ---------- 1b. 存量分机：空的 Max Registrations 回填成 1 ----------
+// 只补空值，不动面板里显式写过的 0（0 = 不限，留给"我要多终端"的人自己开）。
+// 老库里这列是 text，空值是 NULL 或 ''，两种都算"没填"。
+try {
+    $n = $pdo->exec("UPDATE v_extensions SET max_registrations = '1'
+                      WHERE max_registrations IS NULL OR btrim(max_registrations) = ''");
+    if ($n > 0) {
+        say("回填 max_registrations=1：{$n} 条");
+    }
+} catch (Throwable $e) {
+    say('回填 max_registrations 失败：' . $e->getMessage());
 }
 
 // ---------- 拨号保护 ----------

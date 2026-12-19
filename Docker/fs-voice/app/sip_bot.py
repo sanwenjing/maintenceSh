@@ -42,6 +42,7 @@ import vision
 import zh
 import voice_core as vc
 import behave
+import ttsfallback
 
 # 语音转写等确认：号码 -> 转出来的话
 _SMS_PENDING = {}
@@ -81,6 +82,8 @@ REGISTRAR = (os.environ.get("SIP_REGISTRAR", "") or "").strip()
 #   1.2.3.4     = 直接指定
 #   local       = 不用（同机/同内网时正确）
 PUBLIC_IP = (os.environ.get("SIP_PUBLIC_IP", "auto") or "auto").strip()
+# all=每句都让模型判断要不要记成长期规矩；off=只在明确指令时记（默认）
+LEARN_MODE = (os.environ.get("VOICE_LEARN_MODE", "off") or "off").strip().lower()
 # 这个实例的名字：电话里自报家门用它，任务回传里也带它
 VOICE_NAME = (os.environ.get("VOICE_NAME", "") or "小丽").strip()
 DATA_DIR = (os.environ.get("VOICE_DATA_DIR", "/opt/voice/data") or "/opt/voice/data").strip()
@@ -1414,10 +1417,11 @@ def _remember(num, text, channel, direction="in", pid=None):
                 return []
         except Exception:
             pass
-        # 该不该记由模型判，放到后台跑，别拖住这一句的回话。
-        # 走一个单消费者队列：一句话一个线程的话，连说四句就把模型压到超时
-        # （2026-12-13 实测 40 秒才回，四条全丢）。
-        _learn_enqueue(pid, text, "%s:%s" % (channel, num))
+        # 2026-12-13 关掉"每句自动提炼规矩"：9B 判断不住，闲话被记成规矩，
+        # 反过来把她的提示词污染成"以后每次都要说哦知道了好拜拜"，行为就乱了。
+        # 长期记忆改由明确指令触发（记住/以后都这样），默认不再对每句闲话判断。
+        if LEARN_MODE == "all":
+            _learn_enqueue(pid, text, "%s:%s" % (channel, num))
         return []
     except Exception as e:
         log("记忆写入失败：", e)
@@ -1650,7 +1654,8 @@ def _no_data_line(t):
                 "你自己在订票平台上看一眼最准；要我帮你查别的就说。")
     if re.search(r"高铁|火车|动车|车次|余票", t):
         return "车次和余票的实时信息我这边查不到，12306 上看最准。"
-    return "这个我查了，没找到可靠的说法，就不瞎猜了。"
+    # 2026-12-13 用户嫌这句话"讨厌"：像在跟人打官腔。换成一句人话。
+    return "这个我这儿查不到，你换个说法我再试试。"
 
 
 def _query_keys(t):
@@ -2107,27 +2112,16 @@ def _t_send_message(args, ctx):
         return "%s 不是认得的分机，没发" % to
     if str(row.get("type")) == "landline":
         return "%s 是座机，看不了消息" % to
-    if d_outbox.count_same(to, text, 60) >= 2:
-        return "同一句话一分钟里发第三次了，像循环，没发"
     mid = d_outbox.new_id()
-    try:
-        code, why = sipmsg.send_text(to, text[:200])
-    except Exception as e:
-        code, why = "", str(e)
-    ok = str(code or "").startswith("2")
-    rec = {"message_id": mid, "to": to, "type": "text", "text": text[:200],
-           "at": store.now_str(), "ts": time.time(), "status": str(code or ""),
-           "ok": ok, "chars": min(len(text), 200)}
-    d_outbox.save(rec)
-    try:
-        smsstore.add(SMS_DB, EXT, "out", peer=to, ctype="text/plain",
-                     body=text[:200], status=str(code or ""))
-    except Exception:
-        pass
+    sent, code, note = _sms_out(to, text[:200], why="tool", mid=mid)
+    if not sent:
+        if code == "dup":
+            return "这句一分钟里刚发过一条，没再发（同一句话说两遍，对方会当成两条短信）"
+        return "没发：%s" % (note or code)
     d_hooks.emit("message.sent", {"robot": VOICE_NAME, "to": to, "type": "text",
                                   "text": text[:120], "message_id": mid})
-    if not ok:
-        return "没发出去：%s" % (why or code)
+    if not str(code or "").startswith("2"):
+        return "发给 %s 了，但没收到服务器回执（可能到了，也可能没到，别当已读）" % to
     return "发给 %s 了" % to
 
 
@@ -2167,7 +2161,12 @@ def _t_remember(args, ctx):
     if not text:
         return "没内容，没记"
     try:
+        # 每句自动提炼已关；这里是他明确让"记住"的，当场交给模型判一次再落库
+        pid = ctx.get("pid") or ""
+        if not pid:
+            pid, _why = identity.resolve(ctx.get("num") or "")
         _remember(ctx.get("num") or "", text, ctx.get("channel") or "call")
+        _learn_by_model(pid or "", text, "explicit:%s" % (ctx.get("num") or ""), timeout=12)
         return "记住了"
     except Exception as e:
         return "没记上：%s" % str(e)[:80]
@@ -3550,6 +3549,11 @@ class Talker(threading.Thread):
         self.early = None         # 早转写的结果，稍纵即逝，只对得上长度才用
         self.announce = False     # 同事打来通报：听完就挂，别你来我往
         self.hangup_requested = False
+        # TTS 兜底提示音：这通里合成了几次失败的、有没有正常说出过一句、
+        # 兜底收场句播完要不要挂（见 say / _tts_fallback）
+        self._tts_fail = 0
+        self._spoke = False
+        self._hangup_when_done = ""
         # 这通的电平事实：结束交给模型看，增益它自己定
         self.audio = {"frames": 0, "loud": 0, "lv": 0.0, "lv2": 0.0,
                       "peak": 0, "asr": 0, "empty": 0}
@@ -3649,6 +3653,19 @@ class Talker(threading.Thread):
                 cb()
             except Exception as e:
                 log("按键超时回调出错：", e)
+            return
+        # 引擎请的键（比如撤一条提醒）等不到人按：不能就这么收线。
+        # 2026-12-13 用户真机：「我让他帮我取消，我还没按键就挂了」。
+        # 撤掉这个等待，回到语音态补一句，让他有话还能接着说。
+        if self.engine is not None and getattr(self.engine, "keys_wait", None):
+            try:
+                self.engine.keys_wait = None
+            except Exception:
+                pass
+        try:
+            self._push_text("没收到按键，这条先没动。你要撤的话，说一句“取消”我再办。")
+        except Exception as e:
+            log("按键超时补一句失败：", e)
 
     def _on_digit(self, d):
         """一个键到了。按键态里由这一档的菜单说了算，语音态里走老路。"""
@@ -3730,12 +3747,43 @@ class Talker(threading.Thread):
             wav = vc.synthesize(text, rate=SR)
         except Exception as e:
             log("合成失败，这句不说了：%s" % str(e)[:60])
+            self._tts_fallback()
             return
         if not wav:
+            self._tts_fallback()
             return
         pcm, _ = vc.pcm_of_wav(wav)
         self.port.push_tx(pcm)
         self.speaking = True
+        self._tts_fail = 0
+        self._spoke = True
+        # TTS 这会是通的：顺手看一眼兜底提示音齐不齐，缺了后台补做
+        ttsfallback.heal_async(VOICE_NAME, DATA_DIR)
+
+    def _tts_fallback(self):
+        """TTS 没合成出来：放提前存好的提示音，别让对方干等。
+
+        同一通里连着两次合成不出来，第二次改放收场句、播完挂断——
+        一直"卡"下去没意义。兜底音文件也没有就维持原样（这句空着）。
+        """
+        self._tts_fail = getattr(self, "_tts_fail", 0) + 1
+        if self._tts_fail >= 2:
+            key, end = "bye", "TTS 连续失败"
+        elif not getattr(self, "_spoke", False):
+            key, end = "open", ""
+        else:
+            key, end = "busy", ""
+        pcm = ttsfallback.get(DATA_DIR, key)
+        if not pcm:
+            log("TTS 兜底音也没有（%s），这句只能空着" % key)
+            if end:
+                self._hangup(end)
+            return
+        self.port.push_tx(pcm)
+        self.speaking = True
+        log("TTS 兜底：放预录提示音 %s（第 %d 次）" % (key, self._tts_fail))
+        if end:
+            self._hangup_when_done = end
 
     def _hangup(self, why=""):
         """要挂电话：这里只举手，真发 BYE 交给 watch 线程。
@@ -3921,7 +3969,7 @@ class Talker(threading.Thread):
                         str(w.get("say") or ""),
                         spec={_do: 1, _no: 1, "2": 1},
                         on_digit=lambda d: self._engine_key(d),
-                        replay="9", timeout=8.0, max_replay=1)
+                        replay="9", timeout=20.0, max_replay=1)
 
             # 按键态：只认键，一句话都不听
             if self.key_mode:
@@ -3962,6 +4010,11 @@ class Talker(threading.Thread):
             if self.speaking and self.port.tx_len() <= FRAME:
                 self.speaking = False
                 log("播完了，开始听")
+                # 兜底收场句播完了：该挂了（_tts_fallback 里立的口令）
+                if getattr(self, "_hangup_when_done", ""):
+                    _why = self._hangup_when_done
+                    self._hangup_when_done = ""
+                    self._hangup(_why)
 
             chunk = self.port.take_rx(FRAME)
             if not chunk:
@@ -4132,8 +4185,19 @@ class Talker(threading.Thread):
             if hard:
                 reply = hard
             elif getattr(self.engine, "state", "") == "idle" and _is_lookup(text):
-                # 不再垫「我查一下，稍等」：查完直接说结论。用户 2026-12-09 定的
-                reply = _lookup_answer(text) or _no_data_line(text)
+                # 不再垫「我查一下，稍等」：查完直接说结论。用户 2026-12-09 定的。
+                # 外面查不到时别甩那句"没找到可靠的说法"——先交给脑子（它有工具，
+                # 待办、任务这类根本不归外面查）。真机踩过：「帮我查一下我待办」
+                # 被判成外部检索，外面搜不到，用户听到的就是那句莫名其妙的话。
+                got = _lookup_answer(text)
+                if got:
+                    reply = got
+                else:
+                    try:
+                        reply = self.engine.handle(text) or _no_data_line(text)
+                    except Exception as e:
+                        log("对话出错：", e)
+                        reply = _no_data_line(text)
             else:
                 try:
                     # 对面是机器人就别说垫场话：它会把「我看一眼行情」当成我的问题，
@@ -4910,8 +4974,9 @@ class BotCall(pj.Call):
 def _sms_reply(to, text):
     """回短信。走自己的账号 + digest，失败只记日志，不打扰通话。"""
     try:
-        code, _ = sipmsg.send_text(to, text)
-        log("回短信 %s：%s -> %s" % (to, text[:30], code or "无响应"))
+        sent, code, _note = _sms_out(to, text, why="call")
+        log("回短信 %s：%s -> %s"
+            % (to, text[:30], "没发（%s）" % code if not sent else (code or "无响应")))
     except Exception as e:
         log("回短信失败：", e)
 
@@ -5018,18 +5083,10 @@ class BotAccount(pj.Account):
                 reply = sms_answer_text(num, body, voice=voice)
             if not reply:
                 return
-            # 同一个人 20 秒内收到过一模一样的一条，就不再重复发：
-            # 真机上出过"两条一模一样"，先把重复挡在这一层。
-            key = (str(num), str(reply)[:200])
-            now = time.time()
-            if _SMS_OUT_SEEN.get(key, 0) > now - float(behave.get("send_dedupe_sec")):
-                log("同一条刚要发过，不再重发：", str(reply)[:20])
+            sent, code, _note = _sms_out(num, reply, why="reply")
+            if not sent:
                 return
-            _SMS_OUT_SEEN[key] = now
-            code, _ = sipmsg.send_text(num, reply)
             log("回短信 %s：%s -> %s" % (num, reply[:40], code or "无响应"))
-            smsstore.add(SMS_DB, EXT, "out", peer=num, ctype="text/plain",
-                         body=reply, status=code or "")
             _remember(num, reply, "sms", direction="out")
         except Exception as e:
             log("短信回复出错：", e)
@@ -5295,6 +5352,13 @@ class Bot:
         顺带把 ASR 也预热一遍：whisper-cli 是独立进程，每通电话第一次调用要现读模型，
         冷启实测能吃掉十几秒，对方就听到一大段空白。拿一秒静音先跑一趟，把路踩热。
         """
+        # TTS 兜底提示音：趁着刚起来 TTS 肯定是通的，提前合成好存盘
+        # （<data>/tts_fallback/，镜像里不带音频）。单独开线程，别耽误下面
+        try:
+            threading.Thread(target=ttsfallback.ensure,
+                             args=(VOICE_NAME, DATA_DIR), daemon=True).start()
+        except Exception as e:
+            log("预热 TTS 兜底音失败：", e)
         try:
             if hold.PROMPT_AT <= 0 or not hold.PROMPT_TEXT:
                 return
@@ -5829,29 +5893,79 @@ def _reminder_text(say, t=None):
     return "到点了，提醒你：%s。" % s
 
 
+def _sms_out(to, text, why="", within=60, mid=None, allow_repeat=False, ledger=True):
+    """发一条短信的唯一出口：台账 → 同号同文护栏 → 发送（重传同事务）→ 落库。
+
+    返回 (sent, code, note)：
+      sent=False, code="dup"   —— within 秒内同号同文已经发过一条，这次挡下
+      sent=False, code="empty" —— 缺号码或内容
+      sent=True                —— 真发了一次；code 是状态码，空串表示没等到应答
+                                   （没应答≠没送到，只记「不确定」，不重发）
+
+    为什么收口：原来 9 个地方各发各的，只有一处写台账，护栏口径也不一样
+    （有 20 秒的、有 60 秒的、还有"第三次才拦"的）。重复短信就是这么漏出去的。
+    """
+    to = str(to or "")
+    text = str(text or "")[:200]
+    if not to or not text:
+        return False, "empty", "缺号码或内容"
+    if not allow_repeat:
+        try:
+            if d_outbox.count_same(to, text, within) >= 1:
+                log("同一条 %d 秒内发过，不再发：%s" % (within, text[:20]))
+                return False, "dup", "这一分钟内同号同文已经发过一条"
+        except Exception:
+            pass
+    code, why2 = "", ""
+    try:
+        code, why2 = sipmsg.send_text(to, text)
+    except Exception as e:
+        code, why2 = "", str(e)
+    ok = str(code or "").startswith("2")
+    mid = mid or d_outbox.new_id()
+    if ledger:
+        try:
+            d_outbox.save({"message_id": mid, "to": to, "type": "text", "text": text,
+                           "at": store.now_str(), "ts": time.time(),
+                           "status": str(code or ""), "ok": ok, "chars": len(text),
+                           "via": why})
+        except Exception:
+            pass
+    try:
+        smsstore.add(SMS_DB, EXT, "out", peer=to, ctype="text/plain",
+                     body=text, status=str(code or ""))
+    except Exception:
+        pass
+    if not ok:
+        log("短信没有应答 %s（%s），按已发出处理：%s"
+            % (to, (code or why2 or "")[:24], text[:24]))
+    return True, code, why2
+
+
 def _deliver_sms(num, txt):
-    """给某个号发一条短信，落投递台账。
-    返回空码（UDP 没应答）就是没送到——不能把"调了发送函数"当成"送到了"。
-    失败重试一次，仍失败返回 False，由调用方决定要不要改期再试。"""
+    """给某个号发一条短信（到点提醒、回执、降级通知都走这里）。
+
+    2026-12-13 改：没有应答不再当成「没送到」另起一条重发。以前这里发一次、
+    6 秒没等到 202 就再发一次，而第一条其实已经送到，用户就收到两条一模一样。
+    现在重发只在 SIP 事务层做（同一个 Call-ID 原样重传），对方按事务去重；
+    仍然没有 202 就记「不确定」，不交给调用方改期再发。
+    """
     msg = sms_text(txt or "")[:160]
     if not msg:
         return False
-    for i in (1, 2):
-        try:
-            code, why = sipmsg.send_text(num, msg)
-        except Exception as e:
-            code, why = "", str(e)
-        if str(code).startswith("2"):
-            try:
-                smsstore.add(SMS_DB, EXT, "out", peer=num, ctype="text/plain",
-                             body=msg, status=str(code))
-            except Exception:
-                pass
-            log("到点短信 %s：%s" % (num, msg[:40]))
-            return True
-        log("到点短信没送到 %s（第 %d 次）：%r %r" % (num, i, code, (why or "")[:60]))
-        time.sleep(2)
-    return False
+    sent, code, note = _sms_out(num, msg, why="reminder")
+    if not sent:
+        if code == "dup":
+            log("到点短信 %s 一分钟内发过同一条，跳过" % num)
+            return True          # 已经发过，算兑现，别再改期重来
+        log("到点短信没发出去 %s：%s" % (num, note or code))
+        return False
+    if str(code or "").startswith("2"):
+        log("到点短信 %s：%s" % (num, msg[:40]))
+    else:
+        log("到点短信 %s 没有应答（%s），按已发出处理，不重发：%s"
+            % (num, code or "无", msg[:30]))
+    return True
 
 
 CONFIRM_DB = store_path("confirm.jsonl")
@@ -5915,10 +6029,9 @@ def _confirm_reply(num, body):
         fields["await_confirm"] = False
         mark_task(upd["task_id"], **fields)
     if reply:
-        code, _ = sipmsg.send_text(num, reply)
-        smsstore.add(SMS_DB, EXT, "out", peer=num, ctype="text/plain",
-                     body=reply, status=code or "")
-        log("回执回信 %s（%s）：%s -> %s" % (num, kind, reply[:30], code or "无响应"))
+        sent, code, _note = _sms_out(num, reply, why="confirm")
+        log("回执回信 %s（%s）：%s -> %s"
+            % (num, kind, reply[:30], "没发（%s）" % code if not sent else (code or "无响应")))
     return True
 
 
@@ -6167,10 +6280,10 @@ def _selftest_sms(peer, text):
         if not reply:
             log("自测：这条被限流，没有回复")
             return
-        sipmsg.send_text(peer, reply)
-        smsstore.add(SMS_DB, EXT, "out", peer=peer, ctype="text/plain", body=reply)
+        sent, code, _note = _sms_out(peer, reply, why="selftest")
         _remember(peer, reply, "sms", direction="out")
-        log("自测回复 -> %s：%s" % (peer, reply[:60]))
+        log("自测回复 -> %s：%s -> %s"
+            % (peer, reply[:60], "没发（%s）" % code if not sent else (code or "无响应")))
     except Exception as e:
         log("自测出错：", e)
 
@@ -6397,26 +6510,16 @@ class Handler(BaseHTTPRequestHandler):
             if not text:
                 self._err(422, "bad_text", "text 缺了")
                 return
-            if d_outbox.count_same(to, text, 60) >= 2:
-                self._err(409, "loop_detected",
-                          "同一句话一分钟里已经给 %s 发过两次了，像是循环，先不发" % to)
-                return
             rec["truncated"] = len(text) > 200
             text = text[:200]
             rec["text"] = text
             rec["chars"] = len(text)
-            try:
-                code, why = sipmsg.send_text(to, text)
-            except Exception as e:
-                code, why = "", str(e)
+            sent, code, note = _sms_out(to, text, why="api", mid=mid, ledger=False)
             rec["status"] = str(code or "")
             rec["ok"] = str(code or "").startswith("2")
-            if rec["ok"]:
-                try:
-                    smsstore.add(SMS_DB, EXT, "out", peer=to, ctype="text/plain",
-                                 body=text, status=str(code or ""))
-                except Exception as e:
-                    log("记短信台账失败：", e)
+            if not sent:
+                self._err(409, "loop_detected", note or "这条刚发过，没再发")
+                return
         else:
             url, name, ctype, size, until, playing = "", "", "", 0, "", 0
             if kind == "file":

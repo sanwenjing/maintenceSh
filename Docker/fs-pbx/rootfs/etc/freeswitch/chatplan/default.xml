@@ -6,11 +6,18 @@
     而是先走 chatplan：记一笔进数据库，再用 chat API 原样发出去。
     public 与 default 两个 context 都写，因为来自 external profile 的消息走 public，
     内部 5060 的走 default（实测 context 头就是这两个值）。
+
+    每条 extension 的 lua 动作后面必须跟一个 final：chat_send 会按顺序执行 chatplan
+    里的动作，lua 的 chat app 返回 SUCCESS（可接受），于是它会继续把剩余的默认投递
+    再走一遍（mod_sms 兜底用 dest_proto=sip 再发一条），表现为每条短信发两份。
+    final 会给事件打上 final_delivery=true 并返回 FALSE，chat_send 随即结束并跳过后备
+    投递——一条 MESSAGE 只发一次。
   -->
   <context name="public">
     <extension name="pbx_sms_public">
       <condition field="to" expression="^(.*)$">
         <action application="lua" data="/usr/local/lua/pbx_sms_log.lua"/>
+        <action application="final"/>
       </condition>
     </extension>
   </context>
@@ -19,6 +26,7 @@
     <extension name="pbx_sms_default">
       <condition field="to" expression="^(.*)$">
         <action application="lua" data="/usr/local/lua/pbx_sms_log.lua"/>
+        <action application="final"/>
       </condition>
     </extension>
   </context>

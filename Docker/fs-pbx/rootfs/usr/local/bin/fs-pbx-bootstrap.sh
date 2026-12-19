@@ -231,6 +231,10 @@ php /usr/local/bin/fs-pbx-zh-menu.php --db || true
 # 上游的 --apps 升级只在首建库时扫一次，之后加的 app 不会自己出现，所以每次启动核对。
 php /usr/local/bin/fs-pbx-api-menu.php || say "API 令牌菜单注册失败（面板里可能看不到入口）"
 
+# 短信记录菜单：镜像里新增 app/pbx_sms/sms.php 页面后，补一条 v_menu_items 记录。
+# 同样幂等，每次启动核对。
+php /usr/local/bin/fs-pbx-sms-menu.php || say "短信记录菜单注册失败（面板里可能看不到入口）"
+
 # 语音助手：拨 8100 进来，说话—识别—回答全在本机。
 # 拨号计划文件按域放（域是变量，只能启动时写），提示音首次生成后复用。
 if [ -d /opt/voice ]; then

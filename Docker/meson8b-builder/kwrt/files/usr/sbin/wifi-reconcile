@@ -278,6 +278,7 @@ reconcile_stale "$LIVE"
 
 if [ "$CHANGED" = 1 ]; then
 	uci -q commit wireless
+	rm -f /tmp/luci-indexcache.*.json 2>/dev/null
 	wifi reload >/dev/null 2>&1
 	n=0
 	while [ "$n" -lt 12 ]; do

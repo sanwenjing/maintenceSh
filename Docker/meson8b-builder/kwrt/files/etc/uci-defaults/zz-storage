@@ -3,6 +3,8 @@
 # 开着时所有没在 fstab 里启用的分区都会被挂到 /mnt/<dev>，连 eMMC 的 boot 分区
 # mmcblk1p1（256M vfat，里面是 boot.scr/dtb/uImage）都挂出来了，ksmbd 再一自动共享
 # 就成了匿名可写——写坏内核文件直接起不来。外接盘统一由 diskmgr 挂到 /mnt/diskN。
+# 注意：必须排在 99-default-settings 之后（zz- 前缀）。底座 99-default-settings 首启会
+# 把 fstab.@global[0].anon_mount 写回 '1'，0.13.9 用 93-storage 时被它盖掉了，白改。
 if ! uci -q get fstab.@global[0] >/dev/null 2>&1; then
 	uci -q set fstab.global=global
 fi

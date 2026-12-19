@@ -13,5 +13,6 @@ uci -q commit ksmbd
 mkdir -p /mnt
 [ -x /etc/init.d/ksmbd ] && /etc/init.d/ksmbd enable >/dev/null 2>&1
 [ -x /etc/init.d/diskmgr ] && /etc/init.d/diskmgr enable >/dev/null 2>&1
-/usr/sbin/diskmgr rescan >/dev/null 2>&1
+# 这里不再调 diskmgr rescan：uci-defaults 阶段（S10boot）跑 diskmgr 会让整机起不来（0.13.9 踩过），
+# 挂载和共享交给 S96diskmgr 与 block hotplug（那时系统已起来，blockd 也在）。
 exit 0

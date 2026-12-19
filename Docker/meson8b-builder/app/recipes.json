@@ -32,8 +32,6 @@
     "dropbear",
     "luci-app-ksmbd",
     "luci-app-p910nd",
-    "luci-app-filebrowser",
-    "filebrowser",
     "smartmontools",
     "resize2fs",
     "e2fsprogs",
@@ -89,9 +87,11 @@
     "luci-app-vsftpd",
     "luci-theme-design",
     "luci-ssl",
-    "luci-app-openclash"
+    "luci-app-openclash",
+    "luci-app-filebrowser",
+    "filebrowser"
   ],
-  "base_note": "底座＝不装就没法用、但每台都要装的那一层：文件与打印共享（ksmbd + 匿名可读共享）、磁盘自动挂载（diskmgr 按序挂 /mnt/disk1…）、网页文件管理、Web 终端、主题、无线（wpad + mac80211 + 常见 USB 网卡驱动与固件），以及 ZeroTier 与 Tailscale 两个 VPN。它不出现在勾选项里，因为你没有『不要』这个选项。",
+  "base_note": "底座＝不装就没法用、但每台都要装的那一层：文件与打印共享（ksmbd + 匿名可读共享）、磁盘自动挂载（diskmgr 按序挂 /mnt/disk1…）、Web 终端、主题、无线（wpad + mac80211 + 常见 USB 网卡驱动与固件），以及 ZeroTier 与 Tailscale 两个 VPN。它不出现在勾选项里，因为你没有『不要』这个选项。",
   "wifi_note": "已内置的无线驱动与固件：MT7601U（2.4G）、MT76x0/x2（AC1200）、RTL8822BU / RTL8821CU（AC，rtw88）、RTL8188EU / RTL8192CU（2.4G，rtl8xxxu / rtl8192cu）。不在这几族里的芯片插上不会出信号，不是漏勾，是没有驱动。",
   "groups": [
     {

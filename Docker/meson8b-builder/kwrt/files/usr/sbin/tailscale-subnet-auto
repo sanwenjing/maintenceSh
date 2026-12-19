@@ -1,0 +1,108 @@
+#!/bin/sh
+# tailscale-subnet-auto
+# Tailscale 登录后自动通告本机 LAN 子网并接收对端子网路由；
+# 同时自愈 fw4 的 tailscale zone（device tailscale0、masq、lan<->tailscale 放行）。
+# 用法：tailscale-subnet-auto [once|daemon]（默认 once）
+
+TAG=tailscale-subnet-auto
+log() { logger -t "$TAG" "$*"; }
+
+# 本机 LAN 子网：fw4 里 name='lan' 的 zone 所包含的接口，取各接口的 IPv4 直连网段
+lan_cidrs() {
+	local secs nets n dev r out=""
+	secs=$(uci -q show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='lan'\$/\1/p" | sort -u)
+	for sec in $secs; do
+		nets=$(uci -q get firewall.$sec.network 2>/dev/null)
+		[ -n "$nets" ] || nets="lan"
+		for n in $nets; do
+			dev=$(uci -q get network.$n.device 2>/dev/null)
+			[ -n "$dev" ] || dev="$n"
+			for r in $(ip -4 route show dev "$dev" 2>/dev/null | awk '$1 ~ /\// {print $1}'); do
+				case "$r" in 0.0.0.0/0|127.*) continue ;; esac
+				case " $out " in *" $r "*) ;; *) out="$out $r" ;; esac
+			done
+		done
+	done
+	echo $out
+}
+
+fw_ensure() {
+	local changed=0 sec f pair s d found
+	sec=$(uci -q show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='tailscale'\$/\1/p" | head -1)
+	if [ -z "$sec" ]; then
+		sec=$(uci add firewall zone)
+		uci -q set firewall.$sec.name='tailscale'
+		uci -q set firewall.$sec.device='tailscale0'
+		uci -q set firewall.$sec.input='ACCEPT'
+		uci -q set firewall.$sec.output='ACCEPT'
+		uci -q set firewall.$sec.forward='REJECT'
+		uci -q set firewall.$sec.masq='1'
+		uci -q set firewall.$sec.mtu_fix='1'
+		log "已新建 fw4 zone tailscale（device tailscale0, masq=1, mtu_fix=1）"
+		changed=1
+	fi
+	for pair in "lan tailscale" "tailscale lan"; do
+		set -- $pair; s=$1; d=$2
+		found=0
+		for f in $(uci -q show firewall | sed -n "s/^firewall\.\([^.]*\)\.src=.*/\1/p" | sort -u); do
+			if [ "$(uci -q get firewall.$f.src 2>/dev/null)" = "$s" ] && [ "$(uci -q get firewall.$f.dest 2>/dev/null)" = "$d" ]; then
+				found=1; break
+			fi
+		done
+		if [ "$found" = 0 ]; then
+			f=$(uci add firewall forwarding)
+			uci -q set firewall.$f.src="$s"
+			uci -q set firewall.$f.dest="$d"
+			log "已添加 forwarding $s -> $d"
+			changed=1
+		fi
+	done
+	if [ "$changed" = 1 ]; then
+		uci -q commit firewall
+		/etc/init.d/firewall reload >/dev/null 2>&1
+		log "firewall reload 完成"
+	fi
+}
+
+sync_routes() {
+	local st prefs want want_csv cur cur_routeall cur_corpdns
+	st=$(tailscale status --json 2>/dev/null | jsonfilter -e '@.BackendState' 2>/dev/null)
+	[ "$st" = "Running" ] || return 0
+
+	want=$(lan_cidrs | tr ' ' '\n' | sed '/^$/d' | sort -u | tr '\n' ' ')
+	want="${want% }"
+	[ -n "$want" ] || return 0
+
+	prefs=$(tailscale debug prefs 2>/dev/null)
+	cur=$(echo "$prefs" | jsonfilter -e '@.AdvertiseRoutes[*]' 2>/dev/null | sort | tr '\n' ' ')
+	cur="${cur% }"
+	cur_routeall=$(echo "$prefs" | jsonfilter -e '@.RouteAll' 2>/dev/null)
+	cur_corpdns=$(echo "$prefs" | jsonfilter -e '@.CorpDNS' 2>/dev/null)
+
+	if [ "$cur" = "$want" ] && [ "$cur_routeall" = "true" ] && [ "$cur_corpdns" = "false" ]; then
+		return 0
+	fi
+
+	want_csv=$(echo "$want" | tr ' ' ',')
+	if tailscale set --advertise-routes="$want_csv" --accept-routes=true --accept-dns=false >/tmp/ts-subnet-auto.out 2>&1; then
+		log "已设置：advertise-routes=$want_csv accept-routes=true accept-dns=false（之前 routes=[$cur] accept-routes=$cur_routeall accept-dns=$cur_corpdns）"
+	else
+		log "tailscale set 失败（routes=$want_csv）：$(cat /tmp/ts-subnet-auto.out 2>/dev/null | tr '\n' ' ')"
+	fi
+}
+
+run_once() {
+	fw_ensure
+	sync_routes
+}
+
+case "${1:-once}" in
+	daemon)
+		log "启动（每 15 秒检查一次）"
+		while :; do
+			run_once
+			sleep 15
+		done
+		;;
+	*) run_once ;;
+esac

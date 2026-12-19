@@ -1,0 +1,290 @@
+#!/bin/sh
+# wifi-reconcile —— 无线配置与实机无线网卡「对账」
+# （构建站 0.13.13 起；替代 92-wifi / wifi-auto.done 的“一次性定稿”做法）
+#
+# 规则：
+#  1) 实机有 phy、配置里没有对应 radio → 生成一份：
+#     path 取实机；频段按能力（有 5G 用 5G，否则 2.4G）；SSID = 基名-MAC后6位-频段；
+#     加密/密码继承 /etc/wifi-profile.conf（没有档案时用 /etc/wifi-defaults.conf 的初始值）
+#  2) 配置里有 radio、实机没有（网卡拔了）→ 先把密码/加密/基名同步进档案，再删掉该 radio
+#     和绑在它上面的 wifi-iface（LuCI 无线页不再挂“设备不可用”）
+#  3) 卡在 → 校对 SSID 后缀跟随当前网卡 MAC（只改名，其余设置不动；用户自定义名字不碰）
+#  4) 每次跑都顺手把当前生效的 key/加密/SSID 基名同步进档案（网页改过的密码能继承）
+#
+# 触发：/etc/init.d/wifi-auto（开机 S99）、hotplug ieee80211/usb/net、手工
+# 用法：wifi-reconcile [boot|hotplug]
+
+PROFILE=/etc/wifi-profile.conf
+DEFAULTS=/etc/wifi-defaults.conf
+LOCK=/var/lock/wifi-reconcile.lock
+MODE="${1:-hotplug}"
+
+log() { logger -t wifi-reconcile "$*"; }
+
+# ---------- 串行锁（开机与 hotplug 可能同时触发） ----------
+exec 9>"$LOCK" 2>/dev/null || true
+i=0
+while ! flock -n 9 2>/dev/null; do
+	i=$((i + 1))
+	[ "$i" -gt 30 ] && exit 0
+	sleep 1
+done
+
+# ---------- 档案 ----------
+shq() { printf '%s' "$1" | sed "s/'/'\\\\''/g"; }
+
+write_profile() {
+	local tmp="$PROFILE.tmp.$$"
+	{
+		printf "KEY='%s'\n" "$(shq "$KEY")"
+		printf "ENC='%s'\n" "$(shq "$ENC")"
+		printf "BASE='%s'\n" "$(shq "$BASE")"
+	} >"$tmp" && mv "$tmp" "$PROFILE" && chmod 600 "$PROFILE"
+}
+
+load_profile() {
+	BASE='OpenWrt'; ENC='psk2'; KEY=''
+	if [ -f "$DEFAULTS" ]; then
+		. "$DEFAULTS"     # SSID=... KEY=...
+		[ -n "${SSID:-}" ] && BASE="$SSID"
+	fi
+	if [ -f "$PROFILE" ]; then
+		. "$PROFILE"      # KEY / ENC / BASE
+	fi
+	[ -n "${BASE:-}" ] || BASE='OpenWrt'
+	[ -n "${ENC:-}" ] || ENC='psk2'
+}
+
+# ---------- SSID 规则 ----------
+ssid_base() {  # <基名>-<6位HEX>-5G / -2.4G → 输出基名；不符返回空
+	printf '%s' "$1" | sed -n 's/^\(.*\)-[0-9A-Fa-f]\{6\}-\(5G\|2\.4G\)$/\1/p'
+}
+
+make_ssid() {  # $1=基名 $2=band $3=MAC后6位(大写，可空)
+	local b="$1" s=2.4G t x
+	[ "$2" = "5g" ] && s=5G
+	t="$s"
+	[ -n "$3" ] && t="$3-$s"
+	x=$((32 - ${#t} - 1))
+	[ "${#b}" -gt "$x" ] && b=$(printf '%s' "$b" | cut -b 1-"$x")
+	echo "$b-$t"
+}
+
+# ---------- phy 信息 ----------
+list_phys() {
+	local x
+	for x in /sys/class/ieee80211/phy*; do
+		[ -e "$x" ] && echo "${x##*/}"
+	done
+}
+phy_path() {
+	readlink -f "/sys/class/ieee80211/$1/device" 2>/dev/null | sed -n 's#^/sys/devices/##p'
+}
+phy_mac6() {
+	tr -d ':' <"/sys/class/ieee80211/$1/macaddress" 2>/dev/null | tr 'a-f' 'A-F' | cut -c7-12
+}
+phy_band() {  # 有 5G 能力用 5g，否则 2g；读不出来返回空
+	local info
+	info=$(iw phy "$1" info 2>/dev/null)
+	echo "$info" | grep -q '5180\.0 MHz' && { echo 5g; return; }
+	echo "$info" | grep -q '2412\.0 MHz' && { echo 2g; return; }
+	echo ""
+}
+
+# ---------- uci 助手 ----------
+list_radios() {
+	uci show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'
+}
+list_ifaces() {
+	uci show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-iface$/\1/p'
+}
+ifaces_of() {
+	local s
+	for s in $(list_ifaces); do
+		[ "$(uci -q get "wireless.$s.device" 2>/dev/null)" = "$1" ] && echo "$s"
+	done
+}
+radio_of_path() {
+	local r
+	for r in $(list_radios); do
+		if [ "$(uci -q get "wireless.$r.path" 2>/dev/null)" = "$1" ]; then
+			echo "$r"; return 0
+		fi
+	done
+	return 1
+}
+
+# ---------- 档案同步（从当前生效配置读回） ----------
+sync_profile_from_iface() {
+	local k e s b changed=0
+	k=$(uci -q get "wireless.$1.key" 2>/dev/null)
+	e=$(uci -q get "wireless.$1.encryption" 2>/dev/null)
+	s=$(uci -q get "wireless.$1.ssid" 2>/dev/null)
+	[ -n "$k" ] || return 0        # 没密码的（底座默认/开放网络）不覆盖档案
+	[ -n "$e" ] || e='psk2'
+	b=$(ssid_base "$s")
+	[ "$k" != "$KEY" ] && { KEY="$k"; changed=1; }
+	[ "$e" != "$ENC" ] && { ENC="$e"; changed=1; }
+	if [ -n "$b" ] && [ "$b" != "$BASE" ]; then BASE="$b"; changed=1; fi
+	if [ "$changed" = 1 ]; then
+		write_profile
+		log "档案已更新（继承当前配置的密码/加密/基名）"
+	fi
+	return 0
+}
+
+# ---------- 按规则写出一份 radio+iface 配置 ----------
+apply_radio() {  # $1=radio名 $2=iface名 $3=path $4=band $5=MAC后6位
+	local r="$1" f="$2" band="$4" m6="$5" chan ht ssid
+	if [ "$band" = "5g" ]; then chan=36; ht=VHT80; else chan=6; ht=HT20; fi
+	ssid=$(make_ssid "$BASE" "$band" "$m6")
+	uci -q set "wireless.$r=wifi-device"
+	uci -q set "wireless.$r.type=mac80211"
+	uci -q set "wireless.$r.path=$3"
+	uci -q set "wireless.$r.band=$band"
+	uci -q set "wireless.$r.channel=$chan"
+	uci -q set "wireless.$r.htmode=$ht"
+	uci -q set "wireless.$r.country=CN"
+	uci -q set "wireless.$r.disabled=0"
+	uci -q set "wireless.$f=wifi-iface"
+	uci -q set "wireless.$f.device=$r"
+	uci -q set "wireless.$f.network=lan"
+	uci -q set "wireless.$f.mode=ap"
+	uci -q set "wireless.$f.ssid=$ssid"
+	uci -q set "wireless.$f.disabled=0"
+	if [ -n "$KEY" ] && [ "$ENC" != "none" ]; then
+		uci -q set "wireless.$f.encryption=$ENC"
+		uci -q set "wireless.$f.key=$KEY"
+	else
+		uci -q set "wireless.$f.encryption=none"
+		uci -q delete "wireless.$f.key" 2>/dev/null
+	fi
+	CHANGED=1
+	log "生成配置 $r/$f: band=$band channel=$chan SSID=$ssid"
+}
+
+# ---------- 对一块实机 phy 做对账 ----------
+reconcile_phy() {
+	local phy="$1" pth band m6 r f cur b want cb n
+	pth=$(phy_path "$phy")
+	[ -n "$pth" ] || return 0
+	band=$(phy_band "$phy"); [ -n "$band" ] || band=2g
+	m6=$(phy_mac6 "$phy")
+
+	r=$(radio_of_path "$pth")
+	if [ -z "$r" ]; then
+		# 新卡：找下一个空闲 radioN
+		n=0
+		while uci -q get "wireless.radio$n" >/dev/null 2>&1; do n=$((n + 1)); done
+		apply_radio "radio$n" "default_radio$n" "$pth" "$band" "$m6"
+		return 0
+	fi
+
+	if [ -z "$(ifaces_of "$r")" ]; then   # radio 在但没 iface
+		apply_radio "$r" "default_$r" "$pth" "$band" "$m6"
+		return 0
+	fi
+
+	# 频段是否还对得上（换的卡可能没 5G 能力）
+	cb=$(uci -q get "wireless.$r.band" 2>/dev/null)
+	if [ "$cb" != "$band" ]; then
+		if [ "$band" = "5g" ]; then
+			uci -q set "wireless.$r.channel=36"; uci -q set "wireless.$r.htmode=VHT80"
+		else
+			uci -q set "wireless.$r.channel=6"; uci -q set "wireless.$r.htmode=HT20"
+		fi
+		uci -q set "wireless.$r.band=$band"
+		CHANGED=1
+		log "频段按网卡能力改为 $band（$r）"
+	fi
+
+	for f in $(ifaces_of "$r"); do
+		sync_profile_from_iface "$f"
+		cur=$(uci -q get "wireless.$f.ssid" 2>/dev/null)
+		b=$(ssid_base "$cur")
+		if [ -z "$b" ]; then
+			# 不是自动命名格式：只有底座/mywifi 的默认名才当“未配置”重建，用户自定义的不碰
+			case "$cur" in
+				Kwrt|Kwrt_5G|Kwrt_2.4G|OpenWrt|OpenWrt_5G|OpenWrt_2.4G|"$BASE")
+					uci -q delete "wireless.$f"
+					uci -q delete "wireless.$r"
+					apply_radio "$r" "$f" "$pth" "$band" "$m6"
+					return 0
+					;;
+				*) : ;;
+			esac
+			continue
+		fi
+		want=$(make_ssid "$b" "$band" "$m6")
+		if [ "$want" != "$cur" ]; then
+			uci -q set "wireless.$f.ssid=$want"
+			CHANGED=1
+			log "SSID 跟随网卡 MAC 更新：$cur -> $want"
+		fi
+	done
+	return 0
+}
+
+# ---------- 清理实机已不存在的 radio ----------
+reconcile_stale() {   # $1=现存 path 列表（空格分隔）
+	local r f p q live
+	for r in $(list_radios); do
+		p=$(uci -q get "wireless.$r.path" 2>/dev/null)
+		live=0
+		for q in $1; do
+			[ -n "$p" ] && [ "$p" = "$q" ] && live=1
+		done
+		[ "$live" = 1 ] && continue
+		for f in $(ifaces_of "$r"); do
+			sync_profile_from_iface "$f"
+			uci -q delete "wireless.$f"
+		done
+		uci -q delete "wireless.$r"
+		CHANGED=1
+		log "网卡已不在，删除配置 $r（path=$p）"
+	done
+}
+
+wait_phys() {  # $1=最多等几秒
+	local n=0
+	while [ "$n" -lt "$1" ]; do
+		[ -n "$(list_phys)" ] && return 0
+		sleep 1; n=$((n + 1))
+	done
+	return 0
+}
+
+# ================= 主流程 =================
+case "$MODE" in
+	boot) wait_phys 20 ;;
+	*)    wait_phys 8 ;;
+esac
+
+load_profile
+[ -f "$PROFILE" ] || write_profile
+[ -f /etc/config/wireless ] || touch /etc/config/wireless
+
+CHANGED=0
+LIVE=""
+for phy in $(list_phys); do
+	pth=$(phy_path "$phy")
+	[ -n "$pth" ] && LIVE="$LIVE $pth"
+done
+
+for phy in $(list_phys); do
+	reconcile_phy "$phy"
+done
+reconcile_stale "$LIVE"
+
+if [ "$CHANGED" = 1 ]; then
+	uci -q commit wireless
+	wifi reload >/dev/null 2>&1
+	n=0
+	while [ "$n" -lt 12 ]; do
+		sleep 1
+		iw dev 2>/dev/null | grep -q 'type AP' && break
+		n=$((n + 1))
+	done
+	log "已提交并重载无线；当前空口：$(iw dev 2>/dev/null | awk '/Interface|type AP|ssid / {gsub(/^[ \t]+/,""); printf "%s; ", $0}')"
+fi
+exit 0

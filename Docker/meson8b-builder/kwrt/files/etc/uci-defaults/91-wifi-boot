@@ -2,6 +2,11 @@
 # 首启：把 wifi-auto 注册成开机服务，并在本次启动里补一次（兜底）。
 # rcS 在启动时就展开了 /etc/rc.d/S* 列表，这时新建的 S99wifi-auto 本轮不会被跑到，
 # 所以在后台等系统起来再手动跑一次；下次开机就由 S99 正常接管。
+# 顺手把 system.@status[0].wifi 置 1：否则底座的 /sbin/mywifi 会在 phy 热插拔时跑出来，
+# 把我们的 SSID（OpenWrt-MAC6-5G）改成它自己的 Kwrt_5G。
 [ -x /etc/init.d/wifi-auto ] && /etc/init.d/wifi-auto enable >/dev/null 2>&1
+uci -q get system.@status[0] >/dev/null 2>&1 || uci -q add system status
+uci -q set system.@status[0].wifi='1'
+uci -q commit system
 ( sleep 25; [ -x /etc/init.d/wifi-auto ] && /etc/init.d/wifi-auto start ) >/dev/null 2>&1 &
 exit 0

@@ -1,0 +1,8 @@
+#!/bin/sh
+# USB 设备插拔（无线网卡一般挂在 USB 上）→ 交给 wifi-reconcile 对账
+# phy 的 remove 事件不一定有，这里兜底
+[ -x /usr/sbin/wifi-reconcile ] || exit 0
+case "$ACTION" in
+	add|remove) ( sleep 2; /usr/sbin/wifi-reconcile hotplug ) >/dev/null 2>&1 & ;;
+esac
+exit 0

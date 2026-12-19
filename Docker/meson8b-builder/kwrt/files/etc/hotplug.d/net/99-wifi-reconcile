@@ -1,0 +1,7 @@
+#!/bin/sh
+# wlan 网络接口出现/消失 → 交给 wifi-reconcile 对账
+[ -x /usr/sbin/wifi-reconcile ] || exit 0
+case "$INTERFACE" in
+	wlan*) ( sleep 2; /usr/sbin/wifi-reconcile hotplug ) >/dev/null 2>&1 & ;;
+esac
+exit 0

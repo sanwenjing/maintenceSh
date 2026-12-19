@@ -1,0 +1,6 @@
+#!/bin/sh
+# 无线 phy 出现/消失 → 交给 wifi-reconcile 对账
+# 延时 2 秒：让 10-wifi-detect 的 wifi config 先跑完（它可能先生成一份底座默认配置，对账时会按规则接管）
+[ -x /usr/sbin/wifi-reconcile ] || exit 0
+( sleep 2; /usr/sbin/wifi-reconcile hotplug ) >/dev/null 2>&1 &
+exit 0

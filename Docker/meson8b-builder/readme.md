@@ -220,7 +220,7 @@ docker build --network host -t repo.local.com/meson8b-builder:0.13.9 .
 | Argon 暗色 | 默认 `mediaurlbase=/luci-static/bootstrap` | 首启 set `luci.main.mediaurlbase=/luci-static/argon`、`argon.@global[0].mode=dark` |
 | ZeroTier | `/etc/config/zerotier` 默认 `enabled 0`，守护进程不跑 | 包加 `luci-app-zerotier`；首启 `zerotier.global.enabled=1` |
 | USB 网卡自动上游 | kwrt 没有 tether 逻辑 | `tether-up` + `/etc/hotplug.d/net/40-usb-tether` + `/etc/init.d/tether-ensure`（20 秒看门狗）；`network.tether` = dhcp / metric 20 / usb0 + firewall wan 区 |
-| SSID | 缺 MAC 后缀 / 频段后缀 | `92-wifi` 按 MAC 后 6 位 + `wifi-auto` 探测 5G 能力，生成 `OpenWrt-<MAC6>-5G`；不写死 path |
+| SSID | 缺 MAC 后缀 / 频段后缀；换卡/拔卡配置不跟着走 | 0.13.13 起 `/usr/sbin/wifi-reconcile`（开机 + hotplug ieee80211/usb/net）与实机 phy 对账：有卡生成 `OpenWrt-<MAC6>-<频段>`（5G 优先）、拔卡删 radio/iface、换卡 SSID 后缀按新 MAC 重算；网页改过的密码/加密存 `/etc/wifi-profile.conf` 继承（已进 sysupgrade 备份）；`92-wifi` 与 `wifi-auto.done` 已废弃 |
 
 ### 烧录规范（USB Burning Tool v2.1.6.8）
 
@@ -249,5 +249,6 @@ docker build --network host -t repo.local.com/meson8b-builder:0.13.9 .
 - 0.13.9：diskmgr 接管 SD 卡（type=SD，缺分区节点时 partx -u，编号 disk2）；关 fstab anon_mount 与 ksmbd autoshare（不再挂出/共享 eMMC boot 分区 mmcblk1p1）；修 diskmap 重复行（**此版起不来：首启 uci-defaults 里调 diskmgr rescan，已弃用**）
 - 0.13.10：storage 首启改 `zz-storage`（排到底座 `99-default-settings` 之后，anon_mount=0 才真生效）；`94-ksmbd` 去掉 diskmgr rescan（0.13.9 起不来的修复）
 - 0.13.11：diskmgr 用 `is_mounted()` 读 `/proc/mounts` 判断挂载点（本机 busybox **没有 mountpoint 命令**，0.13.9/0.13.10 共享同步全被跳过：SD 挂到 /mnt/disk2 但 ksmbd 没共享）；`94-ksmbd` 不再 `uci set ksmbd.globals=globals`（多余 globals 段会让 LuCI 网络共享页「常规设置/编辑模板」两套），只改 `@globals[0]`；`autoshare` 保持勾选=1（用户要求，anon_mount 已关，安全）
-- 0.13.12（当前）：来源署名/声明——系统页底部底座外链（固件下载与定制/赞助/源码与反馈/TG交流）隐藏，换成一行来源声明（文件层覆盖 `www/luci-static/resources/view/status/include/10_system.js`，底座升级时要重对照）；新增 `/etc/NOTICE` 完整声明；`server.py` 构建时把 `buildstation <TAG> (<commit>)` 写进文件层 `/etc/buildstation-release`，首启 `zz-buildstation-notice` 把它拼进 `/usr/lib/os-release` 的 `OPENWRT_RELEASE`/`PRETTY_NAME` 与 `/etc/openwrt_release` 的 `DISTRIB_DESCRIPTION`（保留 `by Kiddin'` 署名），系统页「固件版本」从此带构建站版本
+- 0.13.12：来源署名/声明——系统页底部底座外链（固件下载与定制/赞助/源码与反馈/TG交流）隐藏，换成一行来源声明（文件层覆盖 `www/luci-static/resources/view/status/include/10_system.js`，底座升级时要重对照）；新增 `/etc/NOTICE` 完整声明；`server.py` 构建时把 `buildstation <TAG> (<commit>)` 写进文件层 `/etc/buildstation-release`，首启 `zz-buildstation-notice` 把它拼进 `/usr/lib/os-release` 的 `OPENWRT_RELEASE`/`PRETTY_NAME` 与 `/etc/openwrt_release` 的 `DISTRIB_DESCRIPTION`（保留 `by Kiddin'` 署名），系统页「固件版本」从此带构建站版本
 - 取舍没变：legacy 底座（/opt/feed 125M）保留，`STACK=legacy` 还能出包；内部 7G 数据分区仍未做
+- 0.13.13（当前）：无线配置跟网卡走（`/usr/sbin/wifi-reconcile`，替代 `92-wifi` + `wifi-auto.done` 的一次性定稿）——开机（`/etc/init.d/wifi-auto` S99）+ 3 个 hotplug 钩子（`ieee80211`/`usb`/`net` 各 `99-wifi-reconcile`，延时 2 秒后后台跑，`flock` 串行）自动对账：实机有 phy 没配置就生成（path/频段按实机，SSID=`基名-MAC后6位-频段`，5G→36/VHT80 否则 2.4G→6/HT20）；配置里的 radio 实机已无（拔卡）就把它和绑定的 wifi-iface 删掉（LuCI 不再挂“设备不可用”）；卡在则只校对 SSID 后缀跟当前 MAC（只改名，密码/加密/信道不动；用户自定义的非自动格式名字不碰）。网页改过的密码/加密/基名每次对账同步进档案 `/etc/wifi-profile.conf`（已加进 `/etc/sysupgrade.conf` → 进配置备份），换卡/重建都用它，没档案才回落 `/etc/wifi-defaults.conf`（00000000000）。`91-wifi-boot` 顺手置 `system.@status[0].wifi=1` 防底座 `/sbin/mywifi` 抢名字；底座 `wifi config` 生成的默认 `Kwrt/Kwrt_5G/OpenWrt` 配置会被当“未配置”接管重建。出包 job beca96d09b，img.gz 128713992B sha256 `525b38ab…c3423c`；活设备实测：插卡自动生成、改错后缀自动改回、改密码→删配置→重建仍用新密码

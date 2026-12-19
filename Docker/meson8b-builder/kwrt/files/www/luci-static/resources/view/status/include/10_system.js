@@ -2,6 +2,7 @@
 'require baseclass';
 'require rpc';
 'require uci';
+'require fs';
 
 var callGetUnixtime = rpc.declare({
 	object: 'luci',
@@ -52,7 +53,9 @@ return baseclass.extend({
 			L.resolveDefault(callCPUUsage(), {}),
 			L.resolveDefault(callLuciVersion(), { revision: _('unknown version'), branch: 'LuCI' }),
 			L.resolveDefault(callGetUnixtime(), 0),
-			uci.load('system')
+			uci.load('system'),
+			L.resolveDefault(fs.read('/etc/buildstation.json'), ''),
+			L.resolveDefault(fs.read('/etc/buildstation-release'), '')
 		]);
 	},
 
@@ -111,6 +114,29 @@ return baseclass.extend({
 		if (boardinfo.model != "Default string Default string") {
 			fields.splice(2, 0, _('Model'));
 			fields.splice(3, 0, boardinfo.model);
+		}
+
+		// buildstation：独立「构建版本」行，显示镜像版本 / commit / 出包 job 与时间（构建站写入 /etc/buildstation.json）
+		var binfo = null, braw = data[8] || '';
+		if (braw) {
+			try { binfo = JSON.parse(braw); } catch (e) { binfo = null; }
+		}
+		var buildver = null;
+		if (binfo && binfo.version) {
+			buildver = binfo.version;
+			if (binfo.commit) buildver += ' (' + binfo.commit + ')';
+			if (binfo.job) buildver += ' · job ' + binfo.job;
+			if (binfo.job_time) buildver += ' · ' + binfo.job_time;
+			else if (binfo.image_time && binfo.image_time != 'unknown') buildver += ' · ' + binfo.image_time;
+		} else if (data[9] && data[9].trim()) {
+			buildver = data[9].trim();
+		}
+		if (buildver) {
+			var fwIdx = fields.indexOf(_('Firmware Version'));
+			if (fwIdx >= 0)
+				fields.splice(fwIdx + 2, 0, '构建版本', buildver);
+			else
+				fields.push('构建版本', buildver);
 		}
 
 		var table = E('table', { 'class': 'table' });

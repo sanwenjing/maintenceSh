@@ -309,6 +309,23 @@ def build_overlay_kwrt(job):
         rel_ver = "%s (%s)" % (rel_ver, BUILD_COMMIT)
     with open(os.path.join(root, "etc", "buildstation-release"), "w", encoding="utf-8") as fh:
         fh.write("buildstation %s\n" % rel_ver)
+    # 给状态页「构建版本」行用：版本号 + commit + 镜像构建时间 + 本次出包 job id / 出包时间
+    job_time = job.get("started") or job.get("created") or ""
+    if job_time:
+        try:
+            job_time = datetime.strptime(job_time, "%Y-%m-%d %H:%M:%S").strftime("%m-%d %H:%M")
+        except ValueError:
+            pass
+    binfo = {
+        "version": BUILD_ID or VERSION,
+        "commit": SHOW_COMMIT,
+        "image_time": SHOW_TIME,
+        "job": job.get("id") or "",
+        "job_time": job_time,
+    }
+    with open(os.path.join(root, "etc", "buildstation.json"), "w", encoding="utf-8") as fh:
+        json.dump(binfo, fh, ensure_ascii=False)
+        fh.write("\n")
     key = c.get("wifi_key") or ""
     lines = ["#!/bin/sh", "# 由玩客云构建站生成（kwrt 底座）：%s" % job["id"],
              "uci -q get network.lan >/dev/null && uci -q set network.lan.ipaddr='%s'" % c["lan_ip"],

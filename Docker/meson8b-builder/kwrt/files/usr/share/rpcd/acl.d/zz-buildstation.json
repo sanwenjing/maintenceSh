@@ -1,0 +1,14 @@
+{
+	"zz-buildstation": {
+		"description": "Grant read access to buildstation build info",
+		"read": {
+			"file": {
+				"/etc/buildstation.json": [ "read" ],
+				"/etc/buildstation-release": [ "read" ]
+			},
+			"ubus": {
+				"file": [ "read" ]
+			}
+		}
+	}
+}

@@ -1,0 +1,35 @@
+#!/bin/sh /etc/rc.common
+# USB 上网卡（RNDIS / CDC-ECM / NCM）补挂看门狗：
+# 网卡可能插得比启动晚，或者 hotplug 事件漏了，这里每 20 秒扫一遍所有网口调 tether-up 补一次。
+# tether-up 自己会过滤掉 eth0 / wlan / br-* 等，不是 USB 网卡的直接退出。
+START=96
+STOP=10
+
+TETHER=/usr/sbin/tether-up
+
+boot() {
+	start
+}
+
+start() {
+	mkdir -p /var/run
+	[ -f /var/run/tether-ensure.pid ] && kill "$(cat /var/run/tether-ensure.pid)" 2>/dev/null
+	(
+		while true; do
+			for d in /sys/class/net/*; do
+				n=$(basename "$d")
+				[ "$n" = "lo" ] && continue
+				[ -x "$TETHER" ] && "$TETHER" "$n" >/dev/null 2>&1
+			done
+			sleep 20
+		done
+	) &
+	echo $! > /var/run/tether-ensure.pid
+	return 0
+}
+
+stop() {
+	[ -f /var/run/tether-ensure.pid ] && kill "$(cat /var/run/tether-ensure.pid)" 2>/dev/null
+	rm -f /var/run/tether-ensure.pid
+	return 0
+}

@@ -315,6 +315,12 @@ def build_overlay_kwrt(job):
              "uci -q set argon.@global[0].mode='dark'",
              "uci -q commit luci",
              "uci -q commit argon"]
+    # ZeroTier：kwrt 底座默认 /etc/config/zerotier 里 enabled 0，服务虽然链接了 S90 但被禁用，
+    # 装好 luci-app-zerotier 后页面能开但守护进程不跑。首启把 enabled 打开。
+    lines.append("uci -q set zerotier.global.enabled='1'")
+    lines.append("uci -q commit zerotier")
+    # USB 上网卡（RNDIS/CDC）补挂看门狗：hotplug 漏事件也能在 20 秒内补上
+    lines.append("[ -x /etc/init.d/tether-ensure ] && { /etc/init.d/tether-ensure enable >/dev/null 2>&1; /etc/init.d/tether-ensure start >/dev/null 2>&1; }")
     lines.append("exit 0")
     p = os.path.join(ud, "92-buildstation-defaults")
     open(p, "w", encoding="utf-8").write("\n".join(lines) + "\n")

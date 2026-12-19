@@ -1,0 +1,45 @@
+#!/bin/sh
+# USB 上网（RNDIS / CDC-ECM / NCM / 部分 USB 网卡）自动做成上游
+DEV="$1"
+[ -z "$DEV" ] && exit 0
+case "$DEV" in
+	lo|br-*|eth0|wlan*|usb0) ;;
+	usb*|eth1|eth2|eth3) ;;
+	*) exit 0 ;;
+esac
+[ -e "/sys/class/net/$DEV/device" ] || exit 0
+DRV=$(basename "$(readlink -f "/sys/class/net/$DEV/device/driver" 2>/dev/null)" 2>/dev/null)
+case "$DRV" in
+	rndis_host|cdc_ether|cdc_ncm|cdc_subset|r8152|ax88179_178a|asix|sr9700|rndis_wlan) ;;
+	*) exit 0 ;;
+esac
+
+if [ "$(uci -q get network.tether.device)" != "$DEV" ] || [ -z "$(uci -q get network.tether)" ]; then
+	uci -q set network.tether=interface
+	uci -q set network.tether.proto='dhcp'
+	uci -q set network.tether.metric='20'
+	uci -q set network.tether.device="$DEV"
+	uci -q set network.tether.peerdns='1'
+	uci -q commit network
+
+	i=0
+	while [ "$i" -lt 12 ]; do
+		n=$(uci -q get "firewall.@zone[$i].name")
+		[ -z "$n" ] && break
+		if [ "$n" = "wan" ]; then
+			case " $(uci -q get firewall.@zone[$i].network) " in
+				*" tether "*) ;;
+				*) uci -q add_list "firewall.@zone[$i].network=tether"; uci -q commit firewall ;;
+			esac
+			break
+		fi
+		i=$((i + 1))
+	done
+
+	/etc/init.d/network reload >/dev/null 2>&1
+	sleep 1
+fi
+
+ifup tether >/dev/null 2>&1
+logger -t tether "上游: $DEV ($DRV)"
+exit 0

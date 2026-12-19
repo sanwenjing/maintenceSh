@@ -133,9 +133,10 @@
           "id": "zerotier",
           "name": "ZeroTier",
           "default": true,
-          "desc": "二层组网；已随基线安装，后台可填 Network ID（无 LuCI 页，走命令行）",
+          "desc": "二层组网；已随基线安装，带 LuCI 页面（服务 → ZeroTier）可填 Network ID，也可命令行 zerotier-cli",
           "packages": [
-            "zerotier"
+            "zerotier",
+            "luci-app-zerotier"
           ]
         },
         {

@@ -1,0 +1,4 @@
+#!/bin/sh
+[ "$ACTION" = "add" ] || exit 0
+[ -n "$DEVICENAME" ] && /usr/sbin/tether-up "$DEVICENAME" >/dev/null 2>&1 &
+exit 0

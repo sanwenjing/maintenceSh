@@ -308,7 +308,13 @@ def build_overlay_kwrt(job):
              "uci -q get network.lan >/dev/null && uci -q set network.lan.ipaddr='%s'" % c["lan_ip"],
              "uci -q commit network",
              "uci -q set system.@system[0].hostname='%s'" % (c.get("brand") or "OpenWrt"),
-             "uci -q commit system"]
+             "uci -q commit system",
+             # 主题：底座默认 mediaurlbase=/luci-static/bootstrap（argon 包虽在但没启用）。
+             # 老站点要的是 Argon（暗色 Argon Dark → argon.@global[0].mode=dark）。
+             "uci -q set luci.main.mediaurlbase='/luci-static/argon'",
+             "uci -q set argon.@global[0].mode='dark'",
+             "uci -q commit luci",
+             "uci -q commit argon"]
     lines.append("exit 0")
     p = os.path.join(ud, "92-buildstation-defaults")
     open(p, "w", encoding="utf-8").write("\n".join(lines) + "\n")

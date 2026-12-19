@@ -5,6 +5,22 @@
 START=99
 STOP=10
 
+# 实际 SSID = 基名-网卡MAC后6位-频段（如 OpenWrt-330BC9-5G / OpenWrt-330BC9-2.4G）
+make_ssid() {
+	_b=$(printf '%s' "$1" | sed -e 's/-[0-9A-Fa-f]\{6\}$//' -e 's/-2\.4G$//' -e 's/-5G$//')
+	[ -n "$_b" ] || _b=OpenWrt
+	_s=2.4G; [ "$2" = "5g" ] && _s=5G
+	_m=$(cat /sys/class/ieee80211/phy0/macaddress 2>/dev/null | tr -d ':' | tr 'a-f' 'A-F' | cut -c7-12)
+	case "$_m" in
+		[0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F]) ;;
+		*) _m="" ;;
+	esac
+	_t="$_s"; [ -n "$_m" ] && _t="$_m-$_s"
+	_x=$((32 - ${#_t} - 1))
+	[ ${#_b} -gt $_x ] && _b=$(printf '%s' "$_b" | cut -b 1-$_x)
+	echo "$_b-$_t"
+}
+
 apply() {
 	uci -q delete wireless.radio1
 	uci -q set wireless.radio0=wifi-device
@@ -65,6 +81,8 @@ start() {
 	if iw phy phy0 info 2>/dev/null | grep -q '5180\.0 MHz'; then
 		BAND=5g; CHAN=36; HT=VHT80
 	fi
+
+	SSID=$(make_ssid "$SSID" "$BAND")
 
 	# 配置已是目标（92-wifi 写过）：先等空口自己起来，别急着动它
 	if [ "$(uci -q get wireless.default_radio0.ssid)" = "$SSID" ] && \

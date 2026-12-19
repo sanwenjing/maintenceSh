@@ -23,6 +23,20 @@ elif ! echo "$INFO" | grep -q '2412\.0 MHz'; then
 	exit 0
 fi
 
+# 实际 SSID = 基名-网卡MAC后6位-频段（如 OpenWrt-330BC9-5G / OpenWrt-330BC9-2.4G）
+BASE=$(printf '%s' "$SSID" | sed -e 's/-[0-9A-Fa-f]\{6\}$//' -e 's/-2\.4G$//' -e 's/-5G$//')
+[ -n "$BASE" ] || BASE=OpenWrt
+SUF=2.4G; [ "$BAND" = "5g" ] && SUF=5G
+M6=$(cat /sys/class/ieee80211/phy0/macaddress 2>/dev/null | tr -d ':' | tr 'a-f' 'A-F' | cut -c7-12)
+case "$M6" in
+	[0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F][0-9A-F]) ;;
+	*) M6="" ;;
+esac
+TAIL="$SUF"; [ -n "$M6" ] && TAIL="$M6-$SUF"
+MAX=$((32 - ${#TAIL} - 1))
+[ ${#BASE} -gt $MAX ] && BASE=$(printf '%s' "$BASE" | cut -b 1-$MAX)
+SSID="$BASE-$TAIL"
+
 [ -f /etc/config/wireless ] || touch /etc/config/wireless
 uci -q delete wireless.radio1
 uci -q set wireless.radio0=wifi-device

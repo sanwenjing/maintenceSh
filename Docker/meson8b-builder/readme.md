@@ -1,13 +1,13 @@
 # meson8b-builder（玩客云固件构建站，一个容器搞定）
 
-> 更新（2026-12-19）：当前镜像 `repo.local.com/meson8b-builder:0.13.8`，底座 `kwrt`。正文里部分内容是 0.4 时期的（本地 360 个 ipk 等已被内网镜像站取代），**最新经验见文末「0.13.x 经验补记」**。
+> 更新（2026-12-19）：当前镜像 `repo.local.com/meson8b-builder:0.13.9`，底座 `kwrt`。正文里部分内容是 0.4 时期的（本地 360 个 ipk 等已被内网镜像站取代），**最新经验见文末「0.13.x 经验补记」**。
 
 给「只想给玩客云刷个够用固件」这件事做的本地站点：浏览器勾选需要的功能，服务端用 OpenWrt
 ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.img.gz`，点一下下载，USB Burning Tool 直接导入烧进 eMMC。
 对标 openwrt.ai 的功能，但只服务一台设备（Thunder OneCloud / amlogic-meson8b），砍掉在线商店和
 上万种组合，保留真正的选择权（共享 / 打印 / 组网 / 无线网卡）。
 
-镜像 `repo.local.com/meson8b-builder:0.13.8`，容器 `meson8b-builder`，
+镜像 `repo.local.com/meson8b-builder:0.13.9`，容器 `meson8b-builder`，
 目录 `/root/git/maintenceSh/Docker/meson8b-builder/`，监听宿主 `8099`。
 
 0.4 相对 0.3 的三处实质改动（都是照着 openwrt.ai 的 kwrt 12.08 玩客云包对齐的）：
@@ -43,7 +43,7 @@ ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.i
 
 | 项 | 值 |
 |---|---|
-| 镜像 | `repo.local.com/meson8b-builder:0.13.8` |
+| 镜像 | `repo.local.com/meson8b-builder:0.13.9` |
 | 容器 | `meson8b-builder` |
 | 宿主端口 | `8099` → 容器 `8000` |
 | 网络 | bridge（`docker run`/compose 默认），无 privileged、无 docker.sock |
@@ -86,11 +86,11 @@ ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.i
 
 ```bash
 cd /root/git/maintenceSh/Docker/meson8b-builder
-docker build --network host -t repo.local.com/meson8b-builder:0.13.8 .
+docker build --network host -t repo.local.com/meson8b-builder:0.13.9 .
 ./run.sh                       # 本机 docker 是 29.x + compose v1，走 docker run（见第 8 节）
 # 等价于：docker run -d --name meson8b-builder --restart unless-stopped \
 #   -p 8099:8000 -v /srv/meson8b-builder:/data --memory 6g --cpus 8 \
-#   repo.local.com/meson8b-builder:0.13.8
+#   repo.local.com/meson8b-builder:0.13.9
 ```
 
 - 看日志：`docker logs -f meson8b-builder`
@@ -236,11 +236,13 @@ docker build --network host -t repo.local.com/meson8b-builder:0.13.8 .
 - 服务：`uci get zerotier.global.enabled` = 1；`ps w | grep -E zerotier\|dockerd\|tether-ensure`
 - tether：`uci show network.tether`、`ip link`（usb0）、`logread | grep tether`
 - U 盘挂载：先看内核有没有认到盘（`cat /proc/partitions`、`ls /sys/bus/usb/devices`、`dmesg`），再看 `cat /proc/mounts | grep /mnt/disk` 和 `uci show ksmbd`。实测 sda1(ext4) → /mnt/disk1 + ksmbd 自动多一条 disk1 共享；没认到盘多半是没插好 / 供电 / hub，不是 diskmgr 的问题。
+- SD 卡挂载：`cat /proc/mounts | grep /mnt/disk2`；`/proc/partitions` 应有 mmcblk0 + mmcblk0p1；不该再有 `/mnt/mmcblk1p1` 或 ksmbd 里的 mmcblk1p1 共享（那是 eMMC boot 分区）+ 插卡无 p1 时 diskmgr 会自动 `partx -u`（`logread -t diskmgr`）
 
 ### 版本足迹
 
 - 0.13.2 → 0.13.4：SSID 后缀（OpenWrt-<MAC6>-5G）、5G 探测稳定；root 密码仍被 99-default-settings 覆盖
 - 0.13.5 → 0.13.6：密码脚本改 `zz-buildstation-rootpw`；Argon Dark；ZeroTier 加 LuCI 页；搬入 tether-up / hotplug
 - 0.13.7：zerotier enabled=1；tether-ensure 看门狗上线（实测 tether 拿到 DHCP、dockerd / zerotier-one / tether-ensure 都在跑）
-- 0.13.8（当前）：底座移除 filebrowser
+- 0.13.8：底座移除 filebrowser
+- 0.13.9（当前）：diskmgr 接管 SD 卡（type=SD，缺分区节点时 partx -u，编号 disk2）；关 fstab anon_mount 与 ksmbd autoshare（不再挂出/共享 eMMC boot 分区 mmcblk1p1）；修 diskmap 重复行
 - 取舍没变：legacy 底座（/opt/feed 125M）保留，`STACK=legacy` 还能出包；内部 7G 数据分区仍未做

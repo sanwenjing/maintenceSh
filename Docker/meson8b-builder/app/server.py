@@ -303,6 +303,12 @@ def build_overlay_kwrt(job):
     os.makedirs(ud, exist_ok=True)
     pw = c.get("root_password") or ""
     ssid = c.get("wifi_ssid") or "OpenWrt"
+    # 版本标识：构建站版本 + commit 写进文件层；首启脚本 zz-buildstation-notice 把它拼到 os-release 的固件版本行
+    rel_ver = BUILD_ID or VERSION
+    if BUILD_COMMIT and BUILD_COMMIT != "unknown":
+        rel_ver = "%s (%s)" % (rel_ver, BUILD_COMMIT)
+    with open(os.path.join(root, "etc", "buildstation-release"), "w", encoding="utf-8") as fh:
+        fh.write("buildstation %s\n" % rel_ver)
     key = c.get("wifi_key") or ""
     lines = ["#!/bin/sh", "# 由玩客云构建站生成（kwrt 底座）：%s" % job["id"],
              "uci -q get network.lan >/dev/null && uci -q set network.lan.ipaddr='%s'" % c["lan_ip"],

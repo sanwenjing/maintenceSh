@@ -1,0 +1,14 @@
+buildstation 固件 — 来源与许可声明
+====================================
+
+本固件（amlogic/meson8b · Thunder OneCloud）基于 Kwrt 底座
+（https://openwrt.ai/ ，作者 Kiddin'，源码 https://github.com/kiddin9/Kwrt ）二次构建。
+构建站版本见 /etc/buildstation-release。
+
+底座的内核、驱动、软件包与构建脚本来自 Kwrt / OpenWrt / LEDE 及各自上游；
+本构建只额外加入文件层（无线首启配置、Argon 主题设置、ZeroTier / Tailscale 启用、
+USB RNDIS 自动上游、外接盘挂载与 ksmbd 共享、构建站版本标识等）。
+
+固件内各组件按各自许可证分发（主要为 GPL-2.0 等），不提供任何担保。
+OpenWrt 为 OpenWrt 项目的商标，Kwrt 为 Kiddin' 的工程名；
+本构建与原作者的发布无隶属或背书关系。

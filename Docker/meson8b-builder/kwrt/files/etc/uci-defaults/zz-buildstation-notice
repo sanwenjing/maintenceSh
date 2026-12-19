@@ -1,0 +1,16 @@
+#!/bin/sh
+# 首启（排到底座 99-default-settings 之后）：把构建站版本拼到「固件版本」那行，
+# 保留原作者署名：Kwrt 25.12-SNAPSHOT 12.10.2026 by Kiddin' · buildstation 0.13.12 (abc1234)
+# 版本号来自构建时 server.py 写进文件层的 /etc/buildstation-release。
+REL=$(cat /etc/buildstation-release 2>/dev/null | tr -d '\r\n')
+[ -n "$REL" ] || exit 0
+for f in /usr/lib/os-release /etc/openwrt_release; do
+	[ -f "$f" ] || continue
+	grep -q "buildstation" "$f" && continue
+	sed -i \
+		-e "s/^\(OPENWRT_RELEASE=\"\)\(.*\)\"/\1\2 · $REL\"/" \
+		-e "s/^\(PRETTY_NAME=\"\)\(.*\)\"/\1\2 · $REL\"/" \
+		-e "s/^\(DISTRIB_DESCRIPTION='\)\(.*\)'/\1\2 · $REL'/" \
+		"$f"
+done
+exit 0

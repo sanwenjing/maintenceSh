@@ -248,5 +248,6 @@ docker build --network host -t repo.local.com/meson8b-builder:0.13.9 .
 - 0.13.8：底座移除 filebrowser
 - 0.13.9：diskmgr 接管 SD 卡（type=SD，缺分区节点时 partx -u，编号 disk2）；关 fstab anon_mount 与 ksmbd autoshare（不再挂出/共享 eMMC boot 分区 mmcblk1p1）；修 diskmap 重复行（**此版起不来：首启 uci-defaults 里调 diskmgr rescan，已弃用**）
 - 0.13.10：storage 首启改 `zz-storage`（排到底座 `99-default-settings` 之后，anon_mount=0 才真生效）；`94-ksmbd` 去掉 diskmgr rescan（0.13.9 起不来的修复）
-- 0.13.11（当前）：diskmgr 用 `is_mounted()` 读 `/proc/mounts` 判断挂载点（本机 busybox **没有 mountpoint 命令**，0.13.9/0.13.10 共享同步全被跳过：SD 挂到 /mnt/disk2 但 ksmbd 没共享）；`94-ksmbd` 不再 `uci set ksmbd.globals=globals`（多余 globals 段会让 LuCI 网络共享页「常规设置/编辑模板」两套），只改 `@globals[0]`；`autoshare` 保持勾选=1（用户要求，anon_mount 已关，安全）
+- 0.13.11：diskmgr 用 `is_mounted()` 读 `/proc/mounts` 判断挂载点（本机 busybox **没有 mountpoint 命令**，0.13.9/0.13.10 共享同步全被跳过：SD 挂到 /mnt/disk2 但 ksmbd 没共享）；`94-ksmbd` 不再 `uci set ksmbd.globals=globals`（多余 globals 段会让 LuCI 网络共享页「常规设置/编辑模板」两套），只改 `@globals[0]`；`autoshare` 保持勾选=1（用户要求，anon_mount 已关，安全）
+- 0.13.12（当前）：来源署名/声明——系统页底部底座外链（固件下载与定制/赞助/源码与反馈/TG交流）隐藏，换成一行来源声明（文件层覆盖 `www/luci-static/resources/view/status/include/10_system.js`，底座升级时要重对照）；新增 `/etc/NOTICE` 完整声明；`server.py` 构建时把 `buildstation <TAG> (<commit>)` 写进文件层 `/etc/buildstation-release`，首启 `zz-buildstation-notice` 把它拼进 `/usr/lib/os-release` 的 `OPENWRT_RELEASE`/`PRETTY_NAME` 与 `/etc/openwrt_release` 的 `DISTRIB_DESCRIPTION`（保留 `by Kiddin'` 署名），系统页「固件版本」从此带构建站版本
 - 取舍没变：legacy 底座（/opt/feed 125M）保留，`STACK=legacy` 还能出包；内部 7G 数据分区仍未做

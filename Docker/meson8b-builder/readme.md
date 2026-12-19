@@ -1,11 +1,13 @@
 # meson8b-builder（玩客云固件构建站，一个容器搞定）
 
+> 更新（2026-12-19）：当前镜像 `repo.local.com/meson8b-builder:0.13.8`，底座 `kwrt`。正文里部分内容是 0.4 时期的（本地 360 个 ipk 等已被内网镜像站取代），**最新经验见文末「0.13.x 经验补记」**。
+
 给「只想给玩客云刷个够用固件」这件事做的本地站点：浏览器勾选需要的功能，服务端用 OpenWrt
 ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.img.gz`，点一下下载，USB Burning Tool 直接导入烧进 eMMC。
 对标 openwrt.ai 的功能，但只服务一台设备（Thunder OneCloud / amlogic-meson8b），砍掉在线商店和
 上万种组合，保留真正的选择权（共享 / 打印 / 组网 / 无线网卡）。
 
-镜像 `repo.local.com/meson8b-builder:0.4`，容器 `meson8b-builder`，
+镜像 `repo.local.com/meson8b-builder:0.13.8`，容器 `meson8b-builder`，
 目录 `/root/git/maintenceSh/Docker/meson8b-builder/`，监听宿主 `8099`。
 
 0.4 相对 0.3 的三处实质改动（都是照着 openwrt.ai 的 kwrt 12.08 玩客云包对齐的）：
@@ -41,7 +43,7 @@ ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.i
 
 | 项 | 值 |
 |---|---|
-| 镜像 | `repo.local.com/meson8b-builder:0.4` |
+| 镜像 | `repo.local.com/meson8b-builder:0.13.8` |
 | 容器 | `meson8b-builder` |
 | 宿主端口 | `8099` → 容器 `8000` |
 | 网络 | bridge（`docker run`/compose 默认），无 privileged、无 docker.sock |
@@ -84,11 +86,11 @@ ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.i
 
 ```bash
 cd /root/git/maintenceSh/Docker/meson8b-builder
-docker build --network host -t repo.local.com/meson8b-builder:0.4 .
+docker build --network host -t repo.local.com/meson8b-builder:0.13.8 .
 ./run.sh                       # 本机 docker 是 29.x + compose v1，走 docker run（见第 8 节）
 # 等价于：docker run -d --name meson8b-builder --restart unless-stopped \
 #   -p 8099:8000 -v /srv/meson8b-builder:/data --memory 6g --cpus 8 \
-#   repo.local.com/meson8b-builder:0.4
+#   repo.local.com/meson8b-builder:0.13.8
 ```
 
 - 看日志：`docker logs -f meson8b-builder`
@@ -196,3 +198,49 @@ docker build --network host -t repo.local.com/meson8b-builder:0.4 .
 2. `target/linux/amlogic/meson8b/config-6.18` 里已加 `# CONFIG_DEBUG_INFO_BTF is not set`，
    下次重编内核不会再产生 BTF（注意：重编内核会改 ABI，`ib/packages` 与 `feed/` 需整批重编）。
 3. 临时救砖：把剥好的 `.ko` 覆盖到设备 `/lib/modules/<ver>/`，`kmodloader` 或重启。
+
+
+---
+
+## 0.13.x 经验补记（2026-12-19，kwrt 底座）
+
+### 出包 / 上线
+
+- 版本号 = 镜像 tag：`TAG=0.13.x bash build.sh`（先检查 feed 的 180 个 kmod 是否已剥 BTF）→ `IMAGE=repo.local.com/meson8b-builder:0.13.x STACK=kwrt bash run.sh` → `curl -s 127.0.0.1:8099/healthz` 看 `version` / `build_commit`（commit 短 hash 会被烧进镜像）。
+- 包源固定写域名：`http://repo.local.com:8080/kwrt/...`（**不用 IP**）；缺包判定 = 底座索引 ∪ `repositories.conf` 每条 src。
+- 容器重建后要重新投构建任务：`docker cp /tmp/submit_new.py meson8b-builder:/tmp/ && docker exec meson8b-builder python3 /tmp/submit_new.py`（`authn.create_key` 现生成 key → `POST /v1/builds`），再轮询 `GET /v1/builds/<id>`；产物在 `/srv/meson8b-builder/out/<job>/`（`*_burn.img.gz` + `.manifest`）。
+- 文件层有两个副本：git 仓库 `kwrt/files` 和宿主 `/srv/meson8b-builder/kwrt-files`，**运行时读宿主那份**；两处同改、md5 一致、权限 755。
+- 0.13.8 起底座移除 filebrowser（`luci-app-filebrowser` + `filebrowser`）：从 `base_packages` 删掉并进 `exclude_packages`（防依赖带回）；包体 143.8MB → 128.7MB。
+
+### kwrt 底座首启脚本（/etc/uci-defaults，按文件名序执行）
+
+| 事 | 底座默认 / 坑 | 我们的做法 |
+|---|---|---|
+| root 密码 | `99-default-settings` 首启会执行 `(echo root; echo root) \| passwd root` 把 root 密码重置成 root；而且 busybox 没编 passwd applet，passwd 静默失败 | 密码单独放 `zz-buildstation-rootpw`（排在 99 之后），直接 sed 改 `/etc/shadow` 的 SHA-256（`$5$`）哈希 |
+| Argon 暗色 | 默认 `mediaurlbase=/luci-static/bootstrap` | 首启 set `luci.main.mediaurlbase=/luci-static/argon`、`argon.@global[0].mode=dark` |
+| ZeroTier | `/etc/config/zerotier` 默认 `enabled 0`，守护进程不跑 | 包加 `luci-app-zerotier`；首启 `zerotier.global.enabled=1` |
+| USB 网卡自动上游 | kwrt 没有 tether 逻辑 | `tether-up` + `/etc/hotplug.d/net/40-usb-tether` + `/etc/init.d/tether-ensure`（20 秒看门狗）；`network.tether` = dhcp / metric 20 / usb0 + firewall wan 区 |
+| SSID | 缺 MAC 后缀 / 频段后缀 | `92-wifi` 按 MAC 后 6 位 + `wifi-auto` 探测 5G 能力，生成 `OpenWrt-<MAC6>-5G`；不写死 path |
+
+### 烧录规范（USB Burning Tool v2.1.6.8）
+
+- 「烧录成功后重启设备」永远不勾。
+- 顺序：点开始（日志 `Enable burning 1`）→ 等 `burn_complete 3` → **立刻点「停止」**（日志 `User click stop button` / `Enable burning 0`，按钮从「停止」回「开始」）→ 才能模拟拔插 / 断电重启。`burn_complete` 后工具还是 armed 状态，不点停止就重启，设备又进烧录模式会被再烧一遍。
+- 日志：`C:\Users\Administrator\AppData\Local\Amlogic2\USB_Burning_Tool\log\YYYY.MM\YYYY.MM.DD\YYYY.MM.DD-HH.txt`；开始/停止是同一个控件（id 1002，文字在「开始 / 停止」间切换）。
+- 自动化教训：别用「日志文件 mtime 新」判定 burn_complete（文件一直在写，会命中上一轮的旧行）；也别按控件 ID 盲点（按钮已是「开始」时再点就又 armed，实测踩过）。正确做法：先读按钮文字 → 只认 armed 之后新增的日志片段 → 点停止后确认 `Enable burning 0` 且按钮回「开始」→ 才动 USB。
+
+### 上机验证清单（ssh root@<ip>，密码 admin；重烧后先删 known_hosts）
+
+- 无线：`uci show wireless`（ssid / psk2 / key / band / channel / htmode）
+- 主题：`uci get luci.main.mediaurlbase` = /luci-static/argon；`uci get argon.@global[0].mode` = dark
+- 服务：`uci get zerotier.global.enabled` = 1；`ps w | grep -E zerotier\|dockerd\|tether-ensure`
+- tether：`uci show network.tether`、`ip link`（usb0）、`logread | grep tether`
+- U 盘挂载：先看内核有没有认到盘（`cat /proc/partitions`、`ls /sys/bus/usb/devices`、`dmesg`），再看 `cat /proc/mounts | grep /mnt/disk` 和 `uci show ksmbd`。实测 sda1(ext4) → /mnt/disk1 + ksmbd 自动多一条 disk1 共享；没认到盘多半是没插好 / 供电 / hub，不是 diskmgr 的问题。
+
+### 版本足迹
+
+- 0.13.2 → 0.13.4：SSID 后缀（OpenWrt-<MAC6>-5G）、5G 探测稳定；root 密码仍被 99-default-settings 覆盖
+- 0.13.5 → 0.13.6：密码脚本改 `zz-buildstation-rootpw`；Argon Dark；ZeroTier 加 LuCI 页；搬入 tether-up / hotplug
+- 0.13.7：zerotier enabled=1；tether-ensure 看门狗上线（实测 tether 拿到 DHCP、dockerd / zerotier-one / tether-ensure 都在跑）
+- 0.13.8（当前）：底座移除 filebrowser
+- 取舍没变：legacy 底座（/opt/feed 125M）保留，`STACK=legacy` 还能出包；内部 7G 数据分区仍未做

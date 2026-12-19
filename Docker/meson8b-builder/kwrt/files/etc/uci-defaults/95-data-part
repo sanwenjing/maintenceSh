@@ -1,8 +1,9 @@
 #!/bin/sh
 # 首启：内部分区（镜像若带 data 卷）挂到 /mnt/data 并共享为 data。
 # 现在镜像只有 boot + rootfs，这个脚本是预留钩子；分区存在才会动作。
+# 玩客云：eMMC 是 mmcblk1（p1=boot、p2=rootfs），mmcblk0 是 SD 卡，别挂错
 DEV=""
-for d in /dev/mmcblk0p3 /dev/mmcblk0p4 /dev/mmcblk1p3; do
+for d in /dev/mmcblk1p3; do
 	[ -b "$d" ] && DEV="$d"
 done
 [ -n "$DEV" ] || exit 0

@@ -1,42 +1,73 @@
 #!/bin/sh
-# diskmgr —— 外接盘挂载与共享编排
+# diskmgr —— 外接盘（USB 盘 + SD 卡）挂载与共享编排
 # 规则：
-#   1. 只认 USB 存储（/dev/sd* 的分区），绝不碰 eMMC 上的 boot/rootfs
+#   1. 只认外接存储：USB 盘（/dev/sd* 分区）和 SD 卡（/sys/block/mmcblkX/device/type=SD 的分区）；
+#      绝不碰 eMMC（type=MMC，如 mmcblk1p1/mmcblk1p2）和 boot0/boot1
 #   2. 同一块盘按序列号记住编号，首次出现顺序分配 disk1、disk2…（重插不变号）
-#   3. 挂载点固定 /mnt/diskN，并同步成 ksmbd 的共享 diskN（默认匿名可读）
+#   3. 挂载点固定 /mnt/diskN，并同步成 ksmbd 的共享 diskN（默认匿名只读）
+#   4. SD 卡插入时内核有时不建分区节点（没有 mmcblkXpN），这里补一次 partx -u
 MAP=/etc/diskmap.conf
 GUEST_RO=${GUEST_RO:-1}          # 1=匿名只读（默认），0=匿名可写
 
 log() { logger -t diskmgr "$*"; }
 [ -f "$MAP" ] || : > "$MAP"
 
-parent_of() { echo "/dev/$(basename "$1" | sed 's/[0-9]*$//')"; }
+disk_of() {   # 分区名 -> 整盘名
+	local b=${1##*/}
+	case "$b" in
+		mmcblk*p[0-9]*) echo "${b%p*}" ;;
+		sd*[0-9]) echo "${b%%[0-9]*}" ;;
+		*) echo "$b" ;;
+	esac
+}
 
 serial_of() {
-	local p
-	p=$(basename "$(parent_of "$1")")
-	cat "/sys/block/$p/serial" 2>/dev/null | tr -d ' \t\n'
+	local p s
+	p=$(disk_of "$1")
+	s=$(cat "/sys/block/$p/serial" 2>/dev/null | tr -d ' \t\n')
+	[ -n "$s" ] || s=$(cat "/sys/block/$p/device/serial" 2>/dev/null | tr -d ' \t\n')
+	[ -n "$s" ] || s="dev-$p"
+	echo "$s"
 }
 
 fs_of() {
 	block info "$1" 2>/dev/null | tr ' ' '\n' | sed -n 's/^TYPE=//p' | head -1 | tr -d '"'
 }
 
-usb_parts() {
+is_sd_disk() {   # 整盘名是 SD 卡才返回 0
+	[ "$(cat "/sys/block/$1/device/type" 2>/dev/null)" = "SD" ]
+}
+
+cand_parts() {
+	local d
 	for d in /dev/sd*; do
 		[ -b "$d" ] || continue
 		case "${d##*/}" in
 			sd?[0-9]|sd??[0-9]) echo "$d" ;;
 		esac
 	done
+	for d in /dev/mmcblk*; do
+		[ -b "$d" ] || continue
+		case "${d##*/}" in
+			mmcblk*p[0-9]*) ;;
+			*) continue ;;
+		esac
+		is_sd_disk "$(disk_of "$d")" && echo "$d"
+	done
+}
+
+clean_map() {   # 丢掉旧版 fallback 带冒号的坏行（dev:sda1:1）和重复项
+	local tmp="$MAP.tmp.$$"
+	awk -F: 'NF==2 && $1!="" && $2 ~ /^[0-9]+$/ && !seen[$1]++ && !used[$2]++ {print}' "$MAP" > "$tmp" 2>/dev/null \
+		&& mv "$tmp" "$MAP" || rm -f "$tmp"
 }
 
 used_index() {
-	awk -F: -v i="$1" '$2==i {f=1} END {exit f ? 0 : 1}' "$MAP"
+	awk -F: -v i="$1" 'NF==2 && $2==i {f=1} END {exit f ? 0 : 1}' "$MAP"
 }
 
 want_mount_here() {   # 打印该盘已经记录的编号
-	awk -F: -v s="$1" '$1==s {print $2; exit}' "$MAP"
+	awk -F: -v s="$1" 'NF==2 && $1==s {print $2; exit}' "$MAP"
 }
 
 assign_index() {
@@ -46,10 +77,27 @@ assign_index() {
 	echo "$idx"
 }
 
+ensure_sd_parts() {   # SD 卡插着但内核没扫出分区节点时，partx -u 重读分区表（只读操作）
+	local sd name i
+	for sd in /sys/block/mmcblk[0-9]; do
+		[ -d "$sd" ] || continue
+		name=${sd##*/}
+		is_sd_disk "$name" || continue
+		ls "$sd/${name}p"* >/dev/null 2>&1 && continue
+		log "$name 没有分区节点，partx -u 重读分区表"
+		partx -u "/dev/$name" 2>/dev/null || true
+		i=0
+		while [ "$i" -lt 5 ]; do
+			ls "$sd/${name}p"* >/dev/null 2>&1 && break
+			sleep 1
+			i=$((i + 1))
+		done
+	done
+}
+
 mount_one() {
 	local dev="$1" ser idx mp now fstype
 	ser=$(serial_of "$dev")
-	[ -n "$ser" ] || ser="dev:$(basename "$dev")"
 
 	idx=$(want_mount_here "$ser")
 	[ -n "$idx" ] || idx=$(assign_index "$ser")
@@ -83,12 +131,23 @@ prune_gone() {
 	done
 }
 
+share_sections() {
+	uci show ksmbd 2>/dev/null | awk -F'[.=]' '$1=="ksmbd" && $3=="share" {print $2}' | sort -u
+}
+
 sync_shares() {
-	local s n mp ro
-	for s in $(uci show ksmbd 2>/dev/null | awk -F'[.=]' '$1=="ksmbd" && $3=="share" {print $2}'); do
-		case "$s" in
-			disk[0-9]*) uci -q delete "ksmbd.$s" ;;
+	local s name path auto n mp ro
+	for s in $(share_sections); do
+		name=$(uci -q get "ksmbd.$s.name" 2>/dev/null)
+		path=$(uci -q get "ksmbd.$s.path" 2>/dev/null)
+		auto=$(uci -q get "ksmbd.$s.auto_path" 2>/dev/null)
+		case "$name" in
+			disk[0-9]*) uci -q delete "ksmbd.$s"; continue ;;
 		esac
+		case "$path" in
+			/mnt/disk*|/mnt/mmcblk*|/mnt/sd*) uci -q delete "ksmbd.$s"; continue ;;
+		esac
+		[ -n "$auto" ] && uci -q delete "ksmbd.$s"
 	done
 	ro='no'
 	[ "$GUEST_RO" = "1" ] && ro='yes'
@@ -113,8 +172,10 @@ sync_shares() {
 }
 
 rescan() {
+	clean_map
+	ensure_sd_parts
 	prune_gone
-	for d in $(usb_parts); do
+	for d in $(cand_parts); do
 		mount_one "$d" || true
 	done
 	sync_shares

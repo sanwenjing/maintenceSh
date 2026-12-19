@@ -6,6 +6,9 @@ uci -q set ksmbd.globals.workgroup='WORKGROUP'
 uci -q set ksmbd.globals.description='OpenWrt'
 uci -q set ksmbd.globals.interface='lan'
 uci -q set ksmbd.globals.allow_guest_ipc='1'
+# 关掉 ksmbd 自带的自动共享：它会把 /mnt 下所有 rw 挂载都导出（连 eMMC boot 分区都不放过）
+uci -q set ksmbd.globals.autoshare='0'
+uci -q set ksmbd.@globals[0].autoshare='0'
 uci -q commit ksmbd
 mkdir -p /mnt
 [ -x /etc/init.d/ksmbd ] && /etc/init.d/ksmbd enable >/dev/null 2>&1

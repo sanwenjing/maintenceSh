@@ -1,0 +1,16 @@
+#!/bin/sh
+# 首启：关掉 OpenWrt block 的匿名自动挂载（anon_mount）。
+# 开着时所有没在 fstab 里启用的分区都会被挂到 /mnt/<dev>，连 eMMC 的 boot 分区
+# mmcblk1p1（256M vfat，里面是 boot.scr/dtb/uImage）都挂出来了，ksmbd 再一自动共享
+# 就成了匿名可写——写坏内核文件直接起不来。外接盘统一由 diskmgr 挂到 /mnt/diskN。
+if ! uci -q get fstab.@global[0] >/dev/null 2>&1; then
+	uci -q set fstab.global=global
+fi
+uci -q set fstab.@global[0].anon_mount='0'
+uci -q commit fstab
+# 如果本次启动已经按旧规则挂出来了，顺手卸掉
+for m in /mnt/mmcblk*; do
+	[ -d "$m" ] || continue
+	mountpoint -q "$m" && umount "$m" 2>/dev/null
+done
+exit 0

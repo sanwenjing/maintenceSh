@@ -37,7 +37,7 @@ return [
         'method' => 'GET', 'path' => '/api/v1/extensions', 'scope' => 'read', 'handler' => 'ext_index',
         'meta' => [
             'summary' => '分机列表',
-            'desc'    => '号、名称、启用状态、是否在线注册、最近注册 IP 与时间。不含密码。',
+            'desc'    => '号、名称、启用状态、语音信箱开关、是否在线注册、最近注册 IP 与时间。不含密码。voicemail 与详情同源（v_voicemails.voicemail_enabled），无记录按 false。',
             'params'  => [
                 ['name' => 'kw', 'in' => 'query', 'type' => 'string', 'required' => false, 'desc' => '按号码或名称模糊查'],
             ],

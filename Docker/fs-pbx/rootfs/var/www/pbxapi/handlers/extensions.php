@@ -159,6 +159,13 @@ function ext_index(array $args): void
     $st->execute($ps);
     $rows = $st->fetchAll();
 
+    // 语音信箱开关在 v_voicemails，和 ext_show() 同一口径：没行或没开就是 false。
+    // 本域一次查完（不是循环里逐条查）；以前这里写死 true，列表值不是真实开关。
+    $vst = db()->prepare("SELECT cast(voicemail_id as varchar) FROM v_voicemails
+                          WHERE domain_uuid = ? AND voicemail_enabled = 'true'");
+    $vst->execute([domain_uuid()]);
+    $vmOn = array_fill_keys($vst->fetchAll(PDO::FETCH_COLUMN), true);
+
     $reg   = reg_map();
     $items = [];
     foreach ($rows as $r) {
@@ -171,7 +178,7 @@ function ext_index(array $args): void
             'call_timeout' => (int) $r['call_timeout'],
             // 一号一终端：镜像默认 1。0/空 = 跟随 profile 默认（也是 1）。
             'max_registrations' => ext_maxreg($r['max_registrations']),
-            'voicemail'  => true, // 详情里再分；列表不逐条查留言箱，省一次联表
+            'voicemail'  => isset($vmOn[$num]),
             'registered' => $regd !== null,
             'reg_ip'     => $regd['ip'] ?? '',
             'reg_at'     => $regd['expires'] ?? 0,

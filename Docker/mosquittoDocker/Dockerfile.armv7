@@ -1,0 +1,99 @@
+# ============================================================================
+# mosquitto 2.0.22 + Web 管理面板 —— armv7（32 位 ARM）变体
+#
+# 运行内容和 Dockerfile（amd64）完全一致：同一套配置、面板代码、entrypoint、
+# healthcheck、端口。唯一区别是构建方式：
+#   构建机 31.150 没有 qemu、binfmt 没注册 arm，任何 RUN 里执行 arm 二进制都会
+#   直接 exec format error。所以拆成三段：
+#   - armbase（arm 平台）：只当文件模板，一条命令都不跑。
+#   - builder（强制 linux/amd64）：把 armv7 底座搬进 /out，用 amd64 的 apk 以
+#     --arch armv7 装 arm 包（apk 只是下载+解压 tar，不执行 arm 代码）。
+#     --no-scripts 跳过的用户/目录在这里用文件操作补齐，与 amd64 镜像逐项对齐。
+#   - 最终阶段（alpine:v3.23-armv7）：一条 RUN 都没有，只有 COPY。
+# 构建命令见 readme「armv7 变体」一节。
+# ============================================================================
+
+FROM --platform=linux/arm/v7 repo.local.com/alpine:v3.23-armv7 AS armbase
+
+FROM --platform=linux/amd64 repo.local.com/alpine:v3.23 AS builder
+
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+
+# armv7 底座（minirootfs：busybox、/etc/passwd、keyring）当起点
+COPY --from=armbase / /out/
+
+# 1) 交叉装 armv7 包。apk 只是下载+解压，不执行 arm 指令。
+#    keyring 以臂底座自带的两把（524d27bb、616adfeb）为准，缺的从 amd64 侧补齐
+#    （ntpsrv 踩过缺 616adfeb 一路 UNTRUSTED 的坑，留个兜底）。
+RUN set -e; \
+    sed -i "s|https://dl-cdn.alpinelinux.org|http://repo.local.com:8080|g" /out/etc/apk/repositories; \
+    for k in /etc/apk/keys/*.pub; do b=$(basename "$k"); [ -e "/out/etc/apk/keys/$b" ] || cp "$k" "/out/etc/apk/keys/$b"; done; \
+    apk --root /out --arch armv7 --no-scripts --no-cache -U add \
+        mosquitto mosquitto-clients \
+        nginx \
+        php83 php83-fpm php83-session php83-sqlite3 php83-pdo_sqlite \
+        php83-openssl php83-mbstring php83-ctype \
+        tzdata; \
+    rm -rf /out/var/cache/apk/* /out/tmp/*
+
+COPY mosquitto.conf        /out/etc/mosquitto/mosquitto.conf
+COPY php-fpm-www.conf      /out/etc/php83/php-fpm.d/www.conf
+COPY php-panel.ini         /out/etc/php83/conf.d/99-panel.ini
+COPY nginx-panel.conf      /out/etc/nginx/http.d/default.conf
+COPY panel/                /out/var/www/panel/
+COPY entrypoint.sh         /out/usr/local/bin/entrypoint.sh
+COPY healthcheck.sh        /out/usr/local/bin/healthcheck.sh
+
+# 2) 复刻 Dockerfile 第 45–52 行（都以 /out 为根）。
+#    --no-scripts 跳过了 mosquitto / nginx 的 pre-install，用户按 amd64 镜像实测值补：
+#      passwd  mosquitto 100:101 home /var/empty   nginx 101:102 home /var/lib/nginx
+#      group   www-data(82) 成员 nginx   mosquitto(101) 成员 mosquitto,nginx   nginx(102) 成员 nginx
+#    属主一律写数字——builder 的根文件系统是 amd64 的，按名字解析会落到别的 uid。
+#    shadow 第 3 列是「密码最后修改日」（距 1970 的天数），用构建当天。
+RUN set -e; \
+    days=$(( $(date +%s) / 86400 )); \
+    grep -q '^mosquitto:' /out/etc/passwd || echo 'mosquitto:x:100:101:mosquitto:/var/empty:/sbin/nologin' >> /out/etc/passwd; \
+    grep -q '^nginx:'     /out/etc/passwd || echo 'nginx:x:101:102:nginx:/var/lib/nginx:/sbin/nologin' >> /out/etc/passwd; \
+    grep -q '^mosquitto:' /out/etc/shadow || echo "mosquitto:!:${days}:0:99999:7:::" >> /out/etc/shadow; \
+    grep -q '^nginx:'     /out/etc/shadow || echo "nginx:!:${days}:0:99999:7:::" >> /out/etc/shadow; \
+    sed -i 's/^www-data:x:82:.*/www-data:x:82:nginx/' /out/etc/group; \
+    grep -q '^www-data:x:82:nginx$' /out/etc/group || echo 'www-data:x:82:nginx' >> /out/etc/group; \
+    grep -q '^mosquitto:' /out/etc/group || echo 'mosquitto:x:101:mosquitto,nginx' >> /out/etc/group; \
+    grep -q '^nginx:'     /out/etc/group || echo 'nginx:x:102:nginx' >> /out/etc/group; \
+    chmod +x /out/usr/local/bin/entrypoint.sh /out/usr/local/bin/healthcheck.sh; \
+    mkdir -p /out/mosquitto/data /out/mosquitto/log /out/run/nginx /out/var/log/nginx /out/var/lib/mosquitto-panel; \
+    chown -R 100:101 /out/mosquitto; \
+    chown -R 101:102 /out/var/www/panel /out/var/log/nginx /out/var/lib/mosquitto-panel /out/run/nginx; \
+    chown 101:102 /out/var/lib/nginx /out/var/lib/nginx/tmp; \
+    chmod -R a+rX /out/var/www/panel; \
+    printf '{"build":"%s","commit":"%s","built_at":"%s","runtime":"alpine3.23 / mosquitto 2.0.22 / php83","arch":"armv7"}\n' \
+        "$BUILD_ID" "$BUILD_COMMIT" "$BUILD_TIME" > /out/etc/mosquitto-panel-build.json
+
+
+FROM repo.local.com/alpine:v3.23-armv7
+
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+
+LABEL org.opencontainers.image.title="mosquitto-panel" \
+      org.opencontainers.image.description="mosquitto broker with web admin panel (dynamic-security), armv7 variant" \
+      org.opencontainers.image.version="${BUILD_ID}" \
+      org.opencontainers.image.revision="${BUILD_COMMIT}" \
+      org.opencontainers.image.created="${BUILD_TIME}" \
+      mosquitto-panel.arch="armv7"
+
+ENV TZ=Asia/Shanghai \
+    PANEL_USER=admin
+
+# ---- 以下只有 COPY，没有 RUN（构建机执行不了 arm 指令）----
+COPY --from=builder /out/ /
+
+EXPOSE 1883 9001 8080
+
+HEALTHCHECK --interval=30s --timeout=8s --start-period=20s --retries=3 \
+  CMD ["/usr/local/bin/healthcheck.sh"]
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

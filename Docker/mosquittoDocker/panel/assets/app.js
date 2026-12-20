@@ -125,7 +125,7 @@ function switchTab(name) {
   if (name === 'overview') { loadOverview(); overviewTimer = setInterval(loadOverview, 5000); }
   if (name === 'clients') loadClients();
   if (name === 'roles') loadRoles();
-  if (name === 'logs') { loadLogs(); if ($('#log-auto').checked) logTimer = setInterval(loadLogs, 5000); }
+  if (name === 'logs') { loadLogs(); loadLogSettings(); if ($('#log-auto').checked) logTimer = setInterval(loadLogs, 5000); }
 }
 
 $$('.tabs button').forEach(b => b.addEventListener('click', () => switchTab(b.dataset.tab)));
@@ -424,6 +424,29 @@ async function loadLogs() {
 }
 
 $('#log-refresh').addEventListener('click', loadLogs);
+
+/* 日志写盘总开关（默认关；状态存服务端，换浏览器/刷新都一致） */
+async function loadLogSettings() {
+  try {
+    const j = await api('settings');
+    $('#log-to-disk').checked = !!j.log_to_disk;
+  } catch (e) { toast(e.message, true); }
+}
+
+$('#log-to-disk').addEventListener('change', async (e) => {
+  const on = e.target.checked;
+  e.target.disabled = true;
+  try {
+    const j = await api('settings.log_to_disk', { enabled: on });
+    e.target.checked = !!j.log_to_disk;
+    toast(on ? '已开启日志写盘（约 2 秒内开始写入 /mosquitto/log/mosquitto.log）' : '已关闭日志写盘');
+  } catch (err) {
+    toast(err.message, true);
+    loadLogSettings();
+  } finally {
+    e.target.disabled = false;
+  }
+});
 $('#log-filter').addEventListener('keydown', e => { if (e.key === 'Enter') loadLogs(); });
 $('#log-auto').addEventListener('change', () => {
   if (logTimer) { clearInterval(logTimer); logTimer = null; }

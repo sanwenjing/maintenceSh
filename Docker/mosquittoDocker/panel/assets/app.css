@@ -153,6 +153,14 @@ label { font-size: 12px; color: var(--muted); }
 }
 .console.log { height: 62vh; }
 
+/* 日志页：日志写盘开关 */
+.log-switch {
+  display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+  padding: 10px 14px; margin-bottom: 0;
+}
+.log-switch label { display: flex; align-items: center; gap: 6px; color: var(--text); font-size: 13px; cursor: pointer; }
+.log-switch input { accent-color: var(--accent); }
+
 /* toast */
 .toast {
   position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%);

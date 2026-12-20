@@ -143,6 +143,13 @@ declare(strict_types=1);
           <button id="log-refresh" class="primary">刷新</button>
         </div>
       </div>
+      <div class="box log-switch">
+        <label class="check">
+          <input type="checkbox" id="log-to-disk">
+          <span>日志写盘</span>
+        </label>
+        <span class="muted small" id="log-to-disk-hint">默认关：日志只留内存（最近 2MB，重启清空），不磨闪存。开：把日志增量写入 /mosquitto/log/mosquitto.log（20MB 封顶，满了截断旧的），排查完记得关。</span>
+      </div>
       <pre id="log-out" class="console log">（空）</pre>
     </section>
   </main>

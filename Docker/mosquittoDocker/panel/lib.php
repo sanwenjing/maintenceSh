@@ -10,11 +10,29 @@ declare(strict_types=1);
 const MQTT_HOST   = '127.0.0.1';
 const MQTT_PORT   = 1883;
 const SECRET_FILE = '/mosquitto/data/admin.secret';
-const LOG_FILE    = '/mosquitto/log/mosquitto.log';
+// 0.2：broker 日志只写内存文件（tmpfs），面板「日志」页读它；开关打开时 entrypoint 的
+// logsync 循环才把它增量镜像到 /mosquitto/log/mosquitto.log
+const LOG_FILE    = '/dev/shm/mosquitto.log';
+const LOGSWITCH_FILE = '/var/lib/mosquitto-panel/logging.enabled';
 const STATE_DIR   = '/var/lib/mosquitto-panel';
 const AUDIT_DB    = STATE_DIR . '/audit.sqlite3';
-const SYS_CACHE   = STATE_DIR . '/sys.json';
+// $SYS 缓存也放内存（默认 5 秒一写，没必要磨闪存）
+const SYS_CACHE   = '/dev/shm/mosquitto-panel-sys.json';
 const SYS_TTL     = 3;
+
+/** 日志写盘总开关（默认关）。状态文件由 entrypoint 的 logsync 循环读取 */
+function log_to_disk_enabled(): bool
+{
+    return is_file(LOGSWITCH_FILE) && trim((string)@file_get_contents(LOGSWITCH_FILE)) === '1';
+}
+
+function set_log_to_disk(bool $on): bool
+{
+    if (!is_dir(STATE_DIR)) {
+        @mkdir(STATE_DIR, 0750, true);
+    }
+    return @file_put_contents(LOGSWITCH_FILE, $on ? "1\n" : "0\n") !== false;
+}
 
 function panel_user(): string
 {
@@ -81,10 +99,13 @@ function run_cmd(string $bin, array $args, int $timeout = 10): array
     return [$code, trim($out)];
 }
 
-/** mosquitto_ctrl dynsec 封装，自动过滤"未加密"警告 */
-function ctrl(string $sub, array $args = [], int $timeout = 10): array
+/**
+ * mosquitto_ctrl dynsec 封装，自动过滤"未加密"警告。
+ * $pass 只在 admin 改密码的回滚路径里显式传（那时 admin_pass() 已不是 broker 认的密码）。
+ */
+function ctrl(string $sub, array $args = [], int $timeout = 10, ?string $pass = null): array
 {
-    $base = ['-h', MQTT_HOST, '-p', (string)MQTT_PORT, '-u', panel_user(), '-P', admin_pass(), 'dynsec', $sub];
+    $base = ['-h', MQTT_HOST, '-p', (string)MQTT_PORT, '-u', panel_user(), '-P', $pass ?? admin_pass(), 'dynsec', $sub];
     [$code, $out] = run_cmd('/usr/bin/mosquitto_ctrl', array_merge($base, $args), $timeout);
 
     $lines = [];

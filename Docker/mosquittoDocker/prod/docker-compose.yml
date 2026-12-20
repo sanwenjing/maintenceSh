@@ -7,9 +7,15 @@ version: '3.2'
 #   18083 管理面板（容器内 8080，沿用原 EMQ Dashboard 的端口）
 services:
   mosquitto:
-    image: repo.local.com/mosquitto:0.1
+    image: repo.local.com/mosquitto:0.2
     container_name: mosquitto
     restart: unless-stopped
+    # 0.2：容器 stdout 封顶 1MB，不占宿主机盘
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "1"
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       PANEL_USER: ${PANEL_USER:-admin}

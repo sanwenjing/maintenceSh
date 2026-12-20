@@ -1,8 +1,16 @@
 services:
   mosquittoDocker:
-    image: repo.local.com/mosquitto:0.1
+    image: repo.local.com/mosquitto:0.2
     container_name: mosquitto
     restart: unless-stopped
+
+    # 0.2：stdout 基本没内容（mosquitto 日志走 /dev/shm、nginx access_log off），
+    # 这里再把 docker 侧的日志文件封顶，双保险
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "1"
 
     ports:
       - "${MQTT_PORT:-1883}:1883"

@@ -190,6 +190,31 @@ try {
             $b = body();
             $u = need($b, 'username');
             $p = need($b, 'password');
+            if ($u === panel_user()) {
+                // 0.2 永久修的坑：dynsec 里的密码和 admin.secret（面板登录 + 健康检查用）必须同步。
+                // 而且改「自己」的密码时，dynsec 会把同用户名的连接全踢掉（含 mosquitto_ctrl 自己），
+                // CLI 收不到回执，要等 ~10s 才以 0 退出 —— 0.1 用 10s 超时把它判成失败（exit 124），
+                // 其实 dynsec 早已改完，secret 没跟着改 → 面板锁死。所以这里：
+                //   1) 超时放宽到 20s，不看退出码；
+                //   2) 用新密码真认证一次（getClient）来证明改成功了；
+                //   3) 再写 admin.secret；写失败就用新密码把 dynsec 改回旧值。
+                $old = admin_pass();
+                [$code, $out] = ctrl('setClientPassword', [$u, $p], 20);
+                [$vcode] = ctrl('getClient', [$u], 10, $p);
+                if ($vcode !== 0) {
+                    fail('修改管理员密码没有生效（新密码认证不通过）：' . $out, 500);
+                }
+                $w = @file_put_contents(SECRET_FILE, $p);
+                if ($w === false || trim((string)@file_get_contents(SECRET_FILE)) !== $p) {
+                    ctrl('setClientPassword', [$u, $old], 20, $p);
+                    [$vc2] = ctrl('getClient', [$u], 10, $old);
+                    fail($vc2 === 0
+                        ? '写入 admin.secret 失败，已回滚为原密码（新密码未生效）'
+                        : '写入 admin.secret 失败且回滚未确认，请进容器检查 admin.secret 与 dynsec', 500);
+                }
+                audit('client.password', $u . ' (同步 admin.secret)');
+                ok(['message' => "已修改面板管理员密码并同步写入 admin.secret（改自己的密码时 broker 会踢掉管理连接，耗时约 10 秒属正常）"]);
+            }
             $out = ctrl_ok('setClientPassword', [$u, $p]);
             audit('client.password', $u);
             ok(['message' => $out]);
@@ -202,6 +227,9 @@ try {
             check_csrf();
             $b = body();
             $u = need($b, 'username');
+            if ($u === panel_user() && $action !== 'client.enable') {
+                fail('面板管理员账号 ' . $u . ' 不能' . ($action === 'client.delete' ? '删除' : '禁用') . '，否则面板会锁死');
+            }
             $map = [
                 'client.enable'  => 'enableClient',
                 'client.disable' => 'disableClient',
@@ -219,6 +247,9 @@ try {
             $b = body();
             $u = need($b, 'username');
             $r = need($b, 'rolename');
+            if ($action === 'client.removerole' && $u === panel_user() && $r === panel_user()) {
+                fail('不能移除面板管理员账号 ' . $u . ' 的 ' . $r . ' 角色，否则面板会锁死');
+            }
             $sub = $action === 'client.addrole' ? 'addClientRole' : 'removeClientRole';
             $out = ctrl_ok($sub, [$u, $r]);
             audit($action, "$u -> $r");
@@ -244,6 +275,9 @@ try {
             check_csrf();
             $b = body();
             $r = need($b, 'rolename');
+            if ($r === panel_user()) {
+                fail('这是面板管理员角色 ' . $r . '，不能删除');
+            }
             $out = ctrl_ok('deleteRole', [$r]);
             audit('role.delete', $r);
             ok(['message' => $out]);
@@ -263,6 +297,9 @@ try {
             }
             if (!in_array($access, ['allow', 'deny'], true)) {
                 fail('access 只能是 allow 或 deny');
+            }
+            if ($action === 'role.acl.remove' && $r === panel_user()) {
+                fail('面板管理员角色 ' . $r . ' 的 ACL 不允许删除（删了 $CONTROL 权限会把面板锁死）；要加可以加');
             }
             $sub = $action === 'role.acl.add' ? 'addRoleACL' : 'removeRoleACL';
             $out = ctrl_ok($sub, [$r, $type, $topic, $access]);
@@ -294,6 +331,24 @@ try {
             $filter = trim((string)($_GET['filter'] ?? ''));
             $lines = tail_log((int)($_GET['lines'] ?? 200), $filter);
             ok(['lines' => $lines]);
+
+        case 'settings':
+            require_login();
+            ok(['log_to_disk' => log_to_disk_enabled()]);
+
+        case 'settings.log_to_disk':
+            // 日志写盘总开关：默认关（broker 日志只留内存）；开了 entrypoint 的 logsync
+            // 才把内存日志增量镜像到 /mosquitto/log/mosquitto.log（20MB 封顶）
+            require_login();
+            if ($method !== 'POST') fail('需要 POST', 405);
+            check_csrf();
+            $b = body();
+            $on = !empty($b['enabled']);
+            if (!set_log_to_disk($on)) {
+                fail('写入日志开关状态失败（' . LOGSWITCH_FILE . '）', 500);
+            }
+            audit('settings.log_to_disk', $on ? 'on' : 'off');
+            ok(['log_to_disk' => $on]);
 
         case 'audit':
             require_login();

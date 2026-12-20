@@ -6,7 +6,9 @@
 #   4) nginx 顶前台当 PID 1，docker stop 能秒停
 set -u
 
-mkdir -p /data/log/chrony /data/sources.d /data/session /run/nginx /run/chrony /var/lib/chrony
+# /dev/shm 是内存盘：门控状态 state.json 写这里（每 5 秒一次，不能写 /data 磨 eMMC）
+mkdir -p /data/sources.d /data/session /run/nginx /run/chrony /var/lib/chrony /dev/shm/ntpsrv
+chmod 755 /dev/shm/ntpsrv
 
 export GATE_MAX_AGE="${GATE_MAX_AGE:-48}"
 export FAILOVER_AGE="${FAILOVER_AGE:-36}"
@@ -15,11 +17,11 @@ export TZ="${TZ:-Asia/Shanghai}"
 SETUP_WINDOW="${SETUP_WINDOW:-300}"
 export SETUP_WINDOW
 
-# chronyd 启动后降权到 chrony 用户（PRIVDROP）：drift 与日志目录得让它可写。
+# chronyd 启动后降权到 chrony 用户（PRIVDROP）：driftfile 所在目录得让它可写。
 # 命令 socket 目录必须是 chrony 用户所有、且权限 0700（755 会被判 "Wrong permissions"，
 # root 所有会被判 "Wrong owner"）；两种都会被它静默关掉命令 socket，之后 chronyc 一律 506。
 chown chrony:chrony /run/chrony && chmod 700 /run/chrony
-chown -R chrony:chrony /data/log /var/lib/chrony
+chown chrony:chrony /var/lib/chrony
 chown chrony:chrony /data
 
 php83 /html/cli.php init     || echo "[entrypoint] db init failed"
@@ -49,7 +51,9 @@ done || echo "[entrypoint] policy apply failed"
 # -R：允许 php-fpm 的 pool 以 root 跑（面板与门控要执行 chronyc 的修改类命令）
 /usr/sbin/php-fpm83 -D -R || echo "[entrypoint] php-fpm failed"
 
-php83 /usr/local/bin/gate.php >>/data/log/gate.log 2>&1 &
+# gate 的日志直接写容器 stdout（docker logs），由 compose 的 logging（max-size/max-file）封顶，
+# 不再落 /data —— 0.3.3 起 /data 下不写任何日志文件。
+php83 /usr/local/bin/gate.php &
 
 # 看门狗：chronyd 与门控谁死了就拉起来（两个都是维持服务的关键进程）
 (
@@ -61,7 +65,7 @@ php83 /usr/local/bin/gate.php >>/data/log/gate.log 2>&1 &
     fi
     if ! pgrep -f 'bin/gate.php' >/dev/null 2>&1; then
       echo "[watchdog] gate down, restarting"
-      php83 /usr/local/bin/gate.php >>/data/log/gate.log 2>&1 &
+      php83 /usr/local/bin/gate.php &
     fi
     sleep 5
   done

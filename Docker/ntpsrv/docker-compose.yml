@@ -1,8 +1,15 @@
 services:
   ntpsrv:
-    image: ${IMAGE:-repo.local.com/ntpsrv:0.3.1}
+    image: ${IMAGE:-repo.local.com/ntpsrv:0.3.3}
     container_name: ntpsrv
     restart: unless-stopped
+    # 容器日志只有这一份（nginx 访问日志、php-fpm error_log、chronyd syslog、gate 日志全走 stdout）。
+    # 必须封顶：json-file 默认无上限，长跑会把盘写满。3 × 1MB 滚动。
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "3"
     ports:
       - "${NTP_BIND:-0.0.0.0}:${NTP_PORT:-123}:123/udp"
       - "${WEB_BIND:-0.0.0.0}:${WEB_PORT:-8088}:80"

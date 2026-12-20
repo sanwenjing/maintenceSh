@@ -7,7 +7,7 @@
 const NTPSRV_DB      = '/data/ntpsrv.db';
 const NTPSRV_CONF    = '/data/chrony.conf';
 const NTPSRV_SRCDIR  = '/data/sources.d';
-const NTPSRV_STATE   = '/data/state.json';
+const NTPSRV_STATE   = '/dev/shm/ntpsrv/state.json';   // 内存盘，gate 每 5 秒写，不落 eMMC
 const NTPSRV_CHRONYC = '/usr/bin/chronyc';
 const NTPSRV_PORT    = 10123;      // chronyd 只在这个端口上对容器内部服务
 const NTPSRV_AUTH    = '/data/auth.json';
@@ -230,9 +230,6 @@ function render_config(): void
     if (!is_dir(NTPSRV_SRCDIR)) {
         @mkdir(NTPSRV_SRCDIR, 0755, true);
     }
-    if (!is_dir('/data/log/chrony')) {
-        @mkdir('/data/log/chrony', 0755, true);
-    }
 
     $allow = [];
     foreach (explode(',', setting('allow')) as $cidr) {
@@ -253,7 +250,7 @@ function render_config(): void
         'cmdport 0',
         '',
         'driftfile /data/chrony.drift',
-        'logdir /data/log/chrony',
+        // 不写 logdir：chrony.conf 里没有任何 log 指令，它本来就一个字都不落盘（日志走 syslog → stdout）
         'sourcedir ' . NTPSRV_SRCDIR,
         '',
         '# 允许来问的地址（面板里的白名单）',

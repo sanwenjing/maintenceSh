@@ -10,8 +10,8 @@
 # 源：apk 只走 repo.local.com:8080，禁止改公网
 #
 # 构建：
-#   docker build -t repo.local.com/ntpsrv:0.2 \
-#     --build-arg BUILD_ID=0.2 --build-arg BUILD_COMMIT=<sha> --build-arg BUILD_TIME=<ISO8601> .
+#   docker build -t repo.local.com/ntpsrv:0.3.3 \
+#     --build-arg BUILD_ID=0.3.3 --build-arg BUILD_COMMIT=<sha> --build-arg BUILD_TIME=<ISO8601> .
 
 FROM repo.local.com/alpine:v3.23
 MAINTAINER SANWENJING <42565592+sanwenjing@users.noreply.github.com>
@@ -41,8 +41,10 @@ RUN sed -i "s|https://dl-cdn.alpinelinux.org|http://repo.local.com:8080|g" /etc/
     ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime && \
     rm -rf /var/cache/apk/* /var/www/localhost
 
-# 3) 目录。chrony 的 drift/log 都落到 /data，容器重造不丢
-RUN mkdir -p /html /data/log/chrony /data/sources.d /data/session /run/nginx /run/chrony /var/lib/chrony && \
+# 3) 目录。chrony 的 drift 落 /data（容器重造不丢）。
+#    日志一律走 stdout（docker logs，由 compose 的 logging 封顶），不落 /data；
+#    门控状态 state.json 放 /dev/shm（内存盘），只在运行时存在、重启由 gate 重建。
+RUN mkdir -p /html /data/sources.d /data/session /run/nginx /run/chrony /var/lib/chrony && \
     rm -f /etc/nginx/http.d/default.conf && \
     chmod 0700 /data/session
 

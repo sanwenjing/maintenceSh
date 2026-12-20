@@ -10,10 +10,16 @@
 set -e
 
 SRC=${SRC:-/root/git/maintenceSh/Docker/ntpsrv}
-VER=${1:-0.3.2}
+VER=${1:-0.3.3}
 IMG=${IMG:-repo.local.com/ntpsrv:$VER-armv7}
 WORK=/root/armv7
 R=$WORK/rootfs
+
+# 版本自述里的 commit：取 $SRC 当前的 git 短 sha；工作区脏（相对该目录）就带 -dirty 后缀
+# 注意用子 shell cd，不用 git -C：构建机是 CentOS 7 的 git 1.8.3，没有 -C 选项（会静默回退成 nogit）
+COMMIT=${COMMIT:-$(cd "$SRC" && git rev-parse --short HEAD 2>/dev/null || echo nogit)}
+if [ -n "$(cd "$SRC" && git status --porcelain . 2>/dev/null)" ]; then COMMIT="$COMMIT-dirty"; fi
+echo "  version=$VER commit=$COMMIT"
 
 echo "== 1/6 铺 alpine minirootfs（armv7）作为底座"
 rm -rf "$WORK"
@@ -57,8 +63,8 @@ add_user nginx  100 101 /var/lib/nginx
 add_user chrony 101 102 /var/lib/chrony
 
 echo "== 4/6 装进面板与门控，做与 Dockerfile 相同的文件操作"
-mkdir -p "$R/html" "$R/data/log/chrony" "$R/data/sources.d" "$R/data/session" \
-         "$R/run/nginx" "$R/run/chrony" "$R/var/lib/chrony"
+mkdir -p "$R/html" "$R/data/sources.d" "$R/data/session" \
+         "$R/run/nginx" "$R/run/chrony" "$R/var/lib/chrony" "$R/dev/shm/ntpsrv"
 cp -r "$SRC/web/." "$R/html/"
 cp "$SRC/gate.php" "$R/usr/local/bin/gate.php"
 cp "$SRC/entrypoint.sh" "$R/entrypoint.sh"
@@ -82,7 +88,7 @@ grep -q '^clear_env' "$R/etc/php83/php-fpm.d/www.conf" || echo 'clear_env = no' 
 } > "$R/etc/php83/conf.d/99-ntpsrv.ini"
 
 printf '{"name":"ntpsrv","version":"%s","commit":"%s","build_time":"%s","arch":"armv7"}\n' \
-    "$VER" "nogit-20261212" "$(date -Iseconds)" > "$R/etc/ntpsrv-build.json"
+    "$VER" "$COMMIT" "$(date -Iseconds)" > "$R/etc/ntpsrv-build.json"
 
 echo "== 5/6 打包并 import 成镜像（--platform linux/arm/v7）"
 tar -C "$R" --numeric-owner -cf "$WORK/rootfs.tar" .

@@ -20,7 +20,9 @@
 
 const LISTEN   = 'udp://0.0.0.0:123';
 const UPSTREAM = 'udp://127.0.0.1:10123';
-const STATE    = '/data/state.json';
+// 状态文件写内存盘 /dev/shm（每 5 秒一次；写 /data 会磨 eMMC/SD 卡）。重启即丢，5 秒内由 gate 重建，
+// 不持久化也就不用担心重启后读到"上一世的旧状态"。
+const STATE    = '/dev/shm/ntpsrv/state.json';
 const CHRONYC  = '/usr/bin/chronyc';
 const DB       = '/data/ntpsrv.db';
 
@@ -395,6 +397,9 @@ if (!$srv) {
     exit(1);
 }
 stream_set_blocking($srv, false);
+if (!is_dir(dirname(STATE))) {
+    @mkdir(dirname(STATE), 0755, true);
+}
 
 $up = @stream_socket_client(UPSTREAM, $e1, $e2, 1.0);
 

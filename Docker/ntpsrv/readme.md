@@ -1,4 +1,4 @@
-# ntpsrv — 带大屏与 Web 面板、上游失联即拒服的局域网 NTP 服务器（0.3.2）
+# ntpsrv — 带大屏与 Web 面板、上游失联即拒服的局域网 NTP 服务器（0.3.3）
 
 ## 1. 定位
 
@@ -9,9 +9,10 @@
 
 | 项 | 值 |
 |---|---|
-| 镜像（amd64） | `repo.local.com/ntpsrv:0.3.2`、`registry.cn-hangzhou.aliyuncs.com/sanwenjing/ntpsrv:0.3.2`；另有 `:0.3.2-nogit20261212` |
+| 镜像（amd64） | `repo.local.com/ntpsrv:0.3.3`、`registry.cn-hangzhou.aliyuncs.com/sanwenjing/ntpsrv:0.3.3` |
 | 底座 | `repo.local.com/alpine:v3.23`（内网源，无 glibc） |
-| 体积 | amd64 **42.4MB**；armv7 **28.4MB** |
+| 体积 | amd64 **42.4MB**；armv7 **28.4MB**；arm64 **37.0MB** |
+| 日志 | 全部走 stdout → `docker logs`；compose 里封顶 `1m × 3`。`/data` 下不写任何日志（0.3.3 起） |
 | 构建参数 | `BUILD_ID` / `BUILD_COMMIT` / `BUILD_TIME` → `/etc/ntpsrv-build.json`，面板页脚与 `/healthz` 都读它 |
 | 进程 | nginx（PID 1）+ php-fpm83 + chronyd + gate.php + syslogd |
 | 需要的内核能力 | **无**。chronyd 以 `-x` 运行，只转发不改宿主时钟 |
@@ -78,7 +79,7 @@ docker exec ntpsrv php83 /html/cli.php policy standalone # 应急切纯内网模
 
 ## 4.6 armv7（玩客云）版本
 
-镜像：`repo.local.com/ntpsrv:0.3.2-armv7`（28.4MB，`arch=arm variant=v7`）。
+镜像：`repo.local.com/ntpsrv:0.3.3-armv7`（28.4MB，`arch=arm variant=v7`）。
 
 **它和 amd64 版的唯一源码差异是构建方式**：玩客云的 Amlogic S805 是 32 位 ARMv7，而这台构建机
 拉不到 docker hub、装不了 qemu，任何 `RUN` 里执行 arm 二进制都会直接失败。所以 armv7 版走
@@ -97,12 +98,14 @@ armv7 上 PHP 的 `int` 就是 32 位，`(int)` 与 `unpack('N')` 都会溢出�
 
 ```sh
 # 在玩客云上
-docker pull repo.local.com/ntpsrv:0.3.2-armv7
+docker pull repo.local.com/ntpsrv:0.3.3-armv7
 docker run -d --name ntpsrv --network host \
   -e TZ=Asia/Shanghai -e WEB_PORT=8088 \
   -v /srv/ntpsrv:/data --restart unless-stopped \
-  repo.local.com/ntpsrv:0.3.2-armv7
+  repo.local.com/ntpsrv:0.3.3-armv7
 ```
+
+arm64（aarch64）版同理，脚本 `build-arm64.sh`，镜像 `:0.3.3-arm64`。
 
 armv7 版的 image 里 `/etc/apk/repositories` 仍指向 alpine 官方 CDN（内网 apk 镜像没有 armv7 索引），
 纯离线环境下容器内 `apk add` 用不了，但运行不需要它。
@@ -118,12 +121,24 @@ armv7 版的 image 里 `/etc/apk/repositories` 仍指向 alpine 官方 CDN（内
   session/                 # PHP 会话，容器重建不掉登录
   ipmap.json               # 域名 → IP 缓存（300 秒）
   chrony.conf / sources.d/ # 由面板生成
-  state.json               # 门控状态，大屏与 healthz 读它
-  log/                     # chrony 与 gate 日志
+  chrony.drift             # chrony 漂移文件
 /html                      # 面板 php（只读）
+/dev/shm/ntpsrv/state.json # 门控状态（**内存盘**，每 5 秒重写；重启即丢、5 秒内重建）
 ```
 
-宿主挂 `DATA_DIR`（默认 `/srv/ntpsrv`）到 `/data` 即可。
+宿主挂 `DATA_DIR`（默认 `/srv/ntpsrv`）到 `/data` 即可。`/data` 下**不写日志**：0.3.3 起 gate 的日志、
+chronyd 的 syslog、nginx 访问日志、php-fpm 的 error_log 全部走 stdout（`docker logs`）。
+
+### 日志与封顶（0.3.3）
+
+| 项 | 做法 |
+|---|---|
+| 日志去哪 | 全部 stdout/stderr → `docker logs`（唯一出口，不再有 `/data/log/` 目录） |
+| 上限 | compose 的 `logging: json-file, max-size: 1m, max-file: 3` → 最多 3MB 滚动；**宿主机还应在 `/etc/docker/daemon.json` 配同名 `log-opts` 兜底** |
+| 健康检查访问日志 | nginx 对 `location = /healthz` 设 `access_log off`（每 30 秒一条，实测占 docker logs 的 77%） |
+| chrony 日志 | 无 `log` 指令，本来就不落盘；`logdir` 已从生成的 chrony.conf 里删掉，不再建空目录 |
+| 门控状态 | `state.json` 写 `/dev/shm/ntpsrv/`（内存盘）——每 5 秒一次，写 `/data` 会磨 eMMC/SD 卡 |
+| 没有做的事 | 没做「日志写盘开关」：本服务日志量按条计（改配置/切策略时 1~3 条，约 1KB/天），没有高频日志，内存日志 + 旁路复制只会增复杂度。代价：`docker logs` 被滚动后旧日志就没了，要留档请接宿主机日志收集。 |
 
 ## 6. 启动
 
@@ -170,7 +185,7 @@ docker exec ntpsrv php83 /html/cli.php recovery
 | `MANUAL_HOLDOFF_SEC` | `2` | 偏差 ≤ 此值且上游正常时自动让位（`standalone` 下） |
 | `MANUAL_MAX_ABS` | `86400` | 手动偏移绝对值上限（秒） |
 | `DATA_DIR` | `/srv/ntpsrv` | 宿主数据目录 |
-| `IMAGE` | `repo.local.com/ntpsrv:0.3.2` | 升级/回滚改这个 |
+| `IMAGE` | `repo.local.com/ntpsrv:0.3.3` | 升级/回滚改这个 |
 | `TZ` | `Asia/Shanghai` | 大屏时区与日志时间 |
 
 默认上游（不加 prefer）：`ntp.ntsc.ac.cn`、`ntp.aliyun.com`、`ntp1.aliyun.com`、`cn.pool.ntp.org`。
@@ -183,7 +198,7 @@ docker exec ntpsrv php83 /html/cli.php recovery
 2. `chronyc` 一律 `506 Cannot talk to daemon`，是 `/run/chrony` 权限。`755 root:root`、`755 chrony:chrony` 都报 `Wrong permissions`，`700 root:root` 报 `Wrong owner`。正解：`chown chrony:chrony /run/chrony && chmod 700`。
 3. chrony 配置**不支持行内注释**：`server X iburst # 备注` 会让整行被丢弃，而 `chronyc reload sources` 照样 200。
 4. chronyd 只写 syslog → entrypoint 起 `syslogd -n -O /dev/stdout`。
-5. `/data` 与 `log/` 要 chown 给 chrony，否则 driftfile 写不进。
+5. `/data` 要 chown 给 chrony，否则 driftfile 写不进（0.3.3 起已无 `/data/log` 目录）。
 6. `apk update` 单独一层白吃 2.9MB（45.2 → 42.3MB 就是合并它省下的）。
 7. 门控不能按"chrony 说没说同步"判：源全死后 150 秒它仍报 `Leap status: Normal` 并按 stratum 3 应答，必须看 `^*` 那行的 `LastRx`。
 8. chrony 自己判源失效要等 reach 归零 ≈128 秒，所以必须有看护脚本主动 `chronyc delete`。
@@ -198,6 +213,8 @@ docker exec ntpsrv php83 /html/cli.php recovery
 17. **32 位架构上 NTP 时间戳会溢出**（armv7 = 32 位 PHP）。3.9×10⁹ 秒放不进 32 位 `int`，`(int) floor(microtime(true)+2208988800)` 与 `unpack('N')` 都会静默算错。正解是拆成 4 个 16 位字（`ts_words`/`ts_pack`）。这个坑在 amd64 上永远看不见。
 18. **`ctype_print()` 不是 PHP 核心函数**：alpine 上要单独装 `php83-ctype`，漏了会让"探测候选上游"直接 500（`Call to undefined function`）。这个 bug 在 0.3.2 才被真机测出来。
 19. **交叉装 armv7 包时 `apk` 的信任链**：① `--keys-dir` 是相对 `--root` 解析的，公钥必须先放进目标 rootfs；② 底包 `/etc/apk/keys` 只有 3 把，而 3.23 的 armv7 索引是 `616adfeb` 签的，缺这把就一路 `UNTRUSTED signature`、报"no such package"；③ 完整 14 把钥匙在 `alpine-keys` 包的 `/usr/share/apk/keys` 下，不在它的 `/etc/apk/keys`。
+20. **日志落在 `/data` + docker json-file 默认无上限**（0.3.2 及以前）：gate 输出重定向到 `/data/log/gate.log` 无轮转，上游抖动时 10 小时写出 50KB；`docker run` 不配 `--log-opt` 时 stdout 也不封顶（10 小时 260KB，其中 77% 是 healthz 的 nginx 访问日志）。0.3.3 起：gate 走 stdout、healthz 关访问日志、compose 配 `max-size/max-file`，宿主机 daemon.json 再兜一层。
+21. **`/run` 在容器里不是 tmpfs**：它是 overlay 可写层，写进去照样落盘。要内存盘得用 `/dev/shm`（docker 默认挂 64MB tmpfs）或在 compose 里显式 `tmpfs:`。`state.json` 因此放 `/dev/shm/ntpsrv/`。
 
 ## 9. 已知取舍
 
@@ -212,5 +229,8 @@ docker exec ntpsrv php83 /html/cli.php recovery
 - 面板不做 HTTPS；仅限内网，要暴露就前面加反代。
 - **`standalone` 下没有"真理"**：时间来自宿主时钟自由运行 + drift 修正，会漂。它解决的是"没有外网也要有个能对上号的时钟"，不是"高精度"。
 - **手动偏移是"整段平移"**：授出去的时间与真实时间之间是固定差值，不修正宿主的漂移速率。要长期准确，还是得让它偶尔连一次上游。
-- 镜像已推两处：内网 `repo.local.com/ntpsrv:0.3.2`、阿里云 `registry.cn-hangzhou.aliyuncs.com/sanwenjing/ntpsrv:0.3.2`（同一 digest `sha256:4532…c2e9`）；armv7 版同样两处都有（`0.3.2-armv7`，digest `sha256:67df…278a`）。源码在 `github.com/sanwenjing/maintenceSh` 的 `Docker/ntpsrv/`。
+- 镜像已推两处：内网 `repo.local.com/ntpsrv:0.3.3`、阿里云 `registry.cn-hangzhou.aliyuncs.com/sanwenjing/ntpsrv:0.3.3`；armv7 / arm64 版同样两处都有（`0.3.3-armv7`、`0.3.3-arm64`）。源码在 `github.com/sanwenjing/maintenceSh` 的 `Docker/ntpsrv/`。
+- **日志只留 `docker logs`、封顶 3MB**：滚动掉的旧日志就没了，没有旁路写盘或归档（0.3.3 权衡，见「日志与封顶」）。要留档请宿主机接日志收集。
+- **容器重建后门控状态有几秒空窗**：`state.json` 在内存盘，重建后前 ~5 秒 `/healthz` 的 `gate.reported_at` 为 0、`stale_sec` 为 null；docker 探活的 `start-period 60s` 覆盖了它。
+- **armv7 / arm64 版共用一套源码**，只是构建方式不同（交叉装包），行为差异见 4.6。
 - **armv7 版未经真机执行验证**：构建机上跑不了 arm 二进制，只核了架构、二进制类型、用户名与目录结构。首次运行验证必须在玩客云上做，预期会有需要现场调的地方（内存 1GB、老内核 3.10）。

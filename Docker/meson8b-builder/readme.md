@@ -76,7 +76,7 @@ ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.i
 | `/srv/meson8b-builder/out/<job>/files` | `/data/out/<job>/files` | 写 | 本次任务的文件层（`etc/uci-defaults/99-onecloud-defaults`、`etc/init.d/wifiset`），用 `FILES=` 交给 ImageBuilder，跑完留着便于复查 |
 | `/srv/meson8b-builder/amltool.py` | `/data/amltool.py` | 读 | Amlogic v2 包的解析/重建/打 sparse，`build_burn.py` 依赖它 |
 | `/srv/meson8b-builder/out/<job>` | `/data/out/<job>` | 读写 | 产物 `.img.gz` / `.manifest`，删掉即释放 |
-| `/srv/meson8b-builder/jobs/<job>.log` | 同 | 读写 | 每次构建的完整 make 日志 |
+| `/srv/meson8b-builder/jobs/<job>.log` | 同 | 读写 | 每次构建的任务日志（每任务上限 10MB，超过原地截断留尾部；最多保留最近 20 个） |
 | `/srv/meson8b-builder/tmp` | `/data/tmp` | 读写 | `TMPDIR`，解包临时区 |
 
 镜像里只有 `app/server.py` 和 `app/recipes.json`（约 20KB）。ImageBuilder 与包源都在宿主上，
@@ -93,10 +93,21 @@ docker build --network host -t repo.local.com/meson8b-builder:0.13.9 .
 #   repo.local.com/meson8b-builder:0.13.9
 ```
 
-- 看日志：`docker logs -f meson8b-builder`
+- 看日志：`docker logs -f meson8b-builder`（Docker json-file 限制 `max-size=1m`、`max-file=1`，访问日志已关闭，健康检查不刷日志）
 - 探活：`curl -s localhost:8099/healthz`
 - 停：`docker rm -f meson8b-builder`
 - 页面：`http://192.168.31.33:8099/`
+
+### 日志与上限
+
+| 日志 | 位置 | 上限 / 保留 |
+|---|---|---|
+| 容器 stdout/stderr | Docker json-file，`docker logs meson8b-builder` 查看 | `max-size=1m`、`max-file=1`（约 1MB 封顶） |
+| 任务构建日志 | `/srv/meson8b-builder/jobs/<job>.log`（容器内 `/data/jobs/<job>.log`） | 每任务 10MB；超过后同 inode 原地截断只留尾部；启动时和每次构建前回收，最多留最近 20 个（运行中/队列中/已标记保留的不动） |
+| API 审计日志 | `/srv/meson8b-builder/api_audit.jsonl`（权限 0600） | 1MB 封顶；超过后同 inode 原地截断，保留后半段完整 JSONL 行（约 512KB） |
+| 管理员恢复码 | 容器内 `/dev/shm/meson8b-recovery-code.txt`（内存盘） | 仅本次启动 5 分钟内有效，不写容器日志；过期或使用后即删；读取：`docker exec meson8b-builder cat /dev/shm/meson8b-recovery-code.txt` |
+
+- 说明：任务日志截断只影响回看历史（`/api/job/<id>` 只取末尾 4KB，足够；编译失败判定和最终 `OK` 解析也都依赖尾部，不受影响）。
 
 ## 配置
 
@@ -226,7 +237,7 @@ docker build --network host -t repo.local.com/meson8b-builder:0.13.9 .
 
 - 「烧录成功后重启设备」永远不勾。
 - 顺序：点开始（日志 `Enable burning 1`）→ 等 `burn_complete 3` → **立刻点「停止」**（日志 `User click stop button` / `Enable burning 0`，按钮从「停止」回「开始」）→ 才能模拟拔插 / 断电重启。`burn_complete` 后工具还是 armed 状态，不点停止就重启，设备又进烧录模式会被再烧一遍。
-- 日志：`C:\Users\Administrator\AppData\Local\Amlogic2\USB_Burning_Tool\log\YYYY.MM\YYYY.MM.DD\YYYY.MM.DD-HH.txt`；开始/停止是同一个控件（id 1002，文字在「开始 / 停止」间切换）。
+- 日志：`%LOCALAPPDATA%\Amlogic2\USB_Burning_Tool\log\YYYY.MM\YYYY.MM.DD\YYYY.MM.DD-HH.txt`；开始/停止是同一个控件（id 1002，文字在「开始 / 停止」间切换）。
 - 自动化教训：别用「日志文件 mtime 新」判定 burn_complete（文件一直在写，会命中上一轮的旧行）；也别按控件 ID 盲点（按钮已是「开始」时再点就又 armed，实测踩过）。正确做法：先读按钮文字 → 只认 armed 之后新增的日志片段 → 点停止后确认 `Enable burning 0` 且按钮回「开始」→ 才动 USB。
 
 ### 上机验证清单（ssh root@<ip>，密码 admin；重烧后先删 known_hosts）

@@ -38,6 +38,9 @@ if STACK == "kwrt":
 OUT_DIR = os.path.join(DATA_DIR, "out")
 TMP_DIR = os.path.join(DATA_DIR, "tmp")
 JOBS_DIR = os.path.join(DATA_DIR, "jobs")
+# 任务日志上限：每任务 10MB（超过原地截断留尾部）；最多保留最近 20 个日志（reclaim/启动时清理）
+JOB_LOG_MAX_BYTES = 10 * 1024 * 1024
+JOB_LOG_KEEP = 20
 TEMPLATE_DIR = os.path.join(DATA_DIR, "template")
 TEMPLATE = os.path.join(TEMPLATE_DIR, "meson8b-burn-template.img.gz")
 STATIC_DIR = os.path.join(DATA_DIR, "static")
@@ -477,13 +480,69 @@ def __ensure_rootfs_size(need_mb=0):
     return want
 
 
+def _trim_job_log(path):
+    """超过上限就把文件原地截断，只留尾部；不换 inode。"""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return False
+    if size <= JOB_LOG_MAX_BYTES:
+        return False
+    try:
+        with open(path, "r+b") as fh:
+            fh.seek(size - JOB_LOG_MAX_BYTES)
+            tail = fh.read(JOB_LOG_MAX_BYTES)
+            fh.seek(0)
+            fh.write(tail)
+            fh.truncate(len(tail))
+            fh.flush()
+        return True
+    except OSError:
+        return False
+
+
+def _write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        view = view[n:]
+
+
+def _append_job_log(log_path, text, append=True):
+    data = text if isinstance(text, bytes) else text.encode("utf-8", "replace")
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else os.O_TRUNC)
+    fd = os.open(log_path, flags, 0o644)
+    try:
+        _write_all(fd, data)
+    finally:
+        os.close(fd)
+    _trim_job_log(log_path)
+
+
+def _run_logged(cmd, log_path, env=None, cwd=None):
+    """跑子进程，把 stdout+stderr 流式追加进任务日志；每块都检查上限并原地截断。"""
+    proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, bufsize=0)
+    fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    try:
+        while True:
+            chunk = proc.stdout.read(65536)
+            if not chunk:
+                break
+            _write_all(fd, chunk)
+            _trim_job_log(log_path)
+    finally:
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        os.close(fd)
+    return proc.wait()
+
+
 def __make_image(cmd, log_path, env, append=False):
-    mode = "a" if append else "w"
-    with open(log_path, mode, encoding="utf-8", errors="replace") as fh:
-        fh.write("$ cd %s && %s\n\n" % (IB_DIR, " ".join(cmd)))
-        fh.flush()
-        return subprocess.call(cmd, cwd=IB_DIR, env=env, stdout=fh,
-                               stderr=subprocess.STDOUT)
+    _append_job_log(log_path, "$ cd %s && %s\n\n" % (IB_DIR, " ".join(cmd)), append=append)
+    return _run_logged(cmd, log_path, env=env, cwd=IB_DIR)
 
 
 def _run_job(job):
@@ -529,8 +588,7 @@ def _run_job(job):
                 "build_dir/target-arm_cortex-a5+vfpv4_musl_eabi/linux-amlogic_meson8b/root.ext4")
             if os.path.exists(rf):
                 os.remove(rf)
-            with open(log_path, "a", encoding="utf-8", errors="replace") as fh:
-                fh.write("\n[rootfs] %dM 装不下，改成 %dM 重试\n\n" % (cur, bigger))
+            _append_job_log(log_path, "\n[rootfs] %dM 装不下，改成 %dM 重试\n\n" % (cur, bigger), append=True)
             rc = __make_image(cmd, log_path, env, append=True)
     job["rc"] = rc
     job["seconds"] = round(time.time() - t0, 1)
@@ -578,10 +636,8 @@ def _run_job(job):
            "--template", job["template"]]
     if job.get("rootfs_override"):
         cmd += ["--rootfs", job["rootfs_override"]]
-    with open(log_path, "a", encoding="utf-8", errors="replace") as fh:
-        fh.write("\n$ %s\n" % " ".join(cmd))
-        fh.flush()
-        rc = subprocess.call(cmd, cwd=DATA_DIR, stdout=fh, stderr=subprocess.STDOUT)
+    _append_job_log(log_path, "\n$ %s\n" % " ".join(cmd), append=True)
+    rc = _run_logged(cmd, log_path, cwd=DATA_DIR)
     if rc != 0:
         job["status"] = "failed"
         job["error"] = "烧录包打包/校验失败（裸盘镜像留在 out 里，但没生成可下载的烧录包）"
@@ -1064,10 +1120,43 @@ def disk_free_gb():
     return shutil.disk_usage(DATA_DIR).free / 1e9
 
 
-def reclaim(keep=None):
-    """回收旧包：留最近 keep 个成功包 + 所有被标记保留的。失败的目录整删。
+def _reclaim_job_logs(now_t=None):
+    """清旧任务日志：保留最近 JOB_LOG_KEEP 个 + 运行中/队列中 + 标记保留的；不动 json/包体/manifest。"""
+    now_t = time.time() if now_t is None else now_t
+    jobs = list(_jobs.values())
+    jobs.sort(key=lambda j: j.get("finished_ts") or j.get("created_ts") or 0, reverse=True)
+    keep_ids = set()
+    for idx, j in enumerate(jobs):
+        pinned = bool(j.get("pinned")) or (j.get("pin_until") or 0) > now_t
+        if idx < JOB_LOG_KEEP or pinned or j.get("status") in ("running", "queued"):
+            keep_ids.add(j.get("id"))
+    removed = 0
+    try:
+        names = os.listdir(JOBS_DIR)
+    except OSError:
+        return 0
+    for name in names:
+        if not name.endswith(".log"):
+            continue
+        jid = name[:-4]
+        if jid in keep_ids:
+            continue
+        try:
+            os.remove(os.path.join(JOBS_DIR, name))
+            removed += 1
+        except OSError:
+            pass
+    if removed:
+        print("[reclaim] 清掉 %d 个旧任务日志（保留最近 %d 个/运行中/保留中的）"
+              % (removed, JOB_LOG_KEEP), flush=True)
+    return removed
 
-    在每次构建开始前跑，只在包体上动手（img.gz），日志和 manifest 留着。
+
+def reclaim(keep=None):
+    """回收旧包和旧任务日志：留最近 keep 个成功包 + 所有被标记保留的。失败的目录整删。
+
+    在每次构建开始前跑；包体只动 img.gz，日志删超过 JOB_LOG_KEEP 的旧 .log；
+    manifest 和 job JSON 留着。
     """
     keep = KEEP_PKGS if keep is None else keep
     now_t = time.time()
@@ -1108,6 +1197,7 @@ def reclaim(keep=None):
                 print("[reclaim] 清掉没有记录的目录 %s" % name, flush=True)
     except OSError:
         pass
+    _reclaim_job_logs(now_t)
 
 
 def keys_ctx():
@@ -1831,9 +1921,10 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     print("[boot] version=%s build=%s" % (VERSION, BUILD_ID or "-"), flush=True)
     print("[boot] 读回历史构建 %d 条" % _load_jobs(), flush=True)
+    _reclaim_job_logs()          # 启动时也清一次旧任务日志，避免重启后旧日志继续占盘
     print("[boot] 管理员口令：%s" % ("未设置，首访会引导设置" if authn.setup_needed() else "已设置"), flush=True)
     webui.KEYS_PROVIDER = keys_ctx
-    authn.rotate_recovery()      # 每次启动换新码，5 分钟窗口，只打 stdout
+    authn.rotate_recovery()      # 每次启动换新码，5 分钟窗口，只写 /dev/shm、不进容器日志
     ensure_worker()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print("listening on %d, IB=%s" % (PORT, IB_DIR), flush=True)

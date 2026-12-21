@@ -13,6 +13,7 @@ docker rm -f "$NAME" >/dev/null 2>&1 || true
 
 docker run -d --name "$NAME" \
   --restart unless-stopped \
+  --log-opt max-size=1m --log-opt max-file=1 \
   -p 8099:8000 \
   -v "$DATA":/data \
   -e DATA_DIR=/data -e PORT=8000 -e STACK="$STACK" \

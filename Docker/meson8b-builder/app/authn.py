@@ -17,7 +17,9 @@ DATA_DIR = os.environ.get("DATA_DIR", "/data")
 AUTH_FILE = os.path.join(DATA_DIR, "auth.json")
 KEYS_FILE = os.path.join(DATA_DIR, "apikeys.json")
 AUDIT_FILE = os.path.join(DATA_DIR, "api_audit.jsonl")
+AUDIT_MAX_BYTES = 1024 * 1024     # 审计日志上限 1MB；超过原地截断保留尾部约 512KB
 RECOVERY_FILE = os.path.join(DATA_DIR, "recovery.sha256")
+RECOVERY_CODE_FILE = "/dev/shm/meson8b-recovery-code.txt"  # 明文恢复码只放内存盘，5 分钟后删除
 
 SESSION_TTL = 12 * 3600          # 会话滑动过期
 PBKDF2_ITERS = 200000
@@ -222,20 +224,45 @@ def _gen_code():
     return "-".join(raw[i:i + 4] for i in range(0, 16, 4))
 
 
-def rotate_recovery():
-    """每次进程启动调用一次：生成新码、覆盖旧码、只打到 stdout。"""
-    code = _gen_code()
-    _RECOVERY["hash"] = _sha256(code)
-    _RECOVERY["deadline"] = time.monotonic() + RECOVERY_WINDOW
-    _RECOVERY["used"] = False
+def _remove_recovery_code():
     try:
-        _atomic_write(RECOVERY_FILE, _RECOVERY["hash"] + "\n")
+        os.remove(RECOVERY_CODE_FILE)
     except OSError:
         pass
+
+
+def rotate_recovery():
+    """每次进程启动调用一次：生成新码、覆盖旧码；明文只写 /dev/shm，不进容器日志。"""
+    code = _gen_code()
+    h = _sha256(code)
+    deadline = time.monotonic() + RECOVERY_WINDOW
+    _RECOVERY["hash"] = h
+    _RECOVERY["deadline"] = deadline
+    _RECOVERY["used"] = False
+    try:
+        _atomic_write(RECOVERY_FILE, h + "\n")
+    except OSError:
+        pass
+    wrote = True
+    try:
+        _atomic_write(RECOVERY_CODE_FILE, code + "\n")
+    except OSError:
+        wrote = False
+
+    def _expire():
+        if _RECOVERY.get("deadline") == deadline and _RECOVERY.get("hash") == h:
+            _remove_recovery_code()
+
+    timer = threading.Timer(RECOVERY_WINDOW, _expire)
+    timer.daemon = True
+    timer.start()
     bar = "=" * 58
     print(bar, flush=True)
     print("  管理员恢复码（本次启动 5 分钟内有效，用过即废）", flush=True)
-    print("    %s" % code, flush=True)
+    if wrote:
+        print("    读取：docker exec meson8b-builder cat %s" % RECOVERY_CODE_FILE, flush=True)
+    else:
+        print("    内存盘写入失败，本次恢复码：%s" % code, flush=True)
     print("  用法：先打开 浏览器 /recover 页面，再粘贴此码重设密码。", flush=True)
     print("  下次重启容器会自动换新码，旧码作废。", flush=True)
     print(bar, flush=True)
@@ -268,6 +295,7 @@ def use_recovery(code):
         os.remove(RECOVERY_FILE)
     except OSError:
         pass
+    _remove_recovery_code()
     return None
 
 
@@ -462,26 +490,53 @@ def clear(ip):
 
 # ---------------------------------------------------------------- 审计
 
-def audit(actor_type, actor_id, ip, action, code="ok", note=""):
-    rec = json.dumps({"ts": ts_str(), "actor_type": actor_type,
-                      "actor_id": actor_id, "ip": ip, "action": action,
-                      "code": code, "note": note}, ensure_ascii=False)
+def _trim_audit_locked():
+    """审计文件超过上限时原地截断，只留后半段完整 JSONL 行（调用方需持有 MUTEX）。"""
     try:
-        fd = os.open(AUDIT_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        try:
-            os.write(fd, (rec + "\n").encode("utf-8"))
-        finally:
-            os.close(fd)
+        size = os.path.getsize(AUDIT_FILE)
+    except OSError:
+        return
+    if size <= AUDIT_MAX_BYTES:
+        return
+    keep = AUDIT_MAX_BYTES // 2
+    try:
+        with open(AUDIT_FILE, "r+b") as fh:
+            fh.seek(size - keep)
+            tail = fh.read(keep)
+            nl = tail.find(b"\n")
+            if nl >= 0:
+                tail = tail[nl + 1:]
+            fh.seek(0)
+            fh.write(tail)
+            fh.truncate(len(tail))
+            fh.flush()
     except OSError:
         pass
 
 
+def audit(actor_type, actor_id, ip, action, code="ok", note=""):
+    rec = json.dumps({"ts": ts_str(), "actor_type": actor_type,
+                      "actor_id": actor_id, "ip": ip, "action": action,
+                      "code": code, "note": note}, ensure_ascii=False)
+    with MUTEX:
+        try:
+            fd = os.open(AUDIT_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, (rec + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
+            _trim_audit_locked()
+        except OSError:
+            pass
+
+
 def audit_tail(n=5):
-    try:
-        with open(AUDIT_FILE, encoding="utf-8", errors="replace") as fh:
-            lines = fh.readlines()[-n:]
-    except OSError:
-        return []
+    with MUTEX:
+        try:
+            with open(AUDIT_FILE, encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()[-n:]
+        except OSError:
+            return []
     out = []
     for ln in lines:
         try:

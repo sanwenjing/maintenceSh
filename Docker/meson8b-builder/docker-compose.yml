@@ -19,6 +19,11 @@ services:
     environment:
       DATA_DIR: /data
       PORT: "8000"
+    logging:
+      driver: json-file
+      options:
+        max-size: "1m"
+        max-file: "1"
     # ImageBuilder 解包 + 装包是内存/IO 活，别让它把宿主机吃穿
     mem_limit: 6g
     cpus: "8"

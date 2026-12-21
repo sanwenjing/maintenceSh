@@ -19,7 +19,10 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1
 
 # ImageBuilder 自身要用的宿主工具：bash/perl/python3 用于脚本，gzip/xz/tar/cpio 用于打包
-RUN sed -i 's#http://archive.ubuntu.com#http://mirrors.cloud.tencent.com#g; s#http://security.ubuntu.com#http://mirrors.cloud.tencent.com#g' \
+# apt 走内网代理缓存（repo.local.com:8080/ubuntu/）；Ubuntu 24.04 是 deb822 .sources，不能只改 .list
+RUN sed -i -E 's#^URIs:.*#URIs: http://repo.local.com:8080/ubuntu/#' \
+      /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true; \
+    sed -i -E 's#https?://[^ ]+/ubuntu/?#http://repo.local.com:8080/ubuntu/#g' \
       /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null || true; \
     apt-get update && \
     apt-get install -y --no-install-recommends \

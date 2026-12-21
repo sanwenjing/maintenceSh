@@ -54,8 +54,11 @@ done || echo "[entrypoint] policy apply failed"
 # gate 的日志直接写容器 stdout（docker logs），由 compose 的 logging（max-size/max-file）封顶，
 # 不再落 /data —— 0.3.3 起 /data 下不写任何日志文件。
 php83 /usr/local/bin/gate.php &
+GATE_PID=$!
 
-# 看门狗：chronyd 与门控谁死了就拉起来（两个都是维持服务的关键进程）
+# 看门狗：chronyd 与门控谁死了就拉起来（两个都是维持服务的关键进程）。
+# 这里必须用 PID（kill -0）判活，不能用 `pgrep -f gate.php`：刚 & 出去的瞬间子进程还没 exec，
+# 命令行还是父 shell，pgrep 会漏判一次 → 每次启动都会多拉第二个 gate（0.3.3 及以前实测两个 gate 并存）。
 (
   while true; do
     if ! kill -0 "$CHRONY_PID" 2>/dev/null; then
@@ -63,9 +66,10 @@ php83 /usr/local/bin/gate.php &
       chronyd -x -n -f /data/chrony.conf &
       CHRONY_PID=$!
     fi
-    if ! pgrep -f 'bin/gate.php' >/dev/null 2>&1; then
+    if ! kill -0 "$GATE_PID" 2>/dev/null; then
       echo "[watchdog] gate down, restarting"
       php83 /usr/local/bin/gate.php &
+      GATE_PID=$!
     fi
     sleep 5
   done

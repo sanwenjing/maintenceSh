@@ -10,7 +10,7 @@
 set -e
 
 SRC=${SRC:-/root/git/maintenceSh/Docker/ntpsrv}
-VER=${1:-0.3.3}
+VER=${1:-0.3.4}
 IMG=${IMG:-repo.local.com/ntpsrv:$VER-arm64}
 WORK=/root/arm64
 R=$WORK/rootfs

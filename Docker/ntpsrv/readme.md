@@ -1,4 +1,4 @@
-# ntpsrv — 带大屏与 Web 面板、上游失联即拒服的局域网 NTP 服务器（0.3.3）
+# ntpsrv — 带大屏与 Web 面板、上游失联即拒服的局域网 NTP 服务器（0.3.4）
 
 ## 1. 定位
 
@@ -9,7 +9,7 @@
 
 | 项 | 值 |
 |---|---|
-| 镜像（amd64） | `repo.local.com/ntpsrv:0.3.3`、`registry.cn-hangzhou.aliyuncs.com/sanwenjing/ntpsrv:0.3.3` |
+| 镜像（amd64） | `repo.local.com/ntpsrv:0.3.4`、`registry.cn-hangzhou.aliyuncs.com/sanwenjing/ntpsrv:0.3.4` |
 | 底座 | `repo.local.com/alpine:v3.23`（内网源，无 glibc） |
 | 体积 | amd64 **42.4MB**；armv7 **28.4MB**；arm64 **37.0MB** |
 | 日志 | 全部走 stdout → `docker logs`；compose 里封顶 `1m × 3`。`/data` 下不写任何日志（0.3.3 起） |
@@ -79,7 +79,7 @@ docker exec ntpsrv php83 /html/cli.php policy standalone # 应急切纯内网模
 
 ## 4.6 armv7（玩客云）版本
 
-镜像：`repo.local.com/ntpsrv:0.3.3-armv7`（28.4MB，`arch=arm variant=v7`）。
+镜像：`repo.local.com/ntpsrv:0.3.4-armv7`（28.4MB，`arch=arm variant=v7`）。
 
 **它和 amd64 版的唯一源码差异是构建方式**：玩客云的 Amlogic S805 是 32 位 ARMv7，而这台构建机
 拉不到 docker hub、装不了 qemu，任何 `RUN` 里执行 arm 二进制都会直接失败。所以 armv7 版走
@@ -98,14 +98,14 @@ armv7 上 PHP 的 `int` 就是 32 位，`(int)` 与 `unpack('N')` 都会溢出�
 
 ```sh
 # 在玩客云上
-docker pull repo.local.com/ntpsrv:0.3.3-armv7
+docker pull repo.local.com/ntpsrv:0.3.4-armv7
 docker run -d --name ntpsrv --network host \
   -e TZ=Asia/Shanghai -e WEB_PORT=8088 \
   -v /srv/ntpsrv:/data --restart unless-stopped \
-  repo.local.com/ntpsrv:0.3.3-armv7
+  repo.local.com/ntpsrv:0.3.4-armv7
 ```
 
-arm64（aarch64）版同理，脚本 `build-arm64.sh`，镜像 `:0.3.3-arm64`。
+arm64（aarch64）版同理，脚本 `build-arm64.sh`，镜像 `:0.3.4-arm64`。
 
 armv7 版的 image 里 `/etc/apk/repositories` 仍指向 alpine 官方 CDN（内网 apk 镜像没有 armv7 索引），
 纯离线环境下容器内 `apk add` 用不了，但运行不需要它。
@@ -185,7 +185,7 @@ docker exec ntpsrv php83 /html/cli.php recovery
 | `MANUAL_HOLDOFF_SEC` | `2` | 偏差 ≤ 此值且上游正常时自动让位（`standalone` 下） |
 | `MANUAL_MAX_ABS` | `86400` | 手动偏移绝对值上限（秒） |
 | `DATA_DIR` | `/srv/ntpsrv` | 宿主数据目录 |
-| `IMAGE` | `repo.local.com/ntpsrv:0.3.3` | 升级/回滚改这个 |
+| `IMAGE` | `repo.local.com/ntpsrv:0.3.4` | 升级/回滚改这个 |
 | `TZ` | `Asia/Shanghai` | 大屏时区与日志时间 |
 
 默认上游（不加 prefer）：`ntp.ntsc.ac.cn`、`ntp.aliyun.com`、`ntp1.aliyun.com`、`cn.pool.ntp.org`。
@@ -215,6 +215,7 @@ docker exec ntpsrv php83 /html/cli.php recovery
 19. **交叉装 armv7 包时 `apk` 的信任链**：① `--keys-dir` 是相对 `--root` 解析的，公钥必须先放进目标 rootfs；② 底包 `/etc/apk/keys` 只有 3 把，而 3.23 的 armv7 索引是 `616adfeb` 签的，缺这把就一路 `UNTRUSTED signature`、报"no such package"；③ 完整 14 把钥匙在 `alpine-keys` 包的 `/usr/share/apk/keys` 下，不在它的 `/etc/apk/keys`。
 20. **日志落在 `/data` + docker json-file 默认无上限**（0.3.2 及以前）：gate 输出重定向到 `/data/log/gate.log` 无轮转，上游抖动时 10 小时写出 50KB；`docker run` 不配 `--log-opt` 时 stdout 也不封顶（10 小时 260KB，其中 77% 是 healthz 的 nginx 访问日志）。0.3.3 起：gate 走 stdout、healthz 关访问日志、compose 配 `max-size/max-file`，宿主机 daemon.json 再兜一层。
 21. **`/run` 在容器里不是 tmpfs**：它是 overlay 可写层，写进去照样落盘。要内存盘得用 `/dev/shm`（docker 默认挂 64MB tmpfs）或在 compose 里显式 `tmpfs:`。`state.json` 因此放 `/dev/shm/ntpsrv/`。
+22. **看门狗用 `pgrep -f` 判活会误判一次**：`php83 gate.php &` 之后立刻 `pgrep -f gate.php`，子进程可能还没 exec（命令行还是父 shell）→ 判"gate 没了"→ 再拉一个，结果每次启动都跑着**两个 gate**（0.3.3 及以前，docker logs 里能看到两条 `gate up` / `gate OPEN`）。正解：`GATE_PID=$!` + `kill -0 "$GATE_PID"`，与 chronyd 同一写法。0.3.4 修。
 
 ## 9. 已知取舍
 
@@ -229,7 +230,7 @@ docker exec ntpsrv php83 /html/cli.php recovery
 - 面板不做 HTTPS；仅限内网，要暴露就前面加反代。
 - **`standalone` 下没有"真理"**：时间来自宿主时钟自由运行 + drift 修正，会漂。它解决的是"没有外网也要有个能对上号的时钟"，不是"高精度"。
 - **手动偏移是"整段平移"**：授出去的时间与真实时间之间是固定差值，不修正宿主的漂移速率。要长期准确，还是得让它偶尔连一次上游。
-- 镜像已推两处：内网 `repo.local.com/ntpsrv:0.3.3`、阿里云 `registry.cn-hangzhou.aliyuncs.com/sanwenjing/ntpsrv:0.3.3`；armv7 / arm64 版同样两处都有（`0.3.3-armv7`、`0.3.3-arm64`）。源码在 `github.com/sanwenjing/maintenceSh` 的 `Docker/ntpsrv/`。
+- 镜像已推两处：内网 `repo.local.com/ntpsrv:0.3.4`、阿里云 `registry.cn-hangzhou.aliyuncs.com/sanwenjing/ntpsrv:0.3.4`；armv7 / arm64 版同样两处都有（`0.3.4-armv7`、`0.3.4-arm64`）。源码在 `github.com/sanwenjing/maintenceSh` 的 `Docker/ntpsrv/`。
 - **日志只留 `docker logs`、封顶 3MB**：滚动掉的旧日志就没了，没有旁路写盘或归档（0.3.3 权衡，见「日志与封顶」）。要留档请宿主机接日志收集。
 - **容器重建后门控状态有几秒空窗**：`state.json` 在内存盘，重建后前 ~5 秒 `/healthz` 的 `gate.reported_at` 为 0、`stale_sec` 为 null；docker 探活的 `start-period 60s` 覆盖了它。
 - **armv7 / arm64 版共用一套源码**，只是构建方式不同（交叉装包），行为差异见 4.6。

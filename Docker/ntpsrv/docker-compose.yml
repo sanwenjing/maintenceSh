@@ -1,6 +1,6 @@
 services:
   ntpsrv:
-    image: ${IMAGE:-repo.local.com/ntpsrv:0.3.3}
+    image: ${IMAGE:-repo.local.com/ntpsrv:0.3.4}
     container_name: ntpsrv
     restart: unless-stopped
     # 容器日志只有这一份（nginx 访问日志、php-fpm error_log、chronyd syslog、gate 日志全走 stdout）。

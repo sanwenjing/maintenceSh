@@ -8,6 +8,7 @@
 """
 import hashlib
 import hmac
+import html
 import json
 import os
 import pwd
@@ -24,7 +25,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 # ---------------------------------------------------------------- paths / const
-REPO_ROOT = os.environ.get("REPO_ROOT", "/data/repo")
 CACHE_DIR = os.environ.get("CACHE_DIR", "/data/cache")
 CONFIG_DIR = os.environ.get("CONFIG_DIR", "/data/config")
 NGINX_MAIN = os.environ.get("NGINX_MAIN", "/etc/nginx/nginx.conf")
@@ -178,6 +178,12 @@ CHANNEL_TEMPLATES = [
          probe_path="/v3.23/main/armv7/APKINDEX.tar.gz",
          desc="Alpine apk 仓库（v3.23），支持 armv7 玩客云等设备",
          snippets=[("Alpine apk", "echo \"{BASE}/alpine/v3.23/main\" >> /etc/apk/repositories\necho \"{BASE}/alpine/v3.23/community\" >> /etc/apk/repositories\napk update")]),
+    _tpl("kwrt", "KWRT (OpenWrt 25.12)", "/kwrt/", [
+            "https://dl.openwrt.ai/releases/25.12",
+         ], meta_pattern=r"(^|/)Packages(\.gz|\.sha256|\.sig)?$", meta_ttl=30, artifact_ttl=0,
+         probe_path="/packages/arm_cortex-a5_vfpv4/base/Packages",
+         desc="KWRT / OpenWrt 25.12 固件与 ipk 按需缓存（Packages 元数据 30 分钟刷新，ipk 永久缓存）",
+         snippets=[("opkg feeds（arm_cortex-a5_vfpv4 示例）", "src/gz kwrt_base {BASE}/kwrt/packages/arm_cortex-a5_vfpv4/base\nsrc/gz kwrt_packages {BASE}/kwrt/packages/arm_cortex-a5_vfpv4/packages\nsrc/gz kwrt_luci {BASE}/kwrt/packages/arm_cortex-a5_vfpv4/luci\nsrc/gz kwrt_routing {BASE}/kwrt/packages/arm_cortex-a5_vfpv4/routing\nsrc/gz kwrt_video {BASE}/kwrt/packages/arm_cortex-a5_vfpv4/video\nsrc/gz kwrt_kiddin9 {BASE}/kwrt/packages/arm_cortex-a5_vfpv4/kiddin9")]),
     _tpl("termux", "Termux (Android)", "/termux/", [
             "https://packages.termux.dev/apt/termux-main",
             "https://mirrors.tuna.tsinghua.edu.cn/termux/apt/termux-main",
@@ -376,7 +382,7 @@ def build_default_settings():
         ch.pop("enabled_default", None)
         ch["enabled"] = bool(t.get("enabled_default", True))
         channels.append(ch)
-    return {"cache": {"max_size_mb": 30720, "inactive_days": 0}, "channels": channels}
+    return {"schema": 3, "cache": {"max_size_mb": 30720, "inactive_days": 0}, "channels": channels}
 
 
 DEFAULT_SETTINGS = build_default_settings()
@@ -413,7 +419,7 @@ def validate_settings(s):
     c = s.get("cache")
     if not isinstance(c, dict):
         return None, "cache must be an object"
-    out = {"cache": {}, "channels": []}
+    out = {"schema": 3, "cache": {}, "channels": []}
     for k, (lo, hi) in (("max_size_mb", (100, 204800)), ("inactive_days", (0, 36500))):
         v = c.get(k)
         if isinstance(v, bool) or not isinstance(v, int):
@@ -510,6 +516,7 @@ def _migrate_v1(old):
         if u not in ups:
             ups.append(u)
     return {
+        "schema": 3,
         "cache": {"max_size_mb": int(cache.get("max_size_mb", 30720)),
                   "inactive_days": int(cache.get("inactive_days", 30))},
         "channels": [{
@@ -673,6 +680,72 @@ def health_snapshot():
 
 # ---------------------------------------------------------------- nginx config rendering
 
+def _kwrt_template_channel():
+    t = next(x for x in CHANNEL_TEMPLATES if x["id"] == "kwrt")
+    ch = dict(t)
+    ch.pop("desc", None)
+    ch.pop("snippets", None)
+    ch.pop("enabled_default", None)
+    ch["enabled"] = True
+    return ch
+
+
+def _migrate_v3_kwrt(raw, norm):
+    """One-time upgrade: add the built-in kwrt channel to pre-v3 settings."""
+    if isinstance(raw, dict) and isinstance(raw.get("schema"), int) and raw["schema"] >= 3:
+        return norm, False
+    if any(ch.get("id") == "kwrt" or ch.get("prefix", "").startswith("/kwrt/") or "/kwrt/".startswith(ch.get("prefix", ""))
+           for ch in norm["channels"]):
+        return norm, False
+    norm["channels"].append(_kwrt_template_channel())
+    return norm, True
+
+
+def _write_index_page(s):
+    rows = []
+    for ch in s.get("channels", []):
+        if not ch.get("enabled"):
+            continue
+        prefix = html.escape(ch["prefix"], quote=True)
+        label = html.escape(ch.get("label") or ch["id"])
+        cid = html.escape(ch["id"])
+        rows.append('<li><a href="%s">%s</a><span class="p">%s</span><span class="c">%s</span></li>' % (prefix, label, prefix, cid))
+    body = "\n".join(rows) or '<li class="empty">当前没有启用任何通道</li>'
+    page = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>仓库缓存站</title>
+<style>
+:root{color-scheme:dark}body{margin:0;background:#060a17;color:#e8eeff;font:14px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:760px;margin:8vh auto;padding:0 20px}h1{font-size:28px;margin:0 0 6px;letter-spacing:.02em}
+p.sub{color:#8ea0c9;margin:0 0 22px}.card{border:1px solid rgba(130,150,220,.18);background:rgba(15,23,45,.72);border-radius:16px;padding:18px 20px}
+ul{list-style:none;margin:0;padding:0}li{display:flex;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid rgba(130,150,220,.1)}li:last-child{border-bottom:0}
+a{color:#22d3ee;text-decoration:none;font-weight:600}a:hover{text-decoration:underline}.p{color:#8ea0c9;font-family:ui-monospace,monospace;font-size:12.5px}.c{margin-left:auto;color:#8ea0c9;font-family:ui-monospace,monospace;font-size:12px}
+.foot{margin-top:16px;color:#8ea0c9;font-size:12.5px}.foot a{font-weight:400}
+</style></head><body><main>
+<h1>仓库缓存站</h1><p class="sub">通用包管理器按需缓存 · REPO-CACHE</p>
+<div class="card"><ul>
+%s
+</ul></div>
+<p class="foot">按通道前缀访问对应仓库，未启用的路径返回 404。管理后台：<a href="/_admin/">/_admin/</a></p>
+</main></body></html>
+""" % body
+    path = os.path.join(CACHE_DIR, "index.html")
+    fd, tmp = tempfile.mkstemp(prefix=".index.html.tmp.", dir=CACHE_DIR)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(page)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
 def render_nginx_conf(s):
     c = s["cache"]
     inactive = PERMANENT_D if c["inactive_days"] == 0 else "%dd" % c["inactive_days"]
@@ -691,12 +764,16 @@ def render_nginx_conf(s):
     A("    listen %d default_server;" % PUBLIC_PORT)
     A("    server_name _;")
     A("    set $rc_orig_uri $uri;")
-    A("    root %s;" % REPO_ROOT)
-    A("    autoindex on;")
-    A("    autoindex_exact_size off;")
     A("    client_max_body_size 1m;")
     A("    access_log /dev/stdout;")
     A("    access_log %s rc_stats buffer=32k flush=5s;" % STATS_LOG)
+    A("")
+    A("    location = / {")
+    A("        root %s;" % CACHE_DIR)
+    A("        default_type text/html;")
+    A("        try_files /index.html =404;")
+    A("        add_header Cache-Control \"no-store\";")
+    A("    }")
     A("")
     A("    location = /healthz {")
     A("        access_log /dev/stdout;")
@@ -796,7 +873,7 @@ def render_nginx_conf(s):
                 A("")
 
     A("    location / {")
-    A("        try_files $uri $uri/ =404;")
+    A("        return 404;")
     A("    }")
     A("}")
     A("")
@@ -887,6 +964,10 @@ def apply_settings(candidate):
             atomic_write_json(SETTINGS_FILE, norm, 0o644)
             settings = norm
             settings_rev += 1
+            try:
+                _write_index_page(norm)
+            except OSError as e:
+                log("index page write failed: %s" % e)
             ensure_cache_dirs()
             if nginx_proc is not None and nginx_proc.poll() is None:
                 rok, rout = nginx_reload()
@@ -1720,9 +1801,6 @@ def _scan_stats_log():
             t["req"] += 1
             hb = hours.setdefault(hour, {"hit": 0, "miss": 0, "local": 0})
             if c == "":
-                t["local"] += 1
-                t["bytes_local"] += b
-                hb["local"] += 1
                 continue
             ch_id = _chan_for_uri(uri)
             if ch_id is None:
@@ -1832,7 +1910,7 @@ def build_stats_payload():
         key = time.strftime("%Y-%m-%dT%H", lt)
         hb = hours.get(key, {})
         series.append({"h": time.strftime("%H", lt), "hit": hb.get("hit", 0),
-                       "miss": hb.get("miss", 0), "local": hb.get("local", 0)})
+                       "miss": hb.get("miss", 0)})
     lookups = t["hit"] + t["miss"]
     files, used = cache_usage()
     max_bytes = max_total_mb * 1048576
@@ -1867,7 +1945,6 @@ def chown_nginx(path):
 def ensure_dirs():
     os.makedirs(CONFIG_DIR, exist_ok=True)
     os.makedirs(CACHE_DIR, exist_ok=True)
-    os.makedirs(REPO_ROOT, exist_ok=True)
     os.makedirs("/run/nginx", exist_ok=True)
     os.makedirs(os.path.dirname(NGINX_CONF), exist_ok=True)
     os.makedirs(STATS_DIR, exist_ok=True)
@@ -1951,9 +2028,14 @@ def main():
         if err:
             log("stored settings invalid (%s), falling back to defaults" % err)
             norm, _ = validate_settings(DEFAULT_SETTINGS)
-    raw = norm
-    settings = raw
+        else:
+            norm, migrated = _migrate_v3_kwrt(raw, norm)
+            if migrated:
+                atomic_write_json(SETTINGS_FILE, norm, 0o644)
+                log("settings migrated to schema 3: added built-in kwrt channel")
+    settings = norm
     settings_rev = 1
+    _write_index_page(settings)
     ensure_cache_dirs()
     with open(NGINX_CONF, "w", encoding="utf-8") as f:
         f.write(render_nginx_conf(settings))
@@ -2254,7 +2336,7 @@ PAGE_APP = _shell("管理 · 仓库缓存站", """
     <div class="card" style="margin-bottom:0">
       <h2>近 24 小时请求趋势 <span class="hint">按小时聚合</span></h2>
       <div id="chart-hours"></div>
-      <div class="legend"><span><i style="background:#22d3ee"></i>缓存命中 HIT</span><span><i style="background:#f59e0b"></i>回源 MISS</span><span><i style="background:#64748b"></i>本地仓库静态</span></div>
+      <div class="legend"><span><i style="background:#22d3ee"></i>缓存命中 HIT</span><span><i style="background:#f59e0b"></i>回源 MISS</span></div>
     </div>
     <div class="card" style="margin-bottom:0">
       <h2>各通道缓存分布 <span class="hint">按占用空间</span></h2>
@@ -2295,7 +2377,7 @@ PAGE_APP = _shell("管理 · 仓库缓存站", """
 
   <div class="card">
     <h2>缓存控制 <span class="hint">已缓存内容随时可丢弃，后续请求自动回源</span></h2>
-    <div class="row"><button class="ghost danger" onclick="purge()">清空全部缓存</button><span id="pm" class="msg"></span><span class="hint" style="color:var(--muted);font-size:12px">只清空缓存目录，不动本地仓库文件与配置</span></div>
+    <div class="row"><button class="ghost danger" onclick="purge()">清空全部缓存</button><span id="pm" class="msg"></span><span class="hint" style="color:var(--muted);font-size:12px">只清空缓存目录，不动配置；后续请求自动回源</span></div>
   </div>
 
   <div class="card">
@@ -2373,18 +2455,18 @@ function renderStats(st,ss){
   E('h-bar').style.width=Math.min(100,ss.cached.used_pct||0)+'%';
   E('h-used-sub').textContent='总上限 '+(ss.cached.max_size_mb>=1024?(ss.cached.max_size_mb/1024).toFixed(0)+' GB':ss.cached.max_size_mb+' MB')+' · 已用 '+(ss.cached.used_pct||0)+'%';
   E('h-saved').textContent=fmtBytes(ss.saved_bytes);
-  E('h-saved-sub').textContent='命中 '+ss.totals.hit+' 次 · 回源 '+ss.totals.miss+' 次 · 本地 '+ss.totals.local+' 次';
+  E('h-saved-sub').textContent='命中 '+ss.totals.hit+' 次 · 回源 '+ss.totals.miss+' 次';
   const ng=st.nginx.running;
   E('h-svc').innerHTML='<span class="pill '+(ng?'ok':'err')+'"><span class="dot"></span>'+(ng?'nginx 运行中':'nginx 已停止')+'</span> <span class="pill gray">'+esc(st.build.build_id||'dev')+' · '+esc(String(st.build.commit||'').slice(0,10))+' · 已运行 '+fmtDur(st.uptime_sec)+'</span>';
   const s=ss.series||[];
-  const max=Math.max(1,...s.map(x=>x.hit+x.miss+x.local));
+  const max=Math.max(1,...s.map(x=>x.hit+x.miss));
   const W=640,Hh=170,pad=18,bw=W/s.length;
   let bars='';
   s.forEach((x,i)=>{
     const bx=i*bw+pad*0.15, ww=bw*0.7;
     let y=Hh-pad;
-    const seg=(v,col)=>{if(v<=0)return;const h=v/max*(Hh-pad*2);y-=h;bars+='<rect x="'+bx.toFixed(1)+'" y="'+y.toFixed(1)+'" width="'+ww.toFixed(1)+'" height="'+h.toFixed(1)+'" rx="2" fill="'+col+'"><title>'+x.h+'时 命中'+x.hit+' 回源'+x.miss+' 本地'+x.local+'</title></rect>';};
-    seg(x.local,'#64748b');seg(x.miss,'#f59e0b');seg(x.hit,'#22d3ee');
+    const seg=(v,col)=>{if(v<=0)return;const h=v/max*(Hh-pad*2);y-=h;bars+='<rect x="'+bx.toFixed(1)+'" y="'+y.toFixed(1)+'" width="'+ww.toFixed(1)+'" height="'+h.toFixed(1)+'" rx="2" fill="'+col+'"><title>'+x.h+'时 命中'+x.hit+' 回源'+x.miss+'</title></rect>';};
+    seg(x.miss,'#f59e0b');seg(x.hit,'#22d3ee');
   });
   let grid='';
   for(let g=0;g<=2;g++){const gy=pad+g*(Hh-pad*2)/2;grid+='<line x1="'+pad+'" x2="'+(W-pad)+'" y1="'+gy+'" y2="'+gy+'" stroke="rgba(130,150,220,.12)" stroke-dasharray="3 4"/>';}

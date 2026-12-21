@@ -129,7 +129,7 @@ docker exec frpc wget -qO- http://127.0.0.1:7400/api/status
 |---|---|---|
 | `FRP_API_URL` | 空 | 后台 `hostadd.php` 绝对地址；空则纯转发、不上报 |
 | `FRP_API_KEY` | 空 | 设备 Key `hk_xxx`，scope=agent，绑定 hostname |
-| `FRP_HOSTNAME` | 容器 hostname | 必须与 Key 绑定的主机名一致，不一致时**拒绝上报**并打日志 |
+| `FRP_HOSTNAME` | 容器 hostname | 上报时带的主机名；须与 Key 绑定的主机名一致，但 agent 不做本地拦截，不一致也照常上报，由后台返回 403 拒绝 |
 | `FRP_SERVER_ID` | 0 | 当前连接的服务端 id（上报给后台用） |
 | `FRP_SERVER_ADDR` | 空（首次启动必填） | frps 地址，仅用于生成首份配置 |
 | `FRP_SERVER_PORT` | 7000 | frps 端口 |

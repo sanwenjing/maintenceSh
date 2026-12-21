@@ -42,7 +42,7 @@ database:
     path: {{.DataDir}}/db.sqlite
     write_ahead_log: true
     wal_autocheckpoint: 1000
-# Keep policy.path empty in v0.1: no ACL file means Headscale's per-user
+# Keep policy.path empty: no ACL file means Headscale's per-user
 # borders stay active, which is what isolates each network (one Headscale user).
 # Setting a policy with an empty "acls" section would allow all traffic.
 policy:

@@ -112,17 +112,23 @@ type networkView struct {
 }
 
 type networkDetail struct {
-	ID         string
-	Name       string
-	OwnerName  string
-	HSUser     string
-	ServerURL  string
-	CreatedAt  string
-	IsAdmin    bool
-	CanDelete  bool
-	Nodes      []nodeView
-	Keys       []keyView
+	ID                string
+	Name              string
+	OwnerName         string
+	HSUser            string
+	ServerURL         string
+	CreatedAt         string
+	IsAdmin           bool
+	CanDelete         bool
+	Nodes             []nodeView
+	Keys              []keyView // active keys only
+	HistoryKeys       []keyView // inactive keys, newest first, capped for display
+	HistoryTotal      int
+	HistoryOlderCount int
+	ShowClearConfirm  bool
 }
+
+const maxHistoryKeys = 20
 
 type nodeView struct {
 	ID         uint64
@@ -321,6 +327,9 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("POST /admin/networks/{id}/nodes/delete", a.auth(a.handleNodeDelete))
 	mux.HandleFunc("POST /admin/networks/{id}/keys", a.auth(a.handleKeyCreate))
 	mux.HandleFunc("POST /admin/networks/{id}/keys/expire", a.auth(a.handleKeyExpire))
+	mux.HandleFunc("POST /admin/networks/{id}/keys/delete", a.auth(a.handleKeyDelete))
+	mux.HandleFunc("GET /admin/networks/{id}/keys/clear", a.auth(a.handleKeysClearConfirm))
+	mux.HandleFunc("POST /admin/networks/{id}/keys/clear", a.auth(a.handleKeysClear))
 	mux.HandleFunc("POST /admin/networks/{id}/auth", a.auth(a.handleAuthAction))
 
 	mux.HandleFunc("GET /admin/users", a.auth(a.adminOnly(a.handleUsersGet)))
@@ -1368,7 +1377,7 @@ func (a *App) buildNetworkDetail(r *http.Request, user *User, net *Network) (*ne
 	nd.CanDelete = len(nd.Nodes) == 0
 
 	now := time.Now()
-	var kvs []keyView
+	var activeKeys, historyKeys []keyView
 	for _, k := range keys {
 		if k.User == nil || k.User.Name != net.HSUser {
 			continue
@@ -1381,17 +1390,19 @@ func (a *App) buildNetworkDetail(r *http.Request, user *User, net *Network) (*ne
 			typ += " · 临时"
 		}
 		exp := k.Expiration.time()
-		status, class, active := "有效", "green", true
-		if !exp.IsZero() && !now.Before(exp) {
-			status, class, active = "已过期", "gray", false
-		} else if !k.Reusable && k.Used {
-			status, class, active = "已使用", "gray", false
+		active := preAuthKeyActive(k, now)
+		status, class := "有效", "green"
+		if !active {
+			status, class = "已使用", "gray"
+			if !exp.IsZero() && !now.Before(exp) {
+				status, class = "已过期", "gray"
+			}
 		}
 		masked := k.Key
 		if masked == "" {
 			masked = "(无)"
 		}
-		kvs = append(kvs, keyView{
+		kv := keyView{
 			ID:          k.ID,
 			MaskedKey:   masked,
 			Type:        typ,
@@ -1400,10 +1411,22 @@ func (a *App) buildNetworkDetail(r *http.Request, user *User, net *Network) (*ne
 			CreatedAt:   fmtTime(k.CreatedAt.time()),
 			ExpiresAt:   fmtTime(exp),
 			Active:      active,
-		})
+		}
+		if active {
+			activeKeys = append(activeKeys, kv)
+		} else {
+			historyKeys = append(historyKeys, kv)
+		}
 	}
-	sort.Slice(kvs, func(i, j int) bool { return kvs[i].ID > kvs[j].ID })
-	nd.Keys = kvs
+	sort.Slice(activeKeys, func(i, j int) bool { return activeKeys[i].ID > activeKeys[j].ID })
+	sort.Slice(historyKeys, func(i, j int) bool { return historyKeys[i].ID > historyKeys[j].ID })
+	nd.Keys = activeKeys
+	nd.HistoryTotal = len(historyKeys)
+	if len(historyKeys) > maxHistoryKeys {
+		nd.HistoryOlderCount = len(historyKeys) - maxHistoryKeys
+		historyKeys = historyKeys[:maxHistoryKeys]
+	}
+	nd.HistoryKeys = historyKeys
 	return nd, nil
 }
 
@@ -1613,6 +1636,70 @@ func (a *App) handleKeyExpire(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.redirectFlash(w, r, "/admin/networks/"+net.ID+"#keys", "ok", "预授权 Key 已作废。")
+}
+
+func (a *App) handleKeyDelete(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	user, net, ok := a.loadNetworkForUser(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
+	keyID, err := strconv.ParseUint(strings.TrimSpace(r.PostFormValue("key_id")), 10, 64)
+	if err != nil || keyID == 0 {
+		a.renderNetworkPage(w, r, user, net, http.StatusBadRequest, "预授权 Key 编号无效。", nil)
+		return
+	}
+	if err := a.hs.DeleteKey(r.Context(), net.HSUser, keyID); err != nil {
+		a.renderNetworkPage(w, r, user, net, http.StatusBadRequest, "删除预授权 Key 失败："+err.Error(), nil)
+		return
+	}
+	log.Printf("audit action=key_delete actor=%s network=%s key_id=%d ip=%s result=ok", user.Username, net.ID, keyID, a.clientIP(r))
+	a.redirectFlash(w, r, "/admin/networks/"+net.ID+"#keys", "ok", "历史预授权 Key 已删除。")
+}
+
+func (a *App) handleKeysClearConfirm(w http.ResponseWriter, r *http.Request) {
+	user, net, ok := a.loadNetworkForUser(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
+	nd, err := a.buildNetworkDetail(r, user, net)
+	if err != nil {
+		a.renderError(w, r, http.StatusBadGateway, "读取网络数据失败："+err.Error(), user)
+		return
+	}
+	if nd.HistoryTotal == 0 {
+		a.redirectFlash(w, r, "/admin/networks/"+net.ID+"#keys", "ok", "当前没有可清理的历史 Key。")
+		return
+	}
+	nd.ShowClearConfirm = true
+	d := a.basePage(r, net.Name)
+	d.ActiveNav = "dashboard"
+	d.Network = nd
+	a.render(w, r, http.StatusOK, "network", d)
+}
+
+func (a *App) handleKeysClear(w http.ResponseWriter, r *http.Request) {
+	_ = r.ParseForm()
+	user, net, ok := a.loadNetworkForUser(w, r, r.PathValue("id"))
+	if !ok {
+		return
+	}
+	deleted, err := a.hs.DeleteInactiveKeys(r.Context(), net.HSUser)
+	if err != nil {
+		log.Printf("audit action=key_clear actor=%s network=%s deleted=%d ip=%s result=partial_or_error err=%q", user.Username, net.ID, deleted, a.clientIP(r), err.Error())
+		if deleted > 0 {
+			a.redirectFlash(w, r, "/admin/networks/"+net.ID+"#keys", "error", fmt.Sprintf("已清理 %d 个失效 Key，但后续删除失败：%v", deleted, err))
+			return
+		}
+		a.renderNetworkPage(w, r, user, net, http.StatusBadGateway, "清空历史 Key 失败："+err.Error(), nil)
+		return
+	}
+	if deleted == 0 {
+		a.redirectFlash(w, r, "/admin/networks/"+net.ID+"#keys", "ok", "当前没有可清理的历史 Key。")
+		return
+	}
+	log.Printf("audit action=key_clear actor=%s network=%s deleted=%d ip=%s result=ok", user.Username, net.ID, deleted, a.clientIP(r))
+	a.redirectFlash(w, r, "/admin/networks/"+net.ID+"#keys", "ok", fmt.Sprintf("已清理 %d 个历史预授权 Key。", deleted))
 }
 
 var authIDRe = regexp.MustCompile(`^hskey-authreq-[A-Za-z0-9_-]{24}$`)

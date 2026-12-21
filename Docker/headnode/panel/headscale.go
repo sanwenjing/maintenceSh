@@ -246,6 +246,74 @@ func (h *HSClient) listPreAuthKeysUnlocked(ctx context.Context) ([]hsPreAuthKey,
 	return keys, nil
 }
 
+// preAuthKeyActive mirrors the panel's display rule: a key is usable unless it
+// has expired or it is a one-time key that has already been consumed.
+func preAuthKeyActive(k hsPreAuthKey, now time.Time) bool {
+	if exp := k.Expiration.time(); !exp.IsZero() && !now.Before(exp) {
+		return false
+	}
+	if !k.Reusable && k.Used {
+		return false
+	}
+	return true
+}
+
+// DeleteKey removes an already inactive preauth key that belongs to hsUser.
+// Active keys must be expired first so a single click cannot revoke a key that
+// is still in use.
+func (h *HSClient) DeleteKey(ctx context.Context, hsUser string, keyID uint64) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	keys, err := h.listPreAuthKeysUnlocked(ctx)
+	if err != nil {
+		return err
+	}
+	var target *hsPreAuthKey
+	for i := range keys {
+		if keys[i].ID == keyID {
+			if keys[i].User == nil || keys[i].User.Name != hsUser {
+				return errors.New("预授权 Key 不存在或不属于该网络")
+			}
+			target = &keys[i]
+			break
+		}
+	}
+	if target == nil {
+		return errors.New("预授权 Key 不存在或不属于该网络")
+	}
+	if preAuthKeyActive(*target, time.Now()) {
+		return errors.New("该预授权 Key 仍可用，请先作废再删除")
+	}
+	_, err = h.run(ctx, false, "--force", "preauthkeys", "delete", "-i", strconv.FormatUint(keyID, 10))
+	return err
+}
+
+// DeleteInactiveKeys deletes every used/expired key belonging to hsUser.
+// It returns how many keys were removed even when a later deletion fails.
+func (h *HSClient) DeleteInactiveKeys(ctx context.Context, hsUser string) (int, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	keys, err := h.listPreAuthKeysUnlocked(ctx)
+	if err != nil {
+		return 0, err
+	}
+	now := time.Now()
+	deleted := 0
+	for _, k := range keys {
+		if k.User == nil || k.User.Name != hsUser {
+			continue
+		}
+		if preAuthKeyActive(k, now) {
+			continue
+		}
+		if _, err := h.run(ctx, false, "--force", "preauthkeys", "delete", "-i", strconv.FormatUint(k.ID, 10)); err != nil {
+			return deleted, fmt.Errorf("#%d: %v", k.ID, err)
+		}
+		deleted++
+	}
+	return deleted, nil
+}
+
 func (h *HSClient) CreatePreAuthKey(ctx context.Context, userID uint64, reusable, ephemeral bool, expiration string) (*hsPreAuthKey, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()

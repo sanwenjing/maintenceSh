@@ -88,6 +88,17 @@
     <button class="btn btn-primary" type="submit">生成预授权 Key</button>
   </form>
   <div class="notice-box small" style="margin-top:0;margin-bottom:14px">设备端命令：<code>tailscale up --login-server={{.Network.ServerURL}} --authkey=&lt;KEY&gt;</code>。使用某个网络的 Key 注册的设备会自动归属该网络。</div>
+  {{if .Network.ShowClearConfirm}}
+  <div class="warn-box">
+    <strong>确认清空历史 Key？</strong> 将删除本网络全部 {{.Network.HistoryTotal}} 条已使用或已过期的预授权 Key。已注册设备不受影响，删除后不可恢复。
+    <div class="actions-row" style="margin-top:10px">
+      <form method="post" action="/admin/networks/{{.Network.ID}}/keys/clear" style="display:inline">
+        <button class="btn btn-danger btn-sm" type="submit">确认清空（{{.Network.HistoryTotal}} 条）</button>
+      </form>
+      <a class="btn btn-sm" href="/admin/networks/{{.Network.ID}}#keys">取消</a>
+    </div>
+  </div>
+  {{end}}
   {{if .Network.Keys}}
   <div class="table-wrap">
     <table>
@@ -101,12 +112,10 @@
           <td><span class="badge badge-{{.StatusClass}}">{{.Status}}</span></td>
           <td class="muted">{{.ExpiresAt}}</td>
           <td style="text-align:right">
-            {{if .Active}}
             <form method="post" action="/admin/networks/{{$.Network.ID}}/keys/expire" style="display:inline">
               <input type="hidden" name="key_id" value="{{.ID}}">
               <button class="btn btn-sm btn-danger-ghost" type="submit">作废</button>
             </form>
-            {{else}}<span class="muted small">—</span>{{end}}
           </td>
         </tr>
       {{end}}
@@ -114,7 +123,38 @@
     </table>
   </div>
   {{else}}
-  <div class="empty">还没有预授权 Key。</div>
+  <div class="empty">当前没有可用的预授权 Key。</div>
+  {{end}}
+  {{if .Network.HistoryKeys}}
+  <details style="margin-top:16px">
+    <summary style="cursor:pointer;font-weight:600;color:#475569">历史 Key（共 {{.Network.HistoryTotal}} 条，显示最近 {{len .Network.HistoryKeys}} 条）</summary>
+    <div class="table-wrap" style="margin-top:10px">
+      <table>
+        <thead><tr><th>ID</th><th>Key</th><th>类型</th><th>状态</th><th>到期时间</th><th style="text-align:right">操作</th></tr></thead>
+        <tbody>
+        {{range .Network.HistoryKeys}}
+          <tr>
+            <td>#{{.ID}}</td>
+            <td><code>{{.MaskedKey}}</code></td>
+            <td>{{.Type}}</td>
+            <td><span class="badge badge-{{.StatusClass}}">{{.Status}}</span></td>
+            <td class="muted">{{.ExpiresAt}}</td>
+            <td style="text-align:right">
+              <form method="post" action="/admin/networks/{{$.Network.ID}}/keys/delete" style="display:inline">
+                <input type="hidden" name="key_id" value="{{.ID}}">
+                <button class="btn btn-sm btn-danger-ghost" type="submit">删除</button>
+              </form>
+            </td>
+          </tr>
+        {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{if .Network.HistoryOlderCount}}<p class="muted small" style="margin:10px 0 0">另有 {{.Network.HistoryOlderCount}} 条更早记录未展示，点击“清空历史”会一并删除。</p>{{end}}
+    <div class="actions-row" style="justify-content:flex-end;margin-top:10px">
+      <a class="btn btn-sm btn-danger-ghost" href="/admin/networks/{{.Network.ID}}/keys/clear">清空历史</a>
+    </div>
+  </details>
   {{end}}
 </div>
 

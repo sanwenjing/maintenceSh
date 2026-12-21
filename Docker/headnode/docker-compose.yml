@@ -9,7 +9,7 @@ version: "2"
 
 services:
   headnode:
-    image: repo.local.com/headnode:0.1
+    image: repo.local.com/headnode:0.2
     container_name: headnode
     restart: unless-stopped
     ports:

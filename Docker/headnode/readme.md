@@ -2,7 +2,7 @@
 
 给需要自主可控 Tailscale 控制面的个人或小团队使用：一个镜像、一个容器同时提供 Headscale 控制面、内嵌 DERP/STUN 中继，以及中文 Web 管理面板。面板支持多用户、多网络隔离；每个网络对应一个独立的 Headscale 用户边界，默认注册模式为“需管理员审批”。
 
-镜像 `repo.local.com/headnode:0.1`，容器 `headnode`，目录 `/root/git/maintenceSh/Docker/headnode/`。
+镜像 `repo.local.com/headnode:0.2`，容器 `headnode`，目录 `/root/git/maintenceSh/Docker/headnode/`。
 
 ## 1. 一句话定位
 
@@ -12,7 +12,7 @@
 
 | 项 | 值 |
 |---|---|
-| 镜像 | `repo.local.com/headnode:0.1`（每次构建另打 `0.1-<commit>`） |
+| 镜像 | `repo.local.com/headnode:0.2`（每次构建另打 `0.2-<commit>`） |
 | 容器名 | `headnode` |
 | 构建目录 | `/root/git/maintenceSh/Docker/headnode/` |
 | 进程 | 面板二进制为容器 PID 1，拉起并看护 `headscale serve` 子进程 |
@@ -35,7 +35,7 @@
   - 用户管理：根管理员可切换三档注册模式（`closed` 关闭 / `approval` 需审批，默认 / `open` 开放注册）；新增用户生成 24 小时一次性激活码；审批或拒绝待审批申请；停用/启用用户。
   - 网络管理：每个用户可新建多个网络，每个网络在 Headscale 中对应独立用户，彼此不互通；支持改名、删除空网络。
   - 设备管理：设备列表（主机名、Tailscale IP、在线状态、最后在线、子网路由）；批准/取消批准子网路由；移除设备。
-  - 预授权 Key：一次性 / 可复用、1 小时 / 24 小时 / 7 天 / 30 天有效期、临时设备标记；明文只在生成时显示一次，列表脱敏，支持作废。
+  - 预授权 Key：一次性 / 可复用、1 小时 / 24 小时 / 7 天 / 30 天有效期、临时设备标记；明文只在生成时显示一次，列表脱敏，支持作废。主列表只展示当前可用 Key，已使用 / 已过期记录收进可折叠的“历史 Key”（最多展示最近 20 条），支持单条删除和确认后清空全部历史 Key。
   - 交互式注册设备：在面板粘贴 `tailscale up` 给出的注册链接或 Auth ID，可批准加入当前网络或拒绝。
 - 反向代理终止 TLS；面板自动识别 HTTPS 并设置 `Secure` Cookie。
 
@@ -66,7 +66,8 @@
 | POST | `/admin/networks/{id}/rename` / `delete` | 改名 / 删除空网络 |
 | POST | `/admin/networks/{id}/routes` | 批准或取消批准单条路由 |
 | POST | `/admin/networks/{id}/nodes/delete` | 移除设备 |
-| POST | `/admin/networks/{id}/keys` / `keys/expire` | 生成预授权 Key / 作废 Key |
+| POST | `/admin/networks/{id}/keys` / `keys/expire` / `keys/delete` | 生成预授权 Key / 作废可用 Key / 删除已失效 Key |
+| GET/POST | `/admin/networks/{id}/keys/clear` | 确认页（GET）与清空当前网络全部已失效 Key（POST） |
 | POST | `/admin/networks/{id}/auth` | 用 Auth ID 或注册链接批准 / 拒绝交互式注册 |
 | GET | `/admin/users` | 用户管理（仅根管理员） |
 | POST | `/admin/users/mode` / `create` / `{id}/approve` / `{id}/reject` / `{id}/disable` / `{id}/enable` / `{id}/invite` | 注册模式与用户操作（仅根管理员） |
@@ -82,7 +83,7 @@ docker exec headnode headnode-admin recovery
 健康检查响应示例：
 
 ```json
-{"status":"ok","service":"headnode-admin","build":"0.1","commit":"<short sha>","headscale_version":"0.29.8","headscale_ok":true,"data_dir_free_mb":25000,"registration_mode":"approval","time":"..."}
+{"status":"ok","service":"headnode-admin","build":"0.2","commit":"<short sha>","headscale_version":"0.29.8","headscale_ok":true,"data_dir_free_mb":25000,"registration_mode":"approval","time":"..."}
 ```
 
 ## 5. 目录与挂载

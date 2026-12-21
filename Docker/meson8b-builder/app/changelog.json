@@ -1,12 +1,22 @@
 [
   {
+    "version": "0.13.22",
+    "date": "2026-12-21",
+    "title": "修复刷机后红灯闪起不来",
+    "changes": [
+      "移除首启脚本在 uci-defaults 阶段调用 /etc/init.d/system reload 的那一行（kwrt 92-buildstation-defaults 与 legacy 98-brand-defaults 同步）",
+      "主机名仍由首启脚本写入 UCI 并 commit，随后正常开机的 S10system 会自动把主机名应用到内核，不需要手工 reload",
+      "避免在 S10boot 首启阶段调用运行期 init 脚本，修复 0.13.21 镜像刷入后红灯一直闪、设备起不来的问题"
+    ]
+  },
+  {
     "version": "0.13.21",
     "date": "2026-12-21",
     "title": "主机名按网卡 MAC 自动唯一",
     "changes": [
       "首次开机用「品牌/主机名前缀-网卡MAC后6位」生成主机名（留空=OpenWrt，例如 OpenWrt-A1B2C3），多台设备不再同名",
       "构建页「品牌名」改为「品牌 / 主机名前缀」并补充自动命名说明；构建任务摘要同步显示主机名规则",
-      "kwrt 与 legacy 两套底座的首启品牌模板同步更新；首启改完立即刷新 system 服务，用户后续在 LuCI 改过的主机名不会被覆盖"
+      "kwrt 与 legacy 两套底座的首启品牌模板同步更新；用户后续在 LuCI 改过的主机名不会被覆盖"
     ]
   },
   {

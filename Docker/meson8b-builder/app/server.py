@@ -537,7 +537,10 @@ def _shadow_sed(pw):
 
 
 def _hostname_lines(prefix):
-    """首启生成唯一主机名：<前缀>-<网卡MAC后6位>；读不到网卡 MAC 时退回前缀。"""
+    """首启生成唯一主机名：<前缀>-<网卡MAC后6位>；读不到网卡 MAC 时退回前缀。
+    只写 UCI + commit，绝不在这里调用 /etc/init.d/system reload：首启 uci-defaults
+    跑在 S10boot 阶段，调用运行期 init 脚本会走 procd 锁/服务路径，0.13.21 因此
+    刷机后红灯闪起不来；随后正常开机的 S10system 会把主机名应用到内核。"""
     return [
         "_pfx='%s'" % prefix.replace("'", ""),
         "_mac=$(cat /sys/class/net/eth0/address 2>/dev/null | tr -d ':')",
@@ -546,7 +549,6 @@ def _hostname_lines(prefix):
         "if [ -n \"$_mac\" ]; then _host=\"$_pfx-$_mac\"; else _host=\"$_pfx\"; fi",
         "uci -q set system.@system[0].hostname=\"$_host\"",
         "uci -q commit system",
-        "[ -x /etc/init.d/system ] && /etc/init.d/system reload >/dev/null 2>&1 || true",
     ]
 
 

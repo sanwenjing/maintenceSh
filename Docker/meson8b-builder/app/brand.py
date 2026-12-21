@@ -56,7 +56,7 @@ uci -q set system.@system[0].description='OpenWrt'
 uci -q set system.@system[0].timezone='CST-8'
 uci -q set system.@system[0].zonename='Asia/Shanghai'
 uci -q commit system
-[ -x /etc/init.d/system ] && /etc/init.d/system reload >/dev/null 2>&1 || true
+# 不在首启阶段 reload system；只写 UCI，随后正常开机的 S10system 会应用主机名
 
 uci -q set luci.main.mediaurlbase='/luci-static/argon'
 uci -q commit luci

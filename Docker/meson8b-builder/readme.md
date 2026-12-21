@@ -1,13 +1,13 @@
 # meson8b-builder（玩客云固件构建站，一个容器搞定）
 
-> 更新（2026-12-21）：当前镜像 `repo.local.com/meson8b-builder:0.13.21`，底座 `kwrt`。正文里部分内容是 0.4 时期的（本地 360 个 ipk 等已被内网镜像站取代），**最新经验见文末「0.13.x 经验补记」**；0.13.18 起新增功能套餐、专家模式和版本改动记录，0.13.19 起页面压成单张功能卡（傻瓜/专家模式切换）并把次要区域折叠，0.13.20 修复 LuCI 路由页三张表空白，0.13.21 主机名按网卡 MAC 自动唯一，见文末。
+> 更新（2026-12-21）：当前镜像 `repo.local.com/meson8b-builder:0.13.22`，底座 `kwrt`。正文里部分内容是 0.4 时期的（本地 360 个 ipk 等已被内网镜像站取代），**最新经验见文末「0.13.x 经验补记」**；0.13.18 起新增功能套餐、专家模式和版本改动记录，0.13.19 起页面压成单张功能卡（傻瓜/专家模式切换）并把次要区域折叠，0.13.20 修复 LuCI 路由页三张表空白，0.13.21 主机名按网卡 MAC 自动唯一，0.13.22 移除首启 system reload 修复刷机后起不来，见文末。
 
 给「只想给玩客云刷个够用固件」这件事做的本地站点：浏览器勾选需要的功能，服务端用 OpenWrt
 ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.img.gz`，点一下下载，USB Burning Tool 直接导入烧进 eMMC。
 对标 openwrt.ai 的功能，但只服务一台设备（Thunder OneCloud / amlogic-meson8b），砍掉在线商店和
 上万种组合，保留真正的选择权（共享 / 打印 / 组网 / 无线网卡）。
 
-镜像 `repo.local.com/meson8b-builder:0.13.21`，容器 `meson8b-builder`，
+镜像 `repo.local.com/meson8b-builder:0.13.22`，容器 `meson8b-builder`，
 目录 `/root/git/maintenceSh/Docker/meson8b-builder/`，监听宿主 `8099`。
 
 0.4 相对 0.3 的三处实质改动（都是照着 openwrt.ai 的 kwrt 12.08 玩客云包对齐的）：
@@ -43,7 +43,7 @@ ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.i
 
 | 项 | 值 |
 |---|---|
-| 镜像 | `repo.local.com/meson8b-builder:0.13.21` |
+| 镜像 | `repo.local.com/meson8b-builder:0.13.22` |
 | 容器 | `meson8b-builder` |
 | 宿主端口 | `8099` → 容器 `8000` |
 | 网络 | bridge（`docker run`/compose 默认），无 privileged、无 docker.sock |
@@ -88,11 +88,11 @@ ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.i
 
 ```bash
 cd /root/git/maintenceSh/Docker/meson8b-builder
-docker build --network host -t repo.local.com/meson8b-builder:0.13.21 .
+docker build --network host -t repo.local.com/meson8b-builder:0.13.22 .
 ./run.sh                       # 本机 docker 是 29.x + compose v1，走 docker run（见第 8 节）
 # 等价于：docker run -d --name meson8b-builder --restart unless-stopped \
 #   -p 8099:8000 -v /srv/meson8b-builder:/data --memory 6g --cpus 8 \
-#   repo.local.com/meson8b-builder:0.13.21
+#   repo.local.com/meson8b-builder:0.13.22
 ```
 
 - 看日志：`docker logs -f meson8b-builder`（Docker json-file 限制 `max-size=1m`、`max-file=1`，访问日志已关闭，健康检查不刷日志）
@@ -273,7 +273,7 @@ docker build --network host -t repo.local.com/meson8b-builder:0.13.21 .
 
 - 0.13.16（job f2701b9dd7，sha256 b2d65813…00515098，img.gz 128717561B）：= 0.13.15 + 状态页新增独立「构建版本」行（`10_system.js` 读 `/etc/buildstation.json`，显示 `镜像版本 (commit) · job <id> · 出包时间`；新增 `/usr/share/rpcd/acl.d/zz-buildstation.json` 放行读 `/etc/buildstation.json`、`/etc/buildstation-release`）。`server.py::build_overlay_kwrt` 每次出包写 `/etc/buildstation.json`（version/commit/image_time/job/job_time）；原 `/etc/buildstation-release` 与 os-release 拼接保持不变。产物 files 已核对：`etc/buildstation.json` = `{"version":"0.13.16","commit":"cb8154b","image_time":"12-20 07:25","job":"f2701b9dd7","job_time":"12-20 07:29"}`；10_system.js md5 29523ded…、zz-buildstation.json 7efab943…；本地烧录包 `C:\owtmp\burn\0.13.16\kwrt-0.13.16-burn.img`（363857788B）。
 
-### 0.13.17–0.13.21 经验补记（2026-12-21）
+### 0.13.17–0.13.22 经验补记（2026-12-21）
 
 - 0.13.17：构建日志封顶——单任务 `/data/jobs/<id>.log` 超过 10MB 后原地截断只留尾部，任务日志最多保留最近 20 个；容器 stdout/stderr 用 `--log-opt max-size=1m --log-file=1` 封顶；管理员恢复码只写容器内存 `/dev/shm`，5 分钟窗口，不落盘、不进日志。
 - 0.13.18：
@@ -284,4 +284,5 @@ docker build --network host -t repo.local.com/meson8b-builder:0.13.21 .
   - **wifi-reconcile 0.13.18**：按 `iw phy info` 的能力选频段（5G 优先）、非 DFS 信道（5G 36/40/44/48/149/153/157/161，2.4G 6/1/11…）与频宽（5G 有 VHT 用 VHT80，否则 HT40/HT20；2.4G HT20；信道 165 强制 HT40）；跳过不支持 AP 的网卡；USB 网卡日志带 `usb=vid:pid`；冷启动等待 phy、iw 能力重试；`wifi reload` 最多 2 轮并等待 AP 空口；保留用户自定义 SSID/密码/有效信道。已在 RTL8821CU 活设备热替换并连跑两次 `boot` 验证：rc=0、wireless 配置 md5 不变、AP 未中断。
 - 0.13.19：页面压缩——功能选择收成一张卡片，顶部切换「傻瓜模式 / 专家模式」；傻瓜模式内为「一键方案 + 已选功能摘要 + 10 个分类标签 + 响应式小卡片网格（桌面 3 列 / 平板 2 列 / 手机 1 列）」，组内单选/多选与包清单联动保持不变；专家模式在同卡片内切换，保留全量搜索、已选 chips 与依赖预览，结果区限高滚动，两种模式的已选内容互不影响（共用原 `items` 与 `extra_packages`）。「后台与网络」「底座」默认折叠成一行，构建卡保持展开；Windows 刷机工具从页面大卡片移到页头角落小链接，点开弹窗看下载和 sha256。`recipes.json` 的 10 个组补了 `short` 短标签；`changelog.json` 头部新增 0.13.19；浏览器本地记忆保留原 `meson8b.form.v1`，新增 `meson8b.ui.v1` 记住当前模式和分类，恢复默认一并清掉。
 - 0.13.20：文件层新增 `/sbin/ip` 包装脚本，优先 `exec /usr/libexec/ip-full "$@"`（回退 `ip-tiny` / BusyBox）。底座同时装了 BusyBox `ip` 与 `ip-full` 时，`/sbin/ip` 原本指向 BusyBox，但 LuCI 路由页走 `routesj.js` 需要 `/sbin/ip -4 -j ...` 的 JSON 输出，BusyBox 不认 `-j`，三张表因此显示「没有可用的条目」；文件层用普通脚本覆盖原软链，新出包镜像开箱修复。
-- 0.13.21：主机名按网卡 MAC 自动唯一——首启脚本用「品牌/主机名前缀-网卡MAC后6位」写 `system.@system[0].hostname`（留空前缀=OpenWrt，例如 `OpenWrt-A1B2C3`；MAC 取 `eth0`，缺失时回退 `br-lan`，再缺就只用前缀），并立即 `/etc/init.d/system reload` 生效；`kwrt` 的 `92-buildstation-defaults`（`server.py::_hostname_lines`）与 legacy 的 `98-brand-defaults`（`brand.py`）同步更新。字段改名为「品牌 / 主机名前缀」，页面提示与任务摘要同步说明；首启脚本只跑一次，之后在 LuCI 改过的主机名不会被覆盖。
+- 0.13.21：主机名按网卡 MAC 自动唯一——首启脚本用「品牌/主机名前缀-网卡MAC后6位」写 `system.@system[0].hostname`（留空前缀=OpenWrt，例如 `OpenWrt-A1B2C3`；MAC 取 `eth0`，缺失时回退 `br-lan`，再缺就只用前缀）；`kwrt` 的 `92-buildstation-defaults`（`server.py::_hostname_lines`）与 legacy 的 `98-brand-defaults`（`brand.py`）同步更新。字段改名为「品牌 / 主机名前缀」，页面提示与任务摘要同步说明；首启脚本只跑一次，之后在 LuCI 改过的主机名不会被覆盖。**该版首启脚本额外调用了 `/etc/init.d/system reload`，导致刷机后红灯一直闪、设备起不来，已由 0.13.22 修复。**
+- 0.13.22：**首启 uci-defaults 阶段禁止调用运行期 init 脚本**——0.13.21 在 `92-buildstation-defaults` / `98-brand-defaults` 里加了 `/etc/init.d/system reload`，而 uci-defaults 在 S10boot 阶段由 `/etc/init.d/boot` 逐个 source，此时 S10system 还没启动；调用 reload 会进入 procd 锁/配置校验/hwclock 的运行期路径，设备表现为红灯一直闪、无网络（和 0.13.9 在 uci-defaults 里调 `diskmgr rescan` 同型）。修复：删掉 reload 那一行，只保留 `uci set hostname` + `uci commit system`，随后正常开机的 S10system 会把主机名写到 `/proc/sys/kernel/hostname`；以后首启脚本只写 UCI/文件，确需立即生效就直接写 `/proc/sys` 或 `/sys`，不要调用 `/etc/init.d/* reload|restart|start` 或其它运行期服务操作。

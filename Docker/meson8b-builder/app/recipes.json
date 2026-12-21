@@ -74,7 +74,26 @@
     "ksmbd-hotplug",
     "zerotier",
     "tailscale",
-    "luci-app-tailscale-community"
+    "luci-app-tailscale-community",
+    "usb-modeswitch",
+    "libusb-1.0-0",
+    "wireless-regdb",
+    "kmod-mt7921u",
+    "kmod-mt7925u",
+    "kmod-rt2800-usb",
+    "kmod-rtw88-8812au",
+    "kmod-rtw88-8814au",
+    "kmod-rtw88-8821au",
+    "kmod-rtw88-8822cu",
+    "kmod-rtw88-8723du",
+    "kmod-rtw89-usb",
+    "kmod-rtw89-8851bu",
+    "kmod-rtw89-8852bu",
+    "kmod-rtw89-8852cu",
+    "kmod-rtl8192du",
+    "kmod-ath9k-htc",
+    "kmod-carl9170",
+    "kmod-brcmfmac"
   ],
   "exclude_packages": [
     "luci-app-accesscontrol",
@@ -91,8 +110,8 @@
     "luci-app-filebrowser",
     "filebrowser"
   ],
-  "base_note": "底座＝不装就没法用、但每台都要装的那一层：文件与打印共享（ksmbd + 匿名可读共享）、磁盘自动挂载（diskmgr 按序挂 /mnt/disk1…）、Web 终端、主题、无线（wpad + mac80211 + 常见 USB 网卡驱动与固件），以及 ZeroTier 与 Tailscale 两个 VPN。它不出现在勾选项里，因为你没有『不要』这个选项。",
-  "wifi_note": "已内置的无线驱动与固件：MT7601U（2.4G）、MT76x0/x2（AC1200）、RTL8822BU / RTL8821CU（AC，rtw88）、RTL8188EU / RTL8192CU（2.4G，rtl8xxxu / rtl8192cu）。不在这几族里的芯片插上不会出信号，不是漏勾，是没有驱动。",
+  "base_note": "底座＝不装就没法用、但每台都要装的那一层：文件与打印共享（ksmbd + 匿名可读共享）、磁盘自动挂载（diskmgr 按序挂 /mnt/disk1…）、Web 终端、主题、无线（wpad + mac80211 + USB 网卡模式切换 usb-modeswitch/libusb + 常见 USB 网卡驱动与固件）、以及 ZeroTier 与 Tailscale 两个 VPN。它不出现在勾选项里，因为你没有『不要』这个选项。",
+  "wifi_note": "已内置的 USB 无线驱动与固件：MT7601U、MT76x0/x2、MT7921/MT7925、RT2800、RTL8188EU/8192CU/8192DU、RTL8723DU、RTL8812AU/8814AU/8821AU、RTL8822BU/8822CU、RTL8851BU/8852BU/8852CU（rtw88/rtw89）、ATH9K-HTC、CARL9170、Broadcom BCMFMAC；同时内置 usb-modeswitch + libusb-1.0-0，插上自动从 CD-ROM 模式切到无线网卡模式。wifi-reconcile 会按 iw 能力自动选频段、非 DFS 信道与频宽（5G 不支持 80MHz 自动回退），插卡即用。不在这几族里的芯片，可以在页面底部「专家模式」搜索包名自行安装。",
   "groups": [
     {
       "id": "docker",
@@ -120,6 +139,225 @@
             "kmod-ipt-nat",
             "kmod-ipt-nat6",
             "kmod-macvlan"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "download",
+      "name": "下载工具",
+      "mode": "multi",
+      "note": "按需多选，互不冲突；不选就没下载器",
+      "items": [
+        {
+          "id": "download_aria2",
+          "name": "Aria2 下载",
+          "desc": "Aria2 下载引擎 + LuCI 配置页，约 9MB（含依赖）；支持 HTTP/BT/磁力",
+          "packages": [
+            "aria2",
+            "luci-app-aria2"
+          ]
+        },
+        {
+          "id": "download_qbittorrent",
+          "name": "qBittorrent",
+          "desc": "qBittorrent + LuCI 页面，约 36MB（含 Qt 运行库）；PT/BT 常用",
+          "packages": [
+            "qbittorrent",
+            "luci-app-qbittorrent"
+          ]
+        },
+        {
+          "id": "download_transmission",
+          "name": "Transmission",
+          "desc": "Transmission 守护进程 + Web 控制台 + LuCI，约 14MB（含依赖）；轻量 BT 客户端",
+          "packages": [
+            "transmission-daemon",
+            "transmission-web-control",
+            "luci-app-transmission"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "media",
+      "name": "媒体服务",
+      "mode": "multi",
+      "note": "给电视/手机发现媒体文件",
+      "items": [
+        {
+          "id": "media_minidlna",
+          "name": "DLNA / UPnP 媒体服务器",
+          "desc": "minidlna + LuCI，约 6MB（含依赖）；把共享目录投到电视、音箱、手机播放",
+          "packages": [
+            "minidlna",
+            "luci-app-minidlna"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "cloud",
+      "name": "网盘与同步",
+      "mode": "multi",
+      "note": "按需勾选；体积较大的已标注，注意 eMMC 空间",
+      "items": [
+        {
+          "id": "cloud_openlist",
+          "name": "OpenList 网盘",
+          "desc": "OpenList + LuCI，体积较大（百 MB 级）；聚合浏览/挂载多个网盘",
+          "packages": [
+            "openlist",
+            "luci-app-openlist"
+          ]
+        },
+        {
+          "id": "cloud_syncthing",
+          "name": "Syncthing 同步",
+          "desc": "Syncthing + LuCI，约 33MB（含依赖）；多设备点对点文件同步",
+          "packages": [
+            "syncthing",
+            "luci-app-syncthing"
+          ]
+        },
+        {
+          "id": "cloud_rclone",
+          "name": "rclone 网盘同步/挂载",
+          "desc": "rclone + LuCI（含两个 Web UI），体积较大（百 MB 级）；适合脚本/挂载网盘",
+          "packages": [
+            "rclone",
+            "luci-app-rclone"
+          ]
+        },
+        {
+          "id": "cloud_cloudreve",
+          "name": "Cloudreve 私有网盘",
+          "desc": "Cloudreve + LuCI，约 76MB（含依赖）；自建网盘与分享",
+          "packages": [
+            "cloudreve",
+            "luci-app-cloudreve"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "tunnel",
+      "name": "内网穿透",
+      "mode": "multi",
+      "note": "FRP / xfrpc 按需选择；需要自己有公网服务器或 FRP 服务",
+      "items": [
+        {
+          "id": "tunnel_frpc",
+          "name": "FRP 客户端 (frpc)",
+          "desc": "frpc + LuCI，约 16MB（含依赖）；把内网端口映射到公网 FRP 服务端",
+          "packages": [
+            "frpc",
+            "luci-app-frpc"
+          ]
+        },
+        {
+          "id": "tunnel_frps",
+          "name": "FRP 服务端 (frps)",
+          "desc": "frps + LuCI，约 21MB（含依赖）；仅适合有公网 IP 的机器",
+          "packages": [
+            "frps",
+            "luci-app-frps"
+          ]
+        },
+        {
+          "id": "tunnel_xfrpc",
+          "name": "xfrpc 轻量客户端",
+          "desc": "xfrpc + LuCI，约 7MB（含依赖）；轻量 FRP 客户端替代",
+          "packages": [
+            "xfrpc",
+            "luci-app-xfrpc"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "remote",
+      "name": "远程接入",
+      "mode": "multi",
+      "note": "WireGuard 已在底座，这里是 OpenVPN",
+      "items": [
+        {
+          "id": "remote_openvpn",
+          "name": "OpenVPN",
+          "desc": "openvpn-openssl + LuCI，约 8MB（含依赖）；兼容传统 OpenVPN 客户端/服务端",
+          "packages": [
+            "openvpn-openssl",
+            "luci-app-openvpn"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dns",
+      "name": "DNS 与分流",
+      "mode": "single",
+      "note": "单选，避免两个 DNS 插件抢 53 端口；不选就用底座 dnsmasq-full",
+      "items": [
+        {
+          "id": "dns_mosdns",
+          "name": "MosDNS 分流",
+          "desc": "mosdns + LuCI，约 41MB（含规则库）；按域名分流/缓存，常配合上游 DNS",
+          "packages": [
+            "mosdns",
+            "luci-app-mosdns"
+          ]
+        },
+        {
+          "id": "dns_smartdns",
+          "name": "SmartDNS 分流",
+          "desc": "smartdns + LuCI，约 7MB（含依赖）；国内外 DNS 分流与测速择优",
+          "packages": [
+            "smartdns",
+            "luci-app-smartdns"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "nettools",
+      "name": "网络工具",
+      "mode": "multi",
+      "note": "排障和测速常用的小工具，体积都很小",
+      "items": [
+        {
+          "id": "nettools_iperf",
+          "name": "iperf3 带宽测速",
+          "desc": "iperf3-ssl + LuCI，约 7MB（含依赖）；测局域网/外网吞吐",
+          "packages": [
+            "iperf3-ssl",
+            "luci-app-iperf"
+          ]
+        },
+        {
+          "id": "nettools_tcpdump",
+          "name": "tcpdump 抓包",
+          "desc": "tcpdump + LuCI，约 3MB（含依赖）；排查网络问题时抓包",
+          "packages": [
+            "tcpdump",
+            "luci-app-tcpdump"
+          ]
+        },
+        {
+          "id": "nettools_vnstat",
+          "name": "vnstat 流量统计",
+          "desc": "vnstat + LuCI2 页面，约 5MB（含依赖）；按天/月统计网卡流量",
+          "packages": [
+            "vnstat",
+            "luci-app-vnstat2"
+          ]
+        },
+        {
+          "id": "nettools_wol",
+          "name": "网络唤醒 (WOL)",
+          "desc": "etherwake + LuCI，约 2MB（含依赖）；远程唤醒局域网待机电脑",
+          "packages": [
+            "etherwake",
+            "luci-app-wol"
           ]
         }
       ]
@@ -175,6 +413,55 @@
             "ddns-scripts"
           ]
         }
+      ]
+    }
+  ],
+  "presets": [
+    {
+      "id": "light",
+      "name": "轻量路由",
+      "desc": "只保留默认组网（ZeroTier + Tailscale），不加额外功能",
+      "items": [
+        "zerotier",
+        "tailscale"
+      ]
+    },
+    {
+      "id": "nas",
+      "name": "NAS + 下载",
+      "desc": "Aria2 + Transmission 下载、Syncthing 同步、DLNA 媒体共享",
+      "items": [
+        "zerotier",
+        "tailscale",
+        "download_aria2",
+        "download_transmission",
+        "cloud_syncthing",
+        "media_minidlna"
+      ]
+    },
+    {
+      "id": "docker",
+      "name": "Docker + 下载",
+      "desc": "Docker 引擎 + 容器管理界面，再加 Aria2 下载",
+      "items": [
+        "zerotier",
+        "tailscale",
+        "docker",
+        "download_aria2"
+      ]
+    },
+    {
+      "id": "net",
+      "name": "网络诊断 + DNS",
+      "desc": "SmartDNS 分流 + iperf3 测速、tcpdump 抓包、vnstat 流量统计、网络唤醒",
+      "items": [
+        "zerotier",
+        "tailscale",
+        "dns_smartdns",
+        "nettools_iperf",
+        "nettools_tcpdump",
+        "nettools_vnstat",
+        "nettools_wol"
       ]
     }
   ]

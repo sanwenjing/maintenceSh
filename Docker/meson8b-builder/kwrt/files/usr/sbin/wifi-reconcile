@@ -1,15 +1,18 @@
 #!/bin/sh
 # wifi-reconcile —— 无线配置与实机无线网卡「对账」
-# （构建站 0.13.13 起；替代 92-wifi / wifi-auto.done 的“一次性定稿”做法）
+# （构建站 0.13.13 起；0.13.18 起按 iw 能力选频段/信道/频宽并支持更多 USB 网卡）
 #
 # 规则：
 #  1) 实机有 phy、配置里没有对应 radio → 生成一份：
-#     path 取实机；频段按能力（有 5G 用 5G，否则 2.4G）；SSID = 基名-MAC后6位-频段；
-#     加密/密码继承 /etc/wifi-profile.conf（没有档案时用 /etc/wifi-defaults.conf 的初始值）
+#     path 取实机；频段按能力（有 5G 用 5G，否则 2.4G）；信道选非 DFS 可用信道；
+#     频宽按能力（5G 有 VHT 用 VHT80，否则 HT40/HT20；2.4G 用 HT20）；
+#     SSID = 基名-MAC后6位-频段；加密/密码继承 /etc/wifi-profile.conf（没有档案时用 /etc/wifi-defaults.conf 的初始值）
 #  2) 配置里有 radio、实机没有（网卡拔了）→ 先把密码/加密/基名同步进档案，再删掉该 radio
 #     和绑在它上面的 wifi-iface（LuCI 无线页不再挂“设备不可用”）
-#  3) 卡在 → 校对 SSID 后缀跟随当前网卡 MAC（只改名，其余设置不动；用户自定义名字不碰）
-#  4) 每次跑都顺手把当前生效的 key/加密/SSID 基名同步进档案（网页改过的密码能继承）
+#  3) 卡在 → 校对 SSID 后缀跟随当前网卡 MAC（只改名，其余设置不动；用户自定义名字不碰）；
+#     若旧配置的频段/信道/频宽已不被新卡支持，则按能力回退（例如无 VHT 时 VHT80 → HT40/HT20）
+#  4) 只支持 STA/monitor、不支持 AP 的网卡跳过，不生成坏配置
+#  5) 每次跑都顺手把当前生效的 key/加密/SSID 基名同步进档案（网页改过的密码能继承）
 #
 # 触发：/etc/init.d/wifi-auto（开机 S99）、hotplug ieee80211/usb/net、手工
 # 用法：wifi-reconcile [boot|hotplug]
@@ -70,7 +73,7 @@ make_ssid() {  # $1=基名 $2=band $3=MAC后6位(大写，可空)
 	echo "$b-$t"
 }
 
-# ---------- phy 信息 ----------
+# ---------- phy 信息 / 能力 ----------
 list_phys() {
 	local x
 	for x in /sys/class/ieee80211/phy*; do
@@ -83,12 +86,109 @@ phy_path() {
 phy_mac6() {
 	tr -d ':' <"/sys/class/ieee80211/$1/macaddress" 2>/dev/null | tr 'a-f' 'A-F' | cut -c7-12
 }
-phy_band() {  # 有 5G 能力用 5g，否则 2g；读不出来返回空
+phy_info() {
+	iw phy "$1" info 2>/dev/null
+}
+phy_supports_ap() {
 	local info
-	info=$(iw phy "$1" info 2>/dev/null)
+	info=$(phy_info "$1")
+	# 读不到能力（驱动还没 ready）时不拦，按老逻辑继续试
+	[ -n "$info" ] || return 0
+	printf '%s\n' "$info" | awk '$1=="*" && ($2=="AP" || $2=="AP/VLAN") {f=1} END{exit(f?0:1)}'
+}
+phy_channels() {  # $1=phy $2=5g|2g；输出允许且非 disabled/no IR/radar 的信道号
+	phy_info "$1" | awk -v band="$2" '
+		$1=="*" && $3=="MHz" && $4 ~ /^\[[0-9]+\]$/ {
+			if ($0 ~ /\(disabled\)/ || $0 ~ /\(no IR\)/ || $0 ~ /\(radar/) next
+			freq = $2 + 0
+			ch = $4
+			gsub(/^\[/, "", ch); gsub(/\]$/, "", ch)
+			if (band == "5g" && freq >= 5150 && freq <= 5850) print ch
+			else if (band == "2g" && freq >= 2400 && freq <= 2500) print ch
+		}'
+}
+phy_has_vht() {
+	phy_info "$1" | grep -q 'VHT Capabilities'
+}
+phy_has_ht40() {
+	phy_info "$1" | grep -q 'HT20/HT40'
+}
+phy_usb_id() {  # USB 网卡返回 vid:pid；非 USB 返回空
+	local dir vid pid n=0
+	dir=$(readlink -f "/sys/class/ieee80211/$1/device" 2>/dev/null) || return 0
+	[ -n "$dir" ] || return 0
+	while [ -n "$dir" ] && [ "$dir" != "/" ] && [ "$n" -lt 6 ]; do
+		if [ -f "$dir/idVendor" ] && [ -f "$dir/idProduct" ]; then
+			vid=$(cat "$dir/idVendor" 2>/dev/null)
+			pid=$(cat "$dir/idProduct" 2>/dev/null)
+			if [ -n "$vid" ] && [ -n "$pid" ]; then
+				echo "$vid:$pid"; return 0
+			fi
+		fi
+		dir=$(dirname "$dir")
+		n=$((n + 1))
+	done
+	return 0
+}
+phy_driver() {
+	local drv
+	drv=$(readlink -f "/sys/class/ieee80211/$1/device/driver" 2>/dev/null) || return 0
+	[ -n "$drv" ] && echo "${drv##*/}"
+}
+phy_band() {  # 有可用 5G 信道用 5g，否则 2g；读不出来返回空
+	local info
+	[ -n "$(phy_channels "$1" 5g)" ] && { echo 5g; return; }
+	[ -n "$(phy_channels "$1" 2g)" ] && { echo 2g; return; }
+	# 兜底：老逻辑字符串匹配（个别驱动 iw 输出格式不标准）
+	info=$(phy_info "$1")
 	echo "$info" | grep -q '5180\.0 MHz' && { echo 5g; return; }
 	echo "$info" | grep -q '2412\.0 MHz' && { echo 2g; return; }
 	echo ""
+}
+pick_channel() {  # $1=phy $2=band → 打印一个可用非 DFS 信道；拿不到返回空
+	local list pref c a
+	list=$(phy_channels "$1" "$2")
+	if [ "$2" = "5g" ]; then
+		pref="36 40 44 48 149 153 157 161"
+	else
+		pref="6 1 11 3 4 5 7 8 9 10 2 12 13"
+	fi
+	for c in $pref; do
+		for a in $list; do
+			[ "$a" = "$c" ] && { echo "$c"; return 0; }
+		done
+	done
+	if [ "$2" = "5g" ]; then
+		for c in $list; do
+			# 避开 52-144 的 DFS 信道
+			if [ "$c" -ge 52 ] && [ "$c" -le 144 ]; then continue; fi
+			echo "$c"; return 0
+		done
+	else
+		for c in $list; do echo "$c"; return 0; done
+	fi
+	echo ""
+}
+channel_allowed() {  # $1=phy $2=band $3=chan
+	local c
+	for c in $(phy_channels "$1" "$2"); do
+		[ "$c" = "$3" ] && return 0
+	done
+	return 1
+}
+pick_htmode() {  # $1=phy $2=band $3=chan → 打印可用频宽
+	local band="$2" chan="$3" info
+	info=$(phy_info "$1")
+	if [ "$band" = "5g" ]; then
+		if [ "$chan" != "165" ] && echo "$info" | grep -q 'VHT Capabilities'; then
+			echo VHT80; return 0
+		fi
+		if echo "$info" | grep -q 'HT20/HT40'; then
+			echo HT40; return 0
+		fi
+		echo HT20; return 0
+	fi
+	echo HT20
 }
 
 # ---------- uci 助手 ----------
@@ -134,13 +234,18 @@ sync_profile_from_iface() {
 }
 
 # ---------- 按规则写出一份 radio+iface 配置 ----------
-apply_radio() {  # $1=radio名 $2=iface名 $3=path $4=band $5=MAC后6位
-	local r="$1" f="$2" band="$4" m6="$5" chan ht ssid
-	if [ "$band" = "5g" ]; then chan=36; ht=VHT80; else chan=6; ht=HT20; fi
+apply_radio() {  # $1=radio名 $2=iface名 $3=phy $4=path $5=band $6=MAC后6位
+	local r="$1" f="$2" phy="$3" pth="$4" band="$5" m6="$6" chan ht ssid usb
+	chan=$(pick_channel "$phy" "$band")
+	if [ -z "$chan" ]; then
+		if [ "$band" = "5g" ]; then chan=36; else chan=6; fi
+	fi
+	ht=$(pick_htmode "$phy" "$band" "$chan")
+	usb=$(phy_usb_id "$phy")
 	ssid=$(make_ssid "$BASE" "$band" "$m6")
 	uci -q set "wireless.$r=wifi-device"
 	uci -q set "wireless.$r.type=mac80211"
-	uci -q set "wireless.$r.path=$3"
+	uci -q set "wireless.$r.path=$pth"
 	uci -q set "wireless.$r.band=$band"
 	uci -q set "wireless.$r.channel=$chan"
 	uci -q set "wireless.$r.htmode=$ht"
@@ -160,42 +265,100 @@ apply_radio() {  # $1=radio名 $2=iface名 $3=path $4=band $5=MAC后6位
 		uci -q delete "wireless.$f.key" 2>/dev/null
 	fi
 	CHANGED=1
-	log "生成配置 $r/$f: band=$band channel=$chan SSID=$ssid"
+	log "生成配置 $r/$f: band=$band channel=$chan htmode=$ht SSID=$ssid${usb:+ usb=$usb}"
+}
+
+# ---------- 现有配置是否被当前网卡支持 ----------
+ensure_radio_supported() {  # $1=radio $2=phy $3=band
+	local r="$1" phy="$2" band="$3" curchan curht ch ht
+	curchan=$(uci -q get "wireless.$r.channel" 2>/dev/null)
+	curht=$(uci -q get "wireless.$r.htmode" 2>/dev/null)
+	if [ -n "$curchan" ] && [ "$curchan" != "auto" ]; then
+		if ! channel_allowed "$phy" "$band" "$curchan"; then
+			ch=$(pick_channel "$phy" "$band")
+			if [ -n "$ch" ] && [ "$ch" != "$curchan" ]; then
+				uci -q set "wireless.$r.channel=$ch"
+				CHANGED=1
+				log "信道 $curchan 不被当前网卡支持，改为 $ch（$r）"
+				curchan="$ch"
+				ht=$(pick_htmode "$phy" "$band" "$curchan")
+				if [ -n "$ht" ] && [ "$ht" != "$curht" ]; then
+					uci -q set "wireless.$r.htmode=$ht"
+					CHANGED=1
+					curht="$ht"
+					log "频宽随信道改为 $ht（$r）"
+				fi
+			fi
+		fi
+	fi
+	if [ "$band" = "5g" ]; then
+		case "$curht" in
+			VHT*)
+				if ! phy_has_vht "$phy"; then
+					if phy_has_ht40 "$phy"; then ht=HT40; else ht=HT20; fi
+					uci -q set "wireless.$r.htmode=$ht"
+					CHANGED=1
+					log "网卡不支持 80MHz，频宽由 $curht 回退为 $ht（$r）"
+				fi
+				;;
+			HT40)
+				if ! phy_has_ht40 "$phy"; then
+					uci -q set "wireless.$r.htmode=HT20"
+					CHANGED=1
+					log "网卡不支持 40MHz，频宽由 $curht 回退为 HT20（$r）"
+				fi
+				;;
+		esac
+	fi
 }
 
 # ---------- 对一块实机 phy 做对账 ----------
 reconcile_phy() {
-	local phy="$1" pth band m6 r f cur b want cb n
+	local phy="$1" pth band m6 r f cur b want cb n ch ht usb nretry
 	pth=$(phy_path "$phy")
 	[ -n "$pth" ] || return 0
+	# 冷启动/USB 刚插上：phy 可能先出现，iw 能力稍后才可读
+	nretry=0
+	while [ -z "$(phy_info "$phy")" ] && [ "$nretry" -lt 5 ]; do
+		sleep 1
+		nretry=$((nretry + 1))
+	done
+	if ! phy_supports_ap "$phy"; then
+		usb=$(phy_usb_id "$phy")
+		log "跳过 $phy：网卡不支持 AP 模式（driver=$(phy_driver "$phy")${usb:+ usb=$usb}）"
+		return 0
+	fi
 	band=$(phy_band "$phy"); [ -n "$band" ] || band=2g
 	m6=$(phy_mac6 "$phy")
+	usb=$(phy_usb_id "$phy")
 
 	r=$(radio_of_path "$pth")
 	if [ -z "$r" ]; then
 		# 新卡：找下一个空闲 radioN
 		n=0
 		while uci -q get "wireless.radio$n" >/dev/null 2>&1; do n=$((n + 1)); done
-		apply_radio "radio$n" "default_radio$n" "$pth" "$band" "$m6"
+		apply_radio "radio$n" "default_radio$n" "$phy" "$pth" "$band" "$m6"
 		return 0
 	fi
 
 	if [ -z "$(ifaces_of "$r")" ]; then   # radio 在但没 iface
-		apply_radio "$r" "default_$r" "$pth" "$band" "$m6"
+		apply_radio "$r" "default_$r" "$phy" "$pth" "$band" "$m6"
 		return 0
 	fi
 
 	# 频段是否还对得上（换的卡可能没 5G 能力）
 	cb=$(uci -q get "wireless.$r.band" 2>/dev/null)
 	if [ "$cb" != "$band" ]; then
-		if [ "$band" = "5g" ]; then
-			uci -q set "wireless.$r.channel=36"; uci -q set "wireless.$r.htmode=VHT80"
-		else
-			uci -q set "wireless.$r.channel=6"; uci -q set "wireless.$r.htmode=HT20"
-		fi
+		ch=$(pick_channel "$phy" "$band")
+		[ -n "$ch" ] || { if [ "$band" = "5g" ]; then ch=36; else ch=6; fi; }
+		ht=$(pick_htmode "$phy" "$band" "$ch")
+		uci -q set "wireless.$r.channel=$ch"
+		uci -q set "wireless.$r.htmode=$ht"
 		uci -q set "wireless.$r.band=$band"
 		CHANGED=1
-		log "频段按网卡能力改为 $band（$r）"
+		log "频段按网卡能力改为 $band（$r，channel=$ch htmode=$ht${usb:+ usb=$usb}）"
+	else
+		ensure_radio_supported "$r" "$phy" "$band"
 	fi
 
 	for f in $(ifaces_of "$r"); do
@@ -208,7 +371,7 @@ reconcile_phy() {
 				Kwrt|Kwrt_5G|Kwrt_2.4G|OpenWrt|OpenWrt_5G|OpenWrt_2.4G|"$BASE")
 					uci -q delete "wireless.$f"
 					uci -q delete "wireless.$r"
-					apply_radio "$r" "$f" "$pth" "$band" "$m6"
+					apply_radio "$r" "$f" "$phy" "$pth" "$band" "$m6"
 					return 0
 					;;
 				*) : ;;
@@ -279,13 +442,24 @@ reconcile_stale "$LIVE"
 if [ "$CHANGED" = 1 ]; then
 	uci -q commit wireless
 	rm -f /tmp/luci-indexcache.*.json 2>/dev/null
-	wifi reload >/dev/null 2>&1
-	n=0
-	while [ "$n" -lt 12 ]; do
-		sleep 1
-		iw dev 2>/dev/null | grep -q 'type AP' && break
-		n=$((n + 1))
+	UP=0
+	ATTEMPT=0
+	while [ "$ATTEMPT" -lt 2 ]; do
+		ATTEMPT=$((ATTEMPT + 1))
+		wifi reload >/dev/null 2>&1
+		n=0
+		while [ "$n" -lt 10 ]; do
+			sleep 1
+			if iw dev 2>/dev/null | grep -q 'type AP'; then UP=1; break; fi
+			n=$((n + 1))
+		done
+		[ "$UP" = 1 ] && break
+		[ "$ATTEMPT" -lt 2 ] && log "无线重载后还没出现 AP 空口，稍后重试一次"
 	done
-	log "已提交并重载无线；当前空口：$(iw dev 2>/dev/null | awk '/Interface|type AP|ssid / {gsub(/^[ \t]+/,""); printf "%s; ", $0}')"
+	if [ "$UP" = 1 ]; then
+		log "已提交并重载无线；当前空口：$(iw dev 2>/dev/null | awk '/Interface|type AP|ssid / {gsub(/^[ \t]+/,""); printf "%s; ", $0}')"
+	else
+		log "已提交并重载无线，但 20 秒内未出现 AP 空口（可查看 dmesg / iw dev）"
+	fi
 fi
 exit 0

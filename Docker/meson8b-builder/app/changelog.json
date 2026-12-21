@@ -1,0 +1,62 @@
+[
+  {
+    "version": "0.13.18",
+    "date": "2026-12-21",
+    "title": "无线驱动扩展、功能套餐与专家模式",
+    "changes": [
+      "底座补入 usb-modeswitch + libusb-1.0-0（USB 网卡不再卡在 CD-ROM 模式），并扩展支持 MT7921/MT7925、RT2800、RTL8812AU/8814AU/8821AU/8822CU/8723DU、RTL8851BU/8852BU/8852CU、RTL8192DU、ATH9K-HTC、CARL9170、Broadcom BCMFMAC 等 USB 无线驱动与固件",
+      "新增功能套餐卡片：下载工具、媒体服务、网盘与同步、内网穿透、远程接入、DNS 分流、网络工具；并加一键方案，不用理解包名和依赖",
+      "新增折叠的专家模式：可搜索全量 KWRT 包（约 1.1 万个），选中后自动解析并预览依赖与占用空间",
+      "页头版本号改成可悬停/点击：悬停显示本版改动摘要，点击查看本版与历史版本的完整改动",
+      "wifi-reconcile 按 iw 能力选择频段、非 DFS 信道和频宽（5G 不支持 80MHz 自动回退），检查 AP 模式支持；USB 网卡日志带 VID:PID；冷启动/热插拔与重载带重试"
+    ]
+  },
+  {
+    "version": "0.13.17",
+    "title": "日志封顶与恢复码降温",
+    "changes": [
+      "单个构建日志最多 10MB，超出后原地截断只保留尾部；任务日志最多保留最近 20 个",
+      "容器 stdout/stderr 日志限制为单文件 1MB，防止把宿主磁盘写满",
+      "管理员恢复码只写容器内存 /dev/shm，5 分钟窗口，不落盘、不进容器日志"
+    ]
+  },
+  {
+    "version": "0.13.16",
+    "title": "固件状态页显示构建版本",
+    "changes": [
+      "系统状态页新增独立「构建版本」行，显示镜像版本 (commit)、出包 job 与出包时间",
+      "server.py 每次出包写 /etc/buildstation.json，并放行 LuCI 读取权限"
+    ]
+  },
+  {
+    "version": "0.13.15",
+    "title": "Tailscale 子网路由免配置",
+    "changes": [
+      "新增 tailscale-subnet-auto 服务：Tailscale 在线时自动按 LAN 网段设置 AdvertiseRoutes，并自愈 fw4 tailscale zone 与转发规则"
+    ]
+  },
+  {
+    "version": "0.13.14",
+    "title": "无线菜单常驻与缓存刷新",
+    "changes": [
+      "补齐 wifi-reconcile 在无线变更后清 LuCI 菜单缓存（/tmp/luci-indexcache.*.json）",
+      "覆盖 LuCI 无线菜单依赖，不插网卡时「网络 → 无线」菜单也常驻"
+    ]
+  },
+  {
+    "version": "0.13.13",
+    "title": "无线配置跟网卡走",
+    "changes": [
+      "新增 wifi-reconcile：开机 + hotplug 自动按实机 phy 对账，生成/清理 radio 与 wifi-iface，SSID 后缀跟随网卡 MAC",
+      "密码/加密/SSID 基名同步进 /etc/wifi-profile.conf，网页改过的密码换卡也能继承"
+    ]
+  },
+  {
+    "version": "0.13.12",
+    "title": "来源声明与构建站版本写入固件",
+    "changes": [
+      "系统页底部底座外链换成来源声明，新增 /etc/NOTICE",
+      "构建时把构建站版本与 commit 写进 /etc/buildstation-release，并拼进固件版本信息"
+    ]
+  }
+]

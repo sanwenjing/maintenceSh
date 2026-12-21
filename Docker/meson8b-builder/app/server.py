@@ -80,9 +80,66 @@ for d in (OUT_DIR, TMP_DIR, JOBS_DIR):
 RECIPES = json.load(open(os.path.join(APP_DIR, "recipes.json"), encoding="utf-8"))
 ITEMS = {it["id"]: it for g in RECIPES["groups"] for it in g["items"]}
 GROUPS = {g["id"]: g for g in RECIPES["groups"]}
+PRESETS = []
+for _p in (RECIPES.get("presets") or []):
+    _pids = [x for x in (_p.get("items") or []) if x in ITEMS]
+    if _p.get("id"):
+        PRESETS.append({"id": str(_p["id"]), "name": str(_p.get("name") or _p["id"]),
+                        "desc": str(_p.get("desc") or ""), "items": _pids})
+
+
+def _load_changelog():
+    path = os.path.join(APP_DIR, "changelog.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, list) else []
+    except Exception as exc:  # noqa: BLE001
+        print("[boot] changelog.json 读取失败：%r" % exc, flush=True)
+        return []
+
+
+CHANGELOG = _load_changelog()
 CUSTOM_DEFAULTS = dict(RECIPES.get("defaults") or {})
 TEMPLATE_NAME = RECIPES.get("template") or os.path.basename(TEMPLATE)
 TEMPLATE = os.path.join(TEMPLATE_DIR, TEMPLATE_NAME)
+
+
+def changelog_current():
+    cur = BUILD_ID or VERSION
+    for entry in CHANGELOG:
+        if str(entry.get("version") or "") == cur:
+            return entry
+    return None
+
+
+def _js_json(obj):
+    return json.dumps(obj, ensure_ascii=False).replace("</", "<\\/")
+
+
+def render_ver_pop():
+    """页头版本号悬停时的小浮层：只放本版摘要，完整记录点击弹窗看。"""
+    cur = changelog_current()
+    meta = " · ".join(x for x in (
+        ("commit " + html.escape(SHOW_COMMIT)) if SHOW_COMMIT else "",
+        ("构建于 " + html.escape(SHOW_TIME)) if SHOW_TIME else "") if x)
+    if cur:
+        title = html.escape(str(cur.get("title") or ("v" + str(cur.get("version")))))
+        date = str(cur.get("date") or "")
+        if date:
+            title += ' <span class="mut" style="font-weight:400;font-size:12px">%s</span>' % html.escape(date)
+        items = [str(x) for x in (cur.get("changes") or [])]
+        lis = "".join("<li>%s</li>" % html.escape(x) for x in items[:4])
+        more = ""
+        if len(items) > 4:
+            more = '<div class="vh">还有 %d 条，点击版本号看全部</div>' % (len(items) - 4)
+        return ('<span class="vt">%s</span><ul>%s</ul>%s'
+                '<div class="vh">%s点击版本号查看完整改动记录</div>'
+                % (title, lis, more, meta + (" · " if meta else "")))
+    tip = "这一版还没有登记改动记录"
+    if meta:
+        tip += " · " + meta
+    return '<span class="vt">%s</span><div class="vh">点击版本号查看历史版本改动</div>' % html.escape(tip)
 
 import re as _re
 
@@ -225,6 +282,190 @@ def available_packages():
     names |= online_packages()
     return names
 
+
+# ---- 专家模式：全量包元数据、搜索与依赖预览 ----
+PKG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+._-]{0,127}$")
+BUILTIN_DEPS = {"kernel", "libc"}
+_pkgmeta_cache = {"key": None, "meta": {}, "provides": {}}
+_META_FIELDS = ("Package", "Depends", "Provides", "Conflicts",
+                "Installed-Size", "Description", "Section")
+
+
+def _meta_files():
+    """本地目标包索引 + 每个远端源的缓存索引（和 available_packages 同一口径）。"""
+    paths = []
+    local = os.path.join(IB_DIR, "packages", "Packages")
+    if os.path.isfile(local):
+        paths.append(local)
+    for name, _url in feed_sources():
+        fp = os.path.join(ONLINE_DIR, name + ".txt")
+        if os.path.isfile(fp) and fp not in paths:
+            paths.append(fp)
+    return paths
+
+
+def package_meta():
+    """读 Packages 索引里的包名、依赖、提供者与体积（按文件 mtime/size 缓存）。"""
+    paths = _meta_files()
+    try:
+        key = tuple((p, os.path.getmtime(p), os.path.getsize(p)) for p in paths)
+    except OSError:
+        key = None
+    if key and key == _pkgmeta_cache["key"]:
+        return _pkgmeta_cache["meta"], _pkgmeta_cache["provides"]
+    meta = {}
+    for path in paths:
+        cur = None
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                for raw in fh:
+                    line = raw.rstrip("\r\n")
+                    if not line.strip():
+                        if cur and cur.get("Package") and cur["Package"] not in meta:
+                            meta[cur["Package"]] = cur
+                        cur = None
+                        continue
+                    if line[0] in (" ", "\t"):
+                        continue
+                    if ":" not in line:
+                        continue
+                    k, v = line.split(":", 1)
+                    if k in _META_FIELDS:
+                        if cur is None:
+                            cur = {}
+                        cur[k] = v.strip()
+                if cur and cur.get("Package") and cur["Package"] not in meta:
+                    meta[cur["Package"]] = cur
+        except OSError:
+            continue
+    provides = {}
+    for name, d in meta.items():
+        for part in (d.get("Provides") or "").split(","):
+            prov = part.strip().split("(")[0].split()[0] if part.strip() else ""
+            if prov and prov != name:
+                provides.setdefault(prov, []).append(name)
+    _pkgmeta_cache["key"] = key
+    _pkgmeta_cache["meta"] = meta
+    _pkgmeta_cache["provides"] = provides
+    return meta, provides
+
+
+def search_packages(query, limit=60):
+    """按包名/英文描述搜索全部可用包；返回精简字段，避免把整份索引塞给前端。"""
+    q = (query or "").strip().lower()
+    if len(q) < 2:
+        return []
+    q = q[:64]
+    meta, _provides = package_meta()
+    hits = []
+    for name, d in meta.items():
+        nl = name.lower()
+        desc = re.sub(r"\s+", " ", (d.get("Description") or "")).strip()
+        dl = desc.lower()
+        if q == nl:
+            rank = 0
+        elif nl.startswith(q):
+            rank = 1
+        elif q in nl:
+            rank = 2
+        elif q in dl:
+            rank = 3
+        else:
+            continue
+        try:
+            size = int(d.get("Installed-Size") or 0)
+        except ValueError:
+            size = 0
+        hits.append((rank, len(name), name,
+                     {"name": name, "desc": desc[:160],
+                      "size": size, "section": d.get("Section") or ""}))
+    hits.sort(key=lambda x: (x[0], x[1], x[2]))
+    return [x[3] for x in hits[:limit]]
+
+
+def clean_pkg_list(raw, maxn=120, label="extra_packages"):
+    if raw is None:
+        return [], None
+    if not isinstance(raw, list):
+        return None, "%s 要是数组" % label
+    out = []
+    for x in raw:
+        if not isinstance(x, str):
+            return None, "包名要是字符串"
+        x = x.strip()
+        if not x:
+            continue
+        if x.startswith("-"):
+            return None, "专家模式只收包名，固定排除项由构建站统一处理"
+        if not PKG_NAME_RE.match(x):
+            return None, "非法包名：%s" % x[:40]
+        if x not in out:
+            out.append(x)
+    if len(out) > maxn:
+        return None, "专家模式最多选 %d 个包" % maxn
+    return out, None
+
+
+def resolve_pkg_deps(selected, existing=None):
+    """给专家模式做依赖闭包预览（读 Packages 的 Depends/Provides）。
+
+    只是预览：最终装包仍交给 ImageBuilder/opkg；解析不到的可选/虚拟依赖列在 missing，
+    真正的缺包（顶层包不在包源）由 prepare_build 再拦一次。
+    """
+    meta, provides = package_meta()
+    if not meta:
+        return {"ok": False, "selected": selected, "resolved": [], "extra": [],
+                "missing": [], "total_kb": 0, "error": "包索引还没准备好"}
+    existing_set = set(existing or [])
+    missing, seen, order = [], set(), []
+    queue = list(selected)
+    while queue:
+        name = queue.pop(0)
+        if not name or name in seen or name in existing_set or name in BUILTIN_DEPS:
+            continue
+        seen.add(name)
+        d = meta.get(name)
+        if d is None:
+            provs = provides.get(name)
+            if provs:
+                queue.append(sorted(provs)[0])
+                continue
+            if name not in missing:
+                missing.append(name)
+            continue
+        order.append(name)
+        for part in (d.get("Depends") or "").split(","):
+            part = part.strip()
+            if not part:
+                continue
+            alts = [a.strip() for a in part.split("|") if a.strip()]
+            chosen = None
+            for alt in alts:
+                base = alt.split("(")[0].split()[0].strip() if alt else ""
+                if not base:
+                    continue
+                if base in BUILTIN_DEPS or base in seen or base in existing_set \
+                        or base in meta or base in provides:
+                    chosen = base
+                    break
+            if chosen is None:
+                nm = alts[0].split("(")[0].split()[0].strip() if alts else ""
+                if nm and nm not in missing:
+                    missing.append(nm)
+            elif chosen not in BUILTIN_DEPS:
+                queue.append(chosen)
+    selected_set = set(selected)
+    extra = [n for n in order if n not in selected_set]
+    total_kb = 0
+    for n in order:
+        try:
+            total_kb += int((meta.get(n) or {}).get("Installed-Size") or 0)
+        except ValueError:
+            pass
+    return {"ok": True, "selected": selected, "resolved": order, "extra": extra,
+            "missing": missing, "total_kb": total_kb}
+
+
 def missing_for(item_id):
     have = available_packages()
     if not have:
@@ -265,7 +506,7 @@ def static_files():
     return out
 
 
-def collect_packages(selected):
+def collect_packages(selected, extra=None):
     pkgs = list(RECIPES["base_packages"])
     for gid, g in GROUPS.items():
         picked = [i for i in selected if i in [x["id"] for x in g["items"]]]
@@ -273,8 +514,13 @@ def collect_packages(selected):
             picked = picked[:1]
         for iid in picked:
             pkgs.extend(ITEMS[iid]["packages"])
+    for p in (extra or []):
+        pkgs.append(p)
+    excluded = set(RECIPES["exclude_packages"])
     seen, out = set(), []
     for p in pkgs:
+        if p in excluded:
+            continue
         if p not in seen:
             seen.add(p)
             out.append(p)
@@ -705,7 +951,15 @@ body{margin:0;font:15px/1.65 -apple-system,"Segoe UI","Microsoft YaHei",sans-ser
 header{background:var(--bg);border-bottom:1px solid var(--line);padding:16px 24px}
 .hd{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 h1{margin:0;font-size:19px;font-weight:650;display:flex;gap:9px;align-items:baseline;flex-wrap:wrap}
-.ver{font:500 12px/1 ui-monospace,Consolas,monospace;color:#1668dc;background:#eff5ff;border:1px solid #c7dbfb;border-radius:99px;padding:4px 9px;cursor:help;letter-spacing:.2px}
+.verwrap{position:relative;display:inline-block}
+.ver{font:500 12px/1 ui-monospace,Consolas,monospace;color:#1668dc;background:#eff5ff;border:1px solid #c7dbfb;border-radius:99px;padding:4px 9px;cursor:pointer;letter-spacing:.2px}
+.ver:hover,.ver:focus-visible{background:#e3efff;border-color:#9fc4f8;outline:none}
+.verpop{display:none;position:absolute;left:0;top:calc(100% + 8px);z-index:30;width:min(420px,82vw);background:#fff;color:var(--fg);border:1px solid var(--line);border-radius:10px;box-shadow:0 12px 32px rgba(15,23,42,.16);padding:12px 14px;text-align:left;font:13px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;cursor:default}
+.verwrap:hover .verpop,.verwrap:focus-within .verpop{display:block}
+.verpop .vt{font-weight:650;margin-bottom:4px;display:block}
+.verpop ul{margin:4px 0 0;padding-left:18px}
+.verpop li{margin:2px 0}
+.verpop .vh{color:var(--mut);font-size:12px;margin-top:6px}
 .hd .links{display:flex;gap:14px;align-items:center;flex-wrap:wrap}
 .hd .links a{color:#6b7280;font-size:13.5px;text-decoration:none}
 .hd .links a:hover{color:var(--acc)}
@@ -747,9 +1001,26 @@ details.fold>summary:before{content:"\25B8";color:#6b7280;margin-right:6px;font-
 details.fold[open]>summary:before{content:"\25BE"}
 details.fold>summary .mut{font-weight:400;font-size:13px}
 #mask{position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:50;display:none;align-items:center;justify-content:center;padding:20px}
-#mask .box{background:#fff;border-radius:12px;max-width:560px;width:100%;padding:22px 24px;box-shadow:0 20px 60px rgba(0,0,0,.25)}
+#mask .box{background:#fff;border-radius:12px;max-width:560px;width:100%;padding:22px 24px;box-shadow:0 20px 60px rgba(0,0,0,.25);max-height:86vh;overflow:auto}
+.preset-row{display:flex;flex-wrap:wrap;gap:8px}
+.expert-search{display:flex;gap:8px;margin:10px 0}
+.expert-search input{flex:1;min-width:0;padding:9px 10px;border:1px solid var(--line);border-radius:8px;font-size:14px;font-family:inherit}
+.expert-search input:focus{outline:none;border-color:var(--acc);box-shadow:0 0 0 3px rgba(22,104,220,.12)}
+.pkgresult{border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin-bottom:6px;display:flex;gap:10px;align-items:flex-start;justify-content:space-between}
+.pkgresult .pn{font-family:ui-monospace,Consolas,monospace;font-weight:650;font-size:13px;word-break:break-all}
+.pkgresult .pd{color:var(--mut);font-size:12px;line-height:1.5}
+.pkgresult .ps{color:var(--mut);font-size:11.5px;white-space:nowrap}
+.chip.rm{cursor:pointer;display:inline-flex;gap:5px;align-items:center;font-family:inherit}
+.chip.rm:hover{border-color:#fca5a5;background:#fef2f2;color:#b91c1c}
+.depbox{margin-top:8px;background:#f8fafc;border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:12.5px;color:#374151;line-height:1.65;word-break:break-word}
+.chg{color:var(--fg);font-size:13.5px;line-height:1.7}
+.chg h3{font-size:15px;margin:0 0 4px}
+.chg ul{margin:6px 0 0;padding-left:20px}
+.chg li{margin:3px 0}
+.chg .meta{color:var(--mut);font-size:12px;margin-top:4px}
+.chg .past{padding-top:10px;border-top:1px solid var(--line);margin-top:14px}
 </style></head><body>
-<header><div class="hd"><h1>玩客云固件构建站 <span class="ver" title="__VER_TIP__">__VER__</span></h1>
+<header><div class="hd"><h1>玩客云固件构建站 <span class="verwrap"><button type="button" class="ver" id="verbtn" aria-haspopup="dialog" aria-label="查看版本改动"><span>__VER__</span></button><span class="verpop" id="verpop">__VER_POP__</span></span></h1>
 __NAV__</div>
 <p>只有一台设备：Thunder OneCloud / amlogic-meson8b。产物是 <b>*_burn.img.gz</b>，USB Burning Tool 直接导入就能烧，不用另外转换</p></header>
 <main>
@@ -757,7 +1028,9 @@ __TOOLS__
 <form id="f">
 __CUSTOM__
 __BASE_CARD__
+__PRESETS__
 __GROUPS__
+__EXPERT__
 <div class="card">
   <h2>开始构建</h2>
   <p class="mut" id="tpl" style="margin:2px 0 14px">烧录模板：—</p>
@@ -785,8 +1058,14 @@ __GROUPS__
 const GROUPS = __GROUPS_JSON__;
 const BASE = __BASE_JSON__;
 const EXCL = __EXCL_JSON__;
+const PRESETS = __PRESETS_JSON__;
+const CHANGELOG = __CHANGELOG_JSON__;
+const CUR_VER = __CUR_VER_JSON__;
+const CUR_META = __CUR_META_JSON__;
+const SHOW_VER_LABEL = __SHOW_VER_JSON__;
 const ITEMS = {};
 GROUPS.forEach(g => g.items.forEach(i => ITEMS[i.id] = i));
+let EXPERT = [];
 function selected(){
   return [...document.querySelectorAll('input[name=item]:checked')].map(x=>x.value);
 }
@@ -798,6 +1077,7 @@ function pkgs(){
     const use = g.mode === 'single' ? picked.slice(0,1) : picked;
     use.forEach(i=>i.packages.forEach(p=>set.add(p)));
   });
+  EXPERT.forEach(p=>set.add(p));
   return [...set].concat(EXCL.map(p=>'-'+p));
 }
 function render(){
@@ -828,6 +1108,7 @@ document.addEventListener('change', e=>{
     }
   }
   render();
+  updateDeps();
 });
 
 // ---- 记忆：勾选与填写都存在浏览器本地，下次打开还是这些 ----
@@ -836,7 +1117,7 @@ const LS = 'meson8b.form.v1';
 let saveT = null;
 function snapshot(){
   const c = custom();
-  return {v:1, items:selected(),
+  return {v:1, items:selected(), extra_packages:EXPERT,
           custom:{brand:c.brand, lan_ip:c.lan_ip, wifi_ssid:c.wifi_ssid, wifi_key:c.wifi_key}};
 }
 function saveSoon(){
@@ -851,6 +1132,9 @@ function restoreForm(){
     const el = document.querySelector(`input[name=item][value="${id}"]`);
     if(el && !el.disabled) el.checked = true;
   });
+  if(Array.isArray(s.extra_packages)){
+    EXPERT = s.extra_packages.filter(x=>typeof x==='string' && /^[A-Za-z0-9][A-Za-z0-9+._-]{0,127}$/.test(x));
+  }
   const c = s.custom || {};
   ['brand','lan_ip','wifi_ssid','wifi_key'].forEach(k=>{
     if(c[k] === undefined) return;
@@ -864,15 +1148,203 @@ document.getElementById('rst').addEventListener('click', ()=>{
   try{ localStorage.removeItem(LS); }catch(e){}
   location.reload();
 });
+
+// ---- 一键方案 ----
+document.querySelectorAll('[data-preset]').forEach(btn=>{
+  btn.addEventListener('click', ()=>{
+    const p = PRESETS.find(x=>x.id===btn.dataset.preset);
+    if(!p) return;
+    const want = new Set(p.items||[]);
+    document.querySelectorAll('input[name=item]').forEach(el=>{
+      if(!el.disabled) el.checked = want.has(el.value);
+    });
+    render(); updateDeps(); saveSoon();
+  });
+});
+
+// ---- 专家模式：全量包搜索 + 依赖预览 ----
+const xq = document.getElementById('expert_q');
+const xres = document.getElementById('expert_res');
+const xchips = document.getElementById('expert_chips');
+const xcount = document.getElementById('expert_n');
+const depBox = document.getElementById('expert_dep');
+let xTimer = null, xSeq = 0, depSeq = 0, lastResults = [];
+function fmtKb(kb){
+  const n = Number(kb) || 0;
+  if(!n) return '';
+  if(n >= 1024*1024) return (n/1024/1024).toFixed(1)+' GB';
+  if(n >= 1024) return (n/1024).toFixed(1)+' MB';
+  return n+' KB';
+}
+function renderExpert(){
+  xchips.innerHTML = '';
+  if(!EXPERT.length){
+    xchips.innerHTML = '<span class="mut" style="font-size:12.5px">还没有选择</span>';
+  } else {
+    EXPERT.forEach(p=>{
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'chip rm'; b.title = '点击移除';
+      b.textContent = p + ' ×';
+      b.addEventListener('click', ()=>{
+        EXPERT = EXPERT.filter(x=>x!==p);
+        renderExpert(); render(); updateDeps(); saveSoon();
+        if(lastResults.length) renderResults(lastResults);
+      });
+      xchips.appendChild(b);
+    });
+  }
+  xcount.textContent = String(EXPERT.length);
+}
+function renderResults(items){
+  lastResults = items || [];
+  xres.innerHTML = '';
+  if(!lastResults.length){
+    xres.innerHTML = '<p class="mut" style="font-size:12.5px;margin:6px 0">没找到，换个英文关键词（例如 aria2 / wireguard / printer）试试。</p>';
+    return;
+  }
+  lastResults.forEach(it=>{
+    const row = document.createElement('div'); row.className = 'pkgresult';
+    const left = document.createElement('div');
+    const pn = document.createElement('div'); pn.className = 'pn'; pn.textContent = it.name;
+    const pd = document.createElement('div'); pd.className = 'pd'; pd.textContent = it.desc || '';
+    left.appendChild(pn); left.appendChild(pd); row.appendChild(left);
+    const right = document.createElement('div');
+    right.style.cssText = 'display:flex;gap:8px;align-items:center;flex:0 0 auto';
+    if(it.size){
+      const sz = document.createElement('span'); sz.className = 'ps'; sz.textContent = fmtKb(it.size);
+      right.appendChild(sz);
+    }
+    const add = document.createElement('button');
+    add.type = 'button'; add.className = 'btn2 mini';
+    if(EXPERT.includes(it.name)){
+      add.textContent = '已选'; add.disabled = true;
+    } else {
+      add.textContent = '+ 选取';
+      add.addEventListener('click', ()=>{
+        if(!EXPERT.includes(it.name)) EXPERT.push(it.name);
+        renderExpert(); render(); updateDeps(); saveSoon(); renderResults(lastResults);
+      });
+    }
+    right.appendChild(add); row.appendChild(right); xres.appendChild(row);
+  });
+}
+async function doSearch(){
+  const q = (xq.value || '').trim();
+  if(q.length < 2){
+    xres.innerHTML = '<p class="mut" style="font-size:12.5px;margin:6px 0">至少输入 2 个字符再搜索。</p>';
+    lastResults = [];
+    return;
+  }
+  xres.innerHTML = '<p class="mut" style="font-size:12.5px;margin:6px 0">搜索中…</p>';
+  const seq = ++xSeq;
+  try{
+    const r = await fetch('/api/packages/search?q=' + encodeURIComponent(q));
+    const j = await r.json();
+    if(seq !== xSeq) return;
+    if(!r.ok){ xres.innerHTML = '<p class="mut" style="font-size:12.5px;margin:6px 0">' + esc(j.error || '搜索失败') + '</p>'; return; }
+    renderResults(j.items || []);
+  }catch(e){
+    if(seq === xSeq) xres.innerHTML = '<p class="mut" style="font-size:12.5px;margin:6px 0">搜索失败，请稍后再试。</p>';
+  }
+}
+async function updateDeps(){
+  if(!EXPERT.length){
+    depBox.style.display = 'none'; depBox.innerHTML = '';
+    return;
+  }
+  const seq = ++depSeq;
+  depBox.style.display = 'block';
+  depBox.innerHTML = '<span class="mut">正在计算依赖…</span>';
+  try{
+    const existing = pkgs().filter(p=>!p.startsWith('-'));
+    const r = await fetch('/api/packages/deps', {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({packages:EXPERT, existing})});
+    const j = await r.json();
+    if(seq !== depSeq) return;
+    if(!r.ok){ depBox.textContent = j.error || '依赖预览失败'; return; }
+    depBox.innerHTML = '';
+    const names = j.resolved || [];
+    const line1 = document.createElement('div');
+    if(!names.length && !(j.missing||[]).length){
+      line1.textContent = '这些包已经在底座或已勾选套餐里，不会重复添加。';
+    } else {
+      line1.innerHTML = `将新增 <b>${names.length}</b> 个包${j.total_kb?`，预计占用约 <b>${esc(fmtKb(j.total_kb))}</b>`:''}（含自动补的依赖）：`;
+      depBox.appendChild(line1);
+      if(names.length){
+        const chips = document.createElement('div'); chips.className = 'chips'; chips.style.marginTop = '6px';
+        names.forEach(n=>{ const s = document.createElement('span'); s.className = 'chip'; s.textContent = n; chips.appendChild(s); });
+        depBox.appendChild(chips);
+      }
+    }
+    if((j.extra||[]).length){
+      const e = document.createElement('div'); e.style.marginTop = '6px';
+      e.textContent = '其中自动补装的依赖：' + j.extra.join('、');
+      depBox.appendChild(e);
+    }
+    if((j.missing||[]).length){
+      const m = document.createElement('div'); m.style.cssText = 'margin-top:6px;color:#b45309';
+      m.textContent = '索引里暂时没解析到的依赖/包名：' + j.missing.join('、') + '（仅预览提示，最终以 ImageBuilder 为准）';
+      depBox.appendChild(m);
+    }
+  }catch(e){
+    if(seq === depSeq) depBox.textContent = '依赖预览失败，请稍后再试。';
+  }
+}
+if(xq){
+  xq.addEventListener('input', ()=>{ clearTimeout(xTimer); xTimer = setTimeout(doSearch, 280); });
+  xq.addEventListener('keydown', e=>{
+    if(e.key === 'Enter'){ e.preventDefault(); clearTimeout(xTimer); doSearch(); }
+  });
+  document.getElementById('expert_go').addEventListener('click', ()=>{ clearTimeout(xTimer); doSearch(); });
+}
+
+// ---- 版本号：悬停看摘要，点击看本版与历史完整改动 ----
+function chgHtml(e, isCur){
+  let h = '<div class="chg"><h3>v' + esc(e.version) + (e.title ? ' · ' + esc(e.title) : '') + '</h3>';
+  const meta = [];
+  if(e.date) meta.push(esc(e.date));
+  if(isCur && CUR_META.commit) meta.push('commit ' + esc(CUR_META.commit));
+  if(isCur && CUR_META.time) meta.push('构建于 ' + esc(CUR_META.time));
+  if(meta.length) h += '<div class="meta">' + meta.join(' · ') + '</div>';
+  const cs = e.changes || [];
+  if(cs.length) h += '<ul>' + cs.map(x=>'<li>' + esc(x) + '</li>').join('') + '</ul>';
+  return h + '</div>';
+}
+function showChangelog(){
+  const cur = CHANGELOG.find(e=>String(e.version) === String(CUR_VER));
+  let h = '';
+  if(cur){
+    h += chgHtml(cur, true);
+  } else {
+    h += '<div class="chg"><h3>' + esc(SHOW_VER_LABEL) + '</h3><p>这一版还没有登记改动记录。</p>';
+    const meta = [];
+    if(CUR_META.commit) meta.push('commit ' + esc(CUR_META.commit));
+    if(CUR_META.time) meta.push('构建于 ' + esc(CUR_META.time));
+    if(meta.length) h += '<div class="meta">' + meta.join(' · ') + '</div>';
+    h += '</div>';
+  }
+  const past = CHANGELOG.filter(e=>String(e.version) !== String(CUR_VER));
+  if(past.length){
+    h += '<div class="chg past"><h3 style="margin-bottom:2px">历史版本</h3>';
+    past.forEach(e=>{ h += '<div style="margin-top:10px">' + chgHtml(e, false) + '</div>'; });
+    h += '</div>';
+  }
+  openModal('版本改动 · ' + SHOW_VER_LABEL, h);
+}
+const verbtn = document.getElementById('verbtn');
+if(verbtn) verbtn.addEventListener('click', showChangelog);
+
 restoreForm();
+renderExpert();
 render();
+if(EXPERT.length) updateDeps();
 let timer=null, jid=null;
 document.getElementById('f').addEventListener('submit', async ev=>{
   ev.preventDefault();
   const btn=document.getElementById('go'); btn.disabled=true;
   document.getElementById('st').textContent='提交中…';
   const r = await fetch('/api/build',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({items:selected(), custom:custom()})});
+    body:JSON.stringify({items:selected(), extra_packages:EXPERT, custom:custom()})});
   const j = await r.json();
   if(!r.ok){ document.getElementById('st').textContent=j.error||'失败'; btn.disabled=false; return; }
   jid=j.id; document.getElementById('jobcard').style.display='block';
@@ -908,7 +1380,7 @@ function openModal(title, html){
 }
 function closeModal(){ document.getElementById('mask').style.display = 'none'; }
 document.addEventListener('keydown', e=>{ if(e.key==='Escape') closeModal(); });
-function esc(s){ return (s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+function esc(s){ return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 </script></body></html>"""
 
 
@@ -998,24 +1470,60 @@ def render_page(nav=""):
            html.escape(str(d.get("wifi_ssid") or "")),
            html.escape(str(d.get("wifi_key") or "12345678")))
     )
-    groups_json = json.dumps([
-        {"id": g["id"], "name": g["name"], "mode": g.get("mode", "multi"),
-         "items": g["items"]} for g in RECIPES["groups"]
-    ], ensure_ascii=False)
     packages_json = json.dumps(RECIPES["base_packages"], ensure_ascii=False)
     excl_json = json.dumps(RECIPES["exclude_packages"], ensure_ascii=False)
     base_html = render_base_card()
+    preset_rows = []
+    for p in PRESETS:
+        preset_rows.append(
+            '<button type="button" class="btn2" data-preset="%s" title="%s">%s</button>'
+            % (html.escape(p["id"]), html.escape(p["desc"]), html.escape(p["name"])))
+    if preset_rows:
+        presets_html = (
+            '<div class="card"><h2>一键方案 <span class="tag">懒人入口</span></h2>'
+            '<p class="hint">不知道自己该选什么？点一下把常用组合一次勾好；想微调再改下面的功能卡片。</p>'
+            '<div class="preset-row">%s</div></div>' % "".join(preset_rows))
+    else:
+        presets_html = ""
+    expert_html = (
+        '<details class="card fold" id="expert" style="font-size:14px">'
+        '<summary style="font-size:15px">专家模式：全量 KWRT 包搜索 '
+        '<span class="tag">可选</span><span class="mut">（全量包名，自动补依赖预览）</span></summary>'
+        '<p class="hint" style="margin:12px 0 0">给知道包名/英文关键词的人用：可以搜 KWRT 源里全部可用包，'
+        '选中后这里会自动列出将补装的依赖和大约占用空间；不选就不用管这一段。'
+        '已知的常用功能在上面的「功能套餐」里点选更简单。</p>'
+        '<div class="expert-search">'
+        '<input id="expert_q" placeholder="输入包名或英文描述，至少 2 个字符，例如 aria2 / wireguard / printer" autocomplete="off">'
+        '<button type="button" class="btn2 mini" id="expert_go">搜索</button></div>'
+        '<div id="expert_res"></div>'
+        '<div class="expert-sel" style="margin-top:10px">'
+        '<div class="hint" style="margin:0 0 4px">已选的专家包 <span id="expert_n">0</span> 个：</div>'
+        '<div class="chips" id="expert_chips"><span class="mut" style="font-size:12.5px">还没有选择</span></div>'
+        '<div id="expert_dep" class="depbox" style="display:none"></div></div></details>'
+    )
+    cur_ver = BUILD_ID or VERSION
+    cur_meta = {"commit": SHOW_COMMIT, "time": SHOW_TIME}
     return (PAGE.replace("__TOOLS__", tools_html)
                 .replace("__NAV__", nav)
-                .replace("__VER_TIP__", html.escape(VER_TIP))
+                .replace("__VER_POP__", render_ver_pop())
                 .replace("__VER__", html.escape(SHOW_VER))
+                .replace("__VER_TIP__", html.escape(VER_TIP))
                 .replace("__CUSTOM__", custom_html)
                 .replace("__BASE_CARD__", base_html)
+                .replace("__PRESETS__", presets_html)
+                .replace("__EXPERT__", expert_html)
                 .replace("__TPL_NAME__", html.escape(TEMPLATE_NAME))
                 .replace("__GROUPS__", notice + "".join(blocks))
-                .replace("__GROUPS_JSON__", groups_json)
-                .replace("__BASE_JSON__", packages_json)
-                .replace("__EXCL_JSON__", excl_json))
+                .replace("__GROUPS_JSON__", _js_json([
+                    {"id": g["id"], "name": g["name"], "mode": g.get("mode", "multi"),
+                     "items": g["items"]} for g in RECIPES["groups"]]))
+                .replace("__BASE_JSON__", _js_json(RECIPES["base_packages"]))
+                .replace("__EXCL_JSON__", _js_json(RECIPES["exclude_packages"]))
+                .replace("__PRESETS_JSON__", _js_json(PRESETS))
+                .replace("__CHANGELOG_JSON__", _js_json(CHANGELOG))
+                .replace("__CUR_VER_JSON__", _js_json(cur_ver))
+                .replace("__CUR_META_JSON__", _js_json(cur_meta))
+                .replace("__SHOW_VER_JSON__", _js_json(SHOW_VER)))
 
 
 def render_base_card():
@@ -1219,7 +1727,9 @@ def build_meta():
             "groups": [{"id": g["id"], "name": g["name"], "mode": g.get("mode", "multi")}
                        for g in RECIPES["groups"]],
             "items": items, "base_packages": RECIPES["base_packages"],
-            "exclude_packages": RECIPES["exclude_packages"]}
+            "exclude_packages": RECIPES["exclude_packages"],
+            "presets": PRESETS,
+            "extra_packages_supported": True}
 
 
 def diag_data():
@@ -1281,6 +1791,20 @@ def prepare_build(payload, origin="page", key_id=None):
     if gaps:
         detail = "；".join("%s 缺 %s" % (k, " ".join(v)) for k, v in gaps.items())
         return None, (400, "bad_request", "包源里没有这些包，编出来会失败：" + detail)
+    extra_packages, xerr = clean_pkg_list(payload.get("extra_packages"),
+                                          maxn=120, label="extra_packages")
+    if xerr:
+        return None, (400, "bad_request", xerr)
+    excluded_set = set(RECIPES["exclude_packages"])
+    hit_excl = [p for p in extra_packages if p in excluded_set]
+    if hit_excl:
+        return None, (400, "bad_request",
+                      "这些包被固定排除，不能通过专家模式添加：" + " ".join(hit_excl))
+    have = available_packages()
+    miss_extra = [p for p in extra_packages if have and p not in have]
+    if miss_extra:
+        return None, (400, "bad_request",
+                      "专家模式选的包不在包源里：" + " ".join(miss_extra[:10]))
     custom, err = clean_custom(payload.get("custom"))
     if err:
         return None, (400, "bad_request", err)
@@ -1302,7 +1826,8 @@ def prepare_build(payload, origin="page", key_id=None):
     now_ts = int(time.time())
     job = {"id": jid, "status": "queued", "detail": "排队中",
            "created": _now(), "created_ts": now_ts,
-           "items": items, "packages": collect_packages(items),
+           "items": items, "extra_packages": extra_packages,
+           "packages": collect_packages(items, extra_packages),
            "custom": custom, "template": TEMPLATE, "template_name": TEMPLATE_NAME,
            "t0": time.time(), "files": [], "origin": origin, "key_id": key_id or "",
            "pin_until": (now_ts + 7 * 86400) if origin == "api" else 0}
@@ -1435,6 +1960,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not self._authed_page():
                     return
                 return self._html(200, render_api_doc(self._nav()))
+            if path == "/api/packages/search":
+                if not self._authed_page():
+                    return
+                q = (parse_qs(urlparse(self.path).query).get("q") or [""])[0]
+                items = search_packages(q)
+                meta, _prov = package_meta()
+                return self._json(200, {"q": q, "items": items, "indexed": len(meta)})
             if path == "/api/jobs":
                 if not self._authed_page():
                     return
@@ -1601,6 +2133,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._post_keys()
             if path == "/admin/job":
                 return self._post_job_admin()
+            if path == "/api/packages/deps":
+                return self._post_pkg_deps()
             if path == "/api/build":
                 return self._post_build_page()
             return self._json(404, {"error": "not found"})
@@ -1780,12 +2314,40 @@ class Handler(BaseHTTPRequestHandler):
         return self._html(303, "", "text/plain",
                           {"Location": "/admin/keys?m=" + self._flash("已标记保留" if job["pinned"] else "已取消保留")})
 
+    def _post_pkg_deps(self):
+        if not self._authed_page():
+            return
+        if not self._csrf_ok():
+            return self._json(403, {"error": "csrf"})
+        try:
+            payload = self._body()
+        except ValueError:
+            return self._json(400, {"error": "body 不是合法 JSON"})
+        if not isinstance(payload, dict):
+            return self._json(400, {"error": "body 要是对象"})
+        packages, err = clean_pkg_list(payload.get("packages"), maxn=120, label="packages")
+        if err:
+            return self._json(400, {"error": err})
+        existing = []
+        raw_existing = payload.get("existing") or []
+        if isinstance(raw_existing, list):
+            for x in raw_existing:
+                if isinstance(x, str) and not x.startswith("-") and PKG_NAME_RE.match(x):
+                    existing.append(x)
+        return self._json(200, resolve_pkg_deps(packages, existing))
+
     def _post_build_page(self):
         if not self._authed_page():
             return
         if not self._csrf_ok():
             return self._json(403, {"error": "csrf"})
-        job, err = prepare_build(self._body(), origin="page")
+        try:
+            payload = self._body()
+        except ValueError:
+            return self._json(400, {"error": "body 不是合法 JSON"})
+        if not isinstance(payload, dict):
+            return self._json(400, {"error": "body 要是对象"})
+        job, err = prepare_build(payload, origin="page")
         if err:
             http, code, msg = err
             return self._json(http, {"error": msg})

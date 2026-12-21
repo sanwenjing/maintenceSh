@@ -29,7 +29,7 @@ RUN sed -i 's#http://archive.ubuntu.com#http://mirrors.cloud.tencent.com#g; s#ht
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY app/server.py app/authn.py app/webui.py app/recipes.json app/build_burn.py app/amltool.py app/netstack.py app/brand.py app/systemfix.py /app/
+COPY app/server.py app/authn.py app/webui.py app/recipes.json app/changelog.json app/build_burn.py app/amltool.py app/netstack.py app/brand.py app/systemfix.py /app/
 
 # 内置包源与烧录模板：构建时不再联网取包，换机器也不丢
 # 底座 A（legacy）：我们自己的 6.18 内核 + 内置包源

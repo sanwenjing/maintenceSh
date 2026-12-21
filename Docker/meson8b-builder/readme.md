@@ -1,6 +1,6 @@
 # meson8b-builder（玩客云固件构建站，一个容器搞定）
 
-> 更新（2026-12-19）：当前镜像 `repo.local.com/meson8b-builder:0.13.9`，底座 `kwrt`。正文里部分内容是 0.4 时期的（本地 360 个 ipk 等已被内网镜像站取代），**最新经验见文末「0.13.x 经验补记」**。
+> 更新（2026-12-21）：当前镜像 `repo.local.com/meson8b-builder:0.13.18`，底座 `kwrt`。正文里部分内容是 0.4 时期的（本地 360 个 ipk 等已被内网镜像站取代），**最新经验见文末「0.13.x 经验补记」**；0.13.18 起新增功能套餐、专家模式和版本改动记录，见文末。
 
 给「只想给玩客云刷个够用固件」这件事做的本地站点：浏览器勾选需要的功能，服务端用 OpenWrt
 ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.img.gz`，点一下下载，USB Burning Tool 直接导入烧进 eMMC。
@@ -56,9 +56,11 @@ ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.i
 |---|---|---|
 | GET | `/` | 配方页（勾选项、实际包列表实时预览） |
 | GET | `/healthz` | 探活：`status` / `imagebuilder` / `burn_ready` / `disk_free_gb` / `queue` |
-| POST | `/api/build` | body `{"items":["zerotier","wpad",…],"custom":{"lan_ip":"192.168.23.1","root_password":"admin","wifi_ssid":"","wifi_key":""}}` → `{"id":"…","queue_pos":1}`；缺包或参数不合法返回 400 |
+| POST | `/api/build` | body `{"items":["zerotier","wpad",…],"extra_packages":["aria2"],"custom":{"lan_ip":"<LAN_IP>","root_password":"<ROOT_PASSWORD>","wifi_ssid":"","wifi_key":""}}` → `{"id":"…","queue_pos":1}`；`extra_packages` 可选（专家模式包名，最多 120 个，服务端会校验包源与排除项）；缺包或参数不合法返回 400 |
 | GET | `/api/job/<id>` | 状态、耗时、产物列表，运行中附 `tail`（日志尾 4KB） |
 | GET | `/api/jobs` | 全部任务摘要 |
+| GET | `/api/packages/search?q=aria2` | 页面鉴权后可用：搜索全量包索引（至少 2 个字符，返回前 60 个：name/desc/size/section） |
+| POST | `/api/packages/deps` | 页面鉴权后可用：body `{"packages":["aria2"],"existing":["luci",…]}`，返回依赖闭包预览 `resolved/extra/missing/total_kb`（仅预览，最终以 ImageBuilder 为准） |
 | GET | `/out/<id>/<文件名>` | 下载产物（`Content-Disposition: attachment`） |
 
 `/api/build` 的 400 形态：`{"error":"本地包源缺包，编出来会失败：p910nd 缺 luci-app-p910nd"}`。
@@ -270,3 +272,13 @@ docker build --network host -t repo.local.com/meson8b-builder:0.13.9 .
 - 0.13.15（job 5d3ccff25d，sha256 31b554e1…4c3405，img.gz 128717352B）：= 0.13.14 + 0ca223c（tailscale-subnet-auto 三件套 + 首启 96 enable）。产物 files 已核对：`usr/sbin/tailscale-subnet-auto` md5 ae92fa7c…、`etc/init.d/tailscale-subnet-auto` md5 221fab54…、`etc/uci-defaults/96-tailscale-subnet-auto` md5 d0ab4193…（均 755）、zz-buildstation-wireless.json a20b5970…、wifi-reconcile 2777429d…、buildstation-release = `buildstation 0.13.15 (966018e)`。出包前 31.33 磁盘 3.2G 被 503 disk_low 拒收，按回收顺序清 out/ 旧 job（保留 0e71ce0a44）+ 删 0.13.13 及更早 builder tag 后 15G 可用，重提成功。
 
 - 0.13.16（job f2701b9dd7，sha256 b2d65813…00515098，img.gz 128717561B）：= 0.13.15 + 状态页新增独立「构建版本」行（`10_system.js` 读 `/etc/buildstation.json`，显示 `镜像版本 (commit) · job <id> · 出包时间`；新增 `/usr/share/rpcd/acl.d/zz-buildstation.json` 放行读 `/etc/buildstation.json`、`/etc/buildstation-release`）。`server.py::build_overlay_kwrt` 每次出包写 `/etc/buildstation.json`（version/commit/image_time/job/job_time）；原 `/etc/buildstation-release` 与 os-release 拼接保持不变。产物 files 已核对：`etc/buildstation.json` = `{"version":"0.13.16","commit":"cb8154b","image_time":"12-20 07:25","job":"f2701b9dd7","job_time":"12-20 07:29"}`；10_system.js md5 29523ded…、zz-buildstation.json 7efab943…；本地烧录包 `C:\owtmp\burn\0.13.16\kwrt-0.13.16-burn.img`（363857788B）。
+
+### 0.13.17–0.13.18 经验补记（2026-12-21）
+
+- 0.13.17：构建日志封顶——单任务 `/data/jobs/<id>.log` 超过 10MB 后原地截断只留尾部，任务日志最多保留最近 20 个；容器 stdout/stderr 用 `--log-opt max-size=1m --log-file=1` 封顶；管理员恢复码只写容器内存 `/dev/shm`，5 分钟窗口，不落盘、不进日志。
+- 0.13.18：
+  - **底座无线扩展**：`base_packages` 从 65 个增到 84 个，新增 `usb-modeswitch` + `libusb-1.0-0`（USB 无线网卡不再卡在 CD-ROM 模式）、`wireless-regdb`，以及 MT7921/MT7925、RT2800、RTL8812AU/8814AU/8821AU/8822CU/8723DU、RTL8851BU/8852BU/8852CU、RTL8192DU、ATH9K-HTC、CARL9170、Broadcom BCMFMAC 等驱动（依赖的 firmware 由 opkg 自动带入）。
+  - **页面功能套餐**：在 docker 组之后新增下载工具、媒体服务、网盘与同步、内网穿透、远程接入、DNS 与分流、网络工具共 7 组；`recipes.json` 新增 `presets`（轻量路由 / NAS + 下载 / Docker + 下载 / 网络诊断 + DNS），一键勾好常用组合。全部卡片包的依赖闭包已按本地索引核对 0 缺失。
+  - **专家模式**：页面末尾折叠区可按英文包名/描述搜索全量 KWRT 索引（约 1.1 万包），选中后调用 `/api/packages/deps` 预览自动补装的依赖与占用空间；提交时放进 `extra_packages`，`prepare_build` 会二次校验包源与 `exclude_packages`，最多 120 个。
+  - **版本改动记录**：新增 `app/changelog.json`（Dockerfile 已 COPY），页头版本号 `vX.Y.Z` 支持悬停看本版摘要、点击弹窗看本版与历史完整改动；没有登记的版本自动回落显示构建 commit/时间。
+  - **wifi-reconcile 0.13.18**：按 `iw phy info` 的能力选频段（5G 优先）、非 DFS 信道（5G 36/40/44/48/149/153/157/161，2.4G 6/1/11…）与频宽（5G 有 VHT 用 VHT80，否则 HT40/HT20；2.4G HT20；信道 165 强制 HT40）；跳过不支持 AP 的网卡；USB 网卡日志带 `usb=vid:pid`；冷启动等待 phy、iw 能力重试；`wifi reload` 最多 2 轮并等待 AP 空口；保留用户自定义 SSID/密码/有效信道。已在 RTL8821CU 活设备热替换并连跑两次 `boot` 验证：rc=0、wireless 配置 md5 不变、AP 未中断。

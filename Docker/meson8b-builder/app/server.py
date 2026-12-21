@@ -964,20 +964,56 @@ h1{margin:0;font-size:19px;font-weight:650;display:flex;gap:9px;align-items:base
 .hd .links a{color:#6b7280;font-size:13.5px;text-decoration:none}
 .hd .links a:hover{color:var(--acc)}
 .hd .who{color:var(--fg);font-size:13.5px;border-left:1px solid var(--line);padding-left:12px}
+.tools-link{font-size:12.5px;color:#6b7280;text-decoration:none;border-left:1px solid var(--line);padding-left:12px;margin-left:2px;white-space:nowrap}
+.tools-link:hover{color:var(--acc)}
 header p{margin:6px 0 0;color:var(--mut);font-size:13px}
 main{max-width:980px;margin:22px auto 60px;padding:0 20px}
 .card{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:18px 20px;margin-bottom:16px}
 .card h2{margin:0 0 4px;font-size:15px;font-weight:650;display:flex;gap:8px;align-items:center}
 .card h2 .tag{font-size:11px;font-weight:500;color:var(--mut);border:1px solid var(--line);border-radius:6px;padding:1px 6px}
 .hint{color:var(--mut);font-size:13px;margin:0 0 12px}
-.row{display:flex;gap:10px;padding:9px 10px;border:1px solid var(--line);border-radius:8px;margin-bottom:8px;cursor:pointer;align-items:flex-start}
-.row:hover{border-color:#c7d2fe;background:#fafbff}
-.row.dead{background:#fbfbfc;cursor:not-allowed;opacity:.72}
-.row .miss{color:#b45309;font-size:12px}
+.selectcard{padding:16px 18px}
+.selhead{display:flex;gap:12px;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;margin-bottom:12px}
+.selhead h2{margin:0 0 2px}
+.selhead .hint{margin:0}
+.modesw{display:inline-flex;background:#f3f4f6;border:1px solid var(--line);border-radius:9px;padding:3px;gap:2px;flex:0 0 auto}
+.modebtn{background:transparent;color:#4b5563;border:0;border-radius:6px;padding:6px 11px;font-size:13px;line-height:1.25;display:inline-flex;gap:5px;align-items:center;cursor:pointer;font-weight:500}
+.modebtn:hover{color:#1f2937}
+.modebtn.active{background:#fff;color:#1668dc;box-shadow:0 1px 3px rgba(15,23,42,.12);font-weight:600}
+.cnt{display:none;font:600 11px/1 ui-monospace,Consolas,monospace;color:#1668dc;background:#e3efff;border-radius:99px;padding:2px 5px;min-width:16px;text-align:center}
+.cnt.on{display:inline-block}
+.modebtn.active .cnt{background:#dbeafe}
+.presetline{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 0 12px;border-top:1px solid var(--line)}
+.presetlabel{font-size:12.5px;color:var(--mut);flex:0 0 auto}
+.preset-row{display:flex;flex-wrap:wrap;gap:6px}
+.preset-row .btn2{padding:5px 10px;font-size:12.5px;border-radius:7px}
+.preset-row .btn2.on{border-color:#7aa7ee;background:#eff5ff;color:#1451a8;font-weight:600}
+.selfilter{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:0 0 10px;font-size:12.5px;color:var(--mut)}
+.selchips{display:flex;gap:5px;flex-wrap:wrap}
+.selchip{cursor:pointer;border:1px solid #c7dbfb;background:#eff5ff;color:#1451a8;border-radius:99px;padding:2px 8px;font-size:12px;font-family:inherit;line-height:1.5}
+.selchip:hover{background:#e3efff;border-color:#9fc4f8}
+.catwrap{overflow-x:auto;margin:0 -2px 12px;padding:2px;scrollbar-width:thin}
+.cattabs{display:flex;gap:6px;flex-wrap:nowrap;min-width:max-content}
+.cattab{background:#fff;color:#4b5563;border:1px solid var(--line);border-radius:999px;padding:5px 10px;font-size:12.5px;line-height:1.3;cursor:pointer;white-space:nowrap;display:inline-flex;gap:4px;align-items:center;font-weight:500}
+.cattab:hover{border-color:#c7d2fe;background:#fafbff}
+.cattab.active{background:#eff5ff;border-color:#9fc4f8;color:#1451a8;font-weight:600}
+.grphead{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;margin:0 0 9px}
+.grphead b{font-size:13.5px}
+.grphead .ghint{color:var(--mut);font-size:12px}
+.grphead .tag{font-size:11px;font-weight:500;color:var(--mut);border:1px solid var(--line);border-radius:6px;padding:1px 6px}
+.opts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.opt{display:flex;gap:8px;align-items:flex-start;padding:10px 11px;border:1px solid var(--line);border-radius:9px;background:#fff;cursor:pointer;transition:border-color .15s,background .15s,box-shadow .15s}
+.opt:hover{border-color:#b9cdf3;background:#fafbff}
+.opt.on{border-color:#7aa7ee;background:#f2f7ff;box-shadow:inset 0 0 0 1px rgba(22,104,220,.18)}
+.opt.dead{background:#fbfbfc;cursor:not-allowed;opacity:.72}
+.opt input{margin:2px 0 0;flex:0 0 auto;accent-color:var(--acc)}
+.optbody{min-width:0}
+.opt .t{display:block;font-weight:600;font-size:13.5px;line-height:1.4}
+.opt .d{display:block;color:var(--mut);font-size:12px;line-height:1.5;margin-top:2px}
+.opt .miss{color:#b45309;font-size:12px;display:block;margin-top:2px}
+@media(max-width:820px){.opts{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:540px){.opts{grid-template-columns:1fr}.selhead{align-items:stretch}.modesw{align-self:flex-start}}
 .warn{border-color:#fcd34d;background:#fffbeb}
-.row input{margin:3px 0 0}
-.row .t{font-weight:550}
-.row .d{color:var(--mut);font-size:12.5px}
 .base{font-family:ui-monospace,Consolas,monospace;font-size:12.5px;color:#374151;background:#f3f4f6;border-radius:8px;padding:12px;word-break:break-all}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}
 .fld label{display:block;font-size:12.5px;color:var(--mut);margin-bottom:4px}
@@ -997,15 +1033,20 @@ a{color:var(--acc)}
 .btn2.mini{padding:4px 10px;font-size:12.5px}
 details.fold>summary{cursor:pointer;font-size:17px;font-weight:700;list-style:none;outline:none}
 details.fold>summary::-webkit-details-marker{display:none}
-details.fold>summary:before{content:"\25B8";color:#6b7280;margin-right:6px;font-weight:400}
-details.fold[open]>summary:before{content:"\25BE"}
+details.fold>summary:before{content:"▸";color:#6b7280;margin-right:6px;font-weight:400}
+details.fold[open]>summary:before{content:"▾"}
 details.fold>summary .mut{font-weight:400;font-size:13px}
+details.fold.foldcard{padding:12px 18px}
+details.fold.foldcard>summary{font-size:14px;font-weight:600;line-height:1.5;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+details.fold.foldcard>summary:before{flex:0 0 auto}
+details.fold.foldcard>summary .tag{font-size:11px;font-weight:500;color:var(--mut);border:1px solid var(--line);border-radius:6px;padding:1px 6px}
+details.fold.foldcard[open]>summary{margin-bottom:10px}
 #mask{position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:50;display:none;align-items:center;justify-content:center;padding:20px}
 #mask .box{background:#fff;border-radius:12px;max-width:560px;width:100%;padding:22px 24px;box-shadow:0 20px 60px rgba(0,0,0,.25);max-height:86vh;overflow:auto}
-.preset-row{display:flex;flex-wrap:wrap;gap:8px}
 .expert-search{display:flex;gap:8px;margin:10px 0}
 .expert-search input{flex:1;min-width:0;padding:9px 10px;border:1px solid var(--line);border-radius:8px;font-size:14px;font-family:inherit}
 .expert-search input:focus{outline:none;border-color:var(--acc);box-shadow:0 0 0 3px rgba(22,104,220,.12)}
+#expert_res{max-height:320px;overflow-y:auto;padding-right:2px}
 .pkgresult{border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin-bottom:6px;display:flex;gap:10px;align-items:flex-start;justify-content:space-between}
 .pkgresult .pn{font-family:ui-monospace,Consolas,monospace;font-weight:650;font-size:13px;word-break:break-all}
 .pkgresult .pd{color:var(--mut);font-size:12px;line-height:1.5}
@@ -1021,17 +1062,15 @@ details.fold>summary .mut{font-weight:400;font-size:13px}
 .chg .past{padding-top:10px;border-top:1px solid var(--line);margin-top:14px}
 </style></head><body>
 <header><div class="hd"><h1>玩客云固件构建站 <span class="verwrap"><button type="button" class="ver" id="verbtn" aria-haspopup="dialog" aria-label="查看版本改动"><span>__VER__</span></button><span class="verpop" id="verpop">__VER_POP__</span></span></h1>
-__NAV__</div>
+__NAV____TOOLS_LINK__</div>
 <p>只有一台设备：Thunder OneCloud / amlogic-meson8b。产物是 <b>*_burn.img.gz</b>，USB Burning Tool 直接导入就能烧，不用另外转换</p></header>
 <main>
-__TOOLS__
+__NOTICE__
 <form id="f">
+__SELECT_CARD__
 __CUSTOM__
 __BASE_CARD__
-__PRESETS__
-__GROUPS__
-__EXPERT__
-<div class="card">
+<div class="card" id="buildCard">
   <h2>开始构建</h2>
   <p class="mut" id="tpl" style="margin:2px 0 14px">烧录模板：—</p>
   <p><button type="submit" id="go">开始构建</button>
@@ -1053,6 +1092,7 @@ __EXPERT__
   <div id="mbody" class="mut" style="font-size:14px;line-height:1.7"></div>
   <p style="margin-top:18px;text-align:right"><button type="button" class="btn2" onclick="closeModal()">知道了</button></p>
 </div></div>
+__TOOLS_TPL__
 </main>
 <script>
 const GROUPS = __GROUPS_JSON__;
@@ -1064,8 +1104,12 @@ const CUR_VER = __CUR_VER_JSON__;
 const CUR_META = __CUR_META_JSON__;
 const SHOW_VER_LABEL = __SHOW_VER_JSON__;
 const ITEMS = {};
-GROUPS.forEach(g => g.items.forEach(i => ITEMS[i.id] = i));
+const ITEM_GROUP = {};
+GROUPS.forEach(g => g.items.forEach(i => { ITEMS[i.id] = i; ITEM_GROUP[i.id] = g.id; }));
 let EXPERT = [];
+let ACTIVE_MODE = 'simple';
+let ACTIVE_GROUP = '';
+const LS_UI = 'meson8b.ui.v1';
 function selected(){
   return [...document.querySelectorAll('input[name=item]:checked')].map(x=>x.value);
 }
@@ -1080,6 +1124,73 @@ function pkgs(){
   EXPERT.forEach(p=>set.add(p));
   return [...set].concat(EXCL.map(p=>'-'+p));
 }
+function saveUI(){
+  try{ localStorage.setItem(LS_UI, JSON.stringify({mode:ACTIVE_MODE, group:ACTIVE_GROUP})); }catch(e){}
+}
+function loadUI(){
+  try{ return JSON.parse(localStorage.getItem(LS_UI) || 'null') || {}; }catch(e){ return {}; }
+}
+function activateGroup(gid, persist){
+  if(!GROUPS.some(g=>g.id===gid)) gid = GROUPS.length ? GROUPS[0].id : '';
+  ACTIVE_GROUP = gid;
+  document.querySelectorAll('.cattab').forEach(btn=>{
+    const on = btn.dataset.group === gid;
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  document.querySelectorAll('.grp-panel').forEach(p=>{
+    const on = p.dataset.group === gid;
+    p.classList.toggle('active', on);
+    p.hidden = !on;
+  });
+  if(persist) saveUI();
+}
+function setMode(mode, persist){
+  ACTIVE_MODE = mode === 'expert' ? 'expert' : 'simple';
+  const simple = document.getElementById('simplePanel');
+  const expert = document.getElementById('expertPanel');
+  if(simple) simple.hidden = ACTIVE_MODE !== 'simple';
+  if(expert) expert.hidden = ACTIVE_MODE !== 'expert';
+  document.querySelectorAll('.modebtn').forEach(btn=>{
+    const on = btn.dataset.mode === ACTIVE_MODE;
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-selected', on ? 'true' : 'false');
+  });
+  if(persist) saveUI();
+}
+function setCount(el, n){
+  if(!el) return;
+  el.textContent = String(n);
+  el.classList.toggle('on', n > 0);
+}
+function renderSummary(selArr){
+  const box = document.getElementById('selSummary');
+  if(!box) return;
+  if(!selArr.length){ box.style.display = 'none'; box.innerHTML = ''; return; }
+  box.style.display = 'flex';
+  box.innerHTML = '';
+  const lab = document.createElement('span');
+  lab.innerHTML = '已选功能 <b>' + selArr.length + '</b> 项：';
+  box.appendChild(lab);
+  const chips = document.createElement('div'); chips.className = 'selchips';
+  selArr.forEach(id=>{
+    const it = ITEMS[id]; if(!it) return;
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'selchip'; b.textContent = it.name; b.title = '点击跳到所在分类';
+    b.addEventListener('click', ()=>activateGroup(ITEM_GROUP[id], true));
+    chips.appendChild(b);
+  });
+  box.appendChild(chips);
+}
+function syncPresetActive(selSet){
+  document.querySelectorAll('[data-preset]').forEach(btn=>{
+    const p = PRESETS.find(x=>x.id===btn.dataset.preset); if(!p) return;
+    const want = new Set(p.items || []);
+    let same = selSet.size === want.size;
+    if(same) for(const id of want){ if(!selSet.has(id)){ same = false; break; } }
+    btn.classList.toggle('on', same);
+  });
+}
 function render(){
   document.getElementById('pk').textContent = pkgs().join(' ');
   const c = custom();
@@ -1088,6 +1199,20 @@ function render(){
   else bits.push('WiFi 自动命名');
   document.getElementById('tpl').textContent =
     `烧录模板：__TPL_NAME__（32MB 引导分区，内核不压缩）· ${bits.join('，')}`;
+  const selArr = selected();
+  const selSet = new Set(selArr);
+  document.querySelectorAll('.opt').forEach(l=>{
+    const inp = l.querySelector('input[name=item]');
+    if(inp) l.classList.toggle('on', inp.checked);
+  });
+  GROUPS.forEach(g=>{
+    const n = g.items.filter(i=>selSet.has(i.id)).length;
+    setCount(document.querySelector('.cattab[data-group="' + g.id + '"] .cnt'), n);
+  });
+  renderSummary(selArr);
+  setCount(document.getElementById('modeSimpleN'), selArr.length);
+  setCount(document.getElementById('modeExpertN'), EXPERT.length);
+  syncPresetActive(selSet);
 }
 function custom(){
   const g = id => (document.getElementById(id)||{}).value || '';
@@ -1145,8 +1270,14 @@ function restoreForm(){
 document.addEventListener('input', saveSoon);
 document.addEventListener('change', saveSoon);
 document.getElementById('rst').addEventListener('click', ()=>{
-  try{ localStorage.removeItem(LS); }catch(e){}
+  try{ localStorage.removeItem(LS); localStorage.removeItem(LS_UI); }catch(e){}
   location.reload();
+});
+document.querySelectorAll('.cattab').forEach(btn=>{
+  btn.addEventListener('click', ()=>activateGroup(btn.dataset.group, true));
+});
+document.querySelectorAll('.modebtn').forEach(btn=>{
+  btn.addEventListener('click', ()=>setMode(btn.dataset.mode, true));
 });
 
 // ---- 一键方案 ----
@@ -1194,6 +1325,7 @@ function renderExpert(){
     });
   }
   xcount.textContent = String(EXPERT.length);
+  setCount(document.getElementById('modeExpertN'), EXPERT.length);
 }
 function renderResults(items){
   lastResults = items || [];
@@ -1333,9 +1465,24 @@ function showChangelog(){
 }
 const verbtn = document.getElementById('verbtn');
 if(verbtn) verbtn.addEventListener('click', showChangelog);
+const toolsLink = document.getElementById('toolsLink');
+if(toolsLink) toolsLink.addEventListener('click', e=>{
+  e.preventDefault();
+  const tpl = document.getElementById('toolsTpl');
+  if(tpl) openModal('刷机工具', tpl.innerHTML);
+});
 
 restoreForm();
 renderExpert();
+const initUI = loadUI();
+const initSel = selected();
+let initGroup = (initUI.group && GROUPS.some(g=>g.id===initUI.group)) ? initUI.group : '';
+if(!initGroup){
+  const withSel = GROUPS.find(g=>g.items.some(i=>initSel.includes(i.id)));
+  initGroup = withSel ? withSel.id : ((GROUPS[0] && GROUPS[0].id) || '');
+}
+setMode(initUI.mode === 'expert' ? 'expert' : 'simple', false);
+activateGroup(initGroup, false);
 render();
 if(EXPERT.length) updateDeps();
 let timer=null, jid=null;
@@ -1385,7 +1532,8 @@ function esc(s){ return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&
 
 
 def render_page(nav=""):
-    blocks = []
+    group_html = []
+    tab_html = []
     base_miss = [p for p in RECIPES["base_packages"]
                  if available_packages() and p not in available_packages()]
     notice = ""
@@ -1393,7 +1541,7 @@ def render_page(nav=""):
         notice = ('<div class="card warn"><h2>包源缺底座包</h2>'
                   '<p class="hint">这些包不在 ImageBuilder 的 packages 目录里，'
                   '现在点构建必然失败：%s</p></div>' % html.escape(" ".join(base_miss)))
-    for g in RECIPES["groups"]:
+    for idx, g in enumerate(RECIPES["groups"]):
         rows = []
         for it in g["items"]:
             miss = missing_for(it["id"])
@@ -1402,13 +1550,13 @@ def render_page(nav=""):
             dead = bool(miss) or tpl_miss
             note = ""
             if miss:
-                note = '<br><span class="miss">包源缺：%s</span>' % html.escape(" ".join(miss))
+                note = '<span class="miss">包源缺：%s</span>' % html.escape(" ".join(miss))
             if tpl_miss:
-                note += ('<br><span class="miss">缺模板 %s（把对应烧录包放进 /data/template/）</span>'
+                note += ('<span class="miss">缺模板 %s（把对应烧录包放进 /data/template/）</span>'
                          % html.escape(it["template"]))
             rows.append(
-                '<label class="row%s"><input type="checkbox" name="item" value="%s"%s%s>'
-                '<span><span class="t">%s</span><br><span class="d">%s</span>%s</span></label>'
+                '<label class="opt%s"><input type="checkbox" name="item" value="%s"%s%s>'
+                '<span class="optbody"><span class="t">%s</span><span class="d">%s</span>%s</span></label>'
                 % (" dead" if dead else "", it["id"],
                    " checked" if it.get("default") and not dead else "",
                    " disabled" if dead else "",
@@ -1416,9 +1564,19 @@ def render_page(nav=""):
             )
         tag = '<span class="tag">单选</span>' if g.get("mode") == "single" else ""
         hint = g.get("note") or ("只能选一个，避免两个组网服务抢路由" if g.get("mode") == "single" else "按需勾选，互不冲突")
-        blocks.append(
-            '<div class="card"><h2>%s %s</h2><p class="hint">%s</p>%s</div>'
-            % (html.escape(g["name"]), tag, html.escape(hint), "".join(rows))
+        gid = g["id"]
+        group_html.append(
+            '<section class="grp-panel%s" data-group="%s" id="grp-%s" role="tabpanel" aria-label="%s"%s>'
+            '<div class="grphead"><b>%s</b>%s<span class="ghint">%s</span></div>'
+            '<div class="opts">%s</div></section>'
+            % (" active" if idx == 0 else "", gid, gid, html.escape(g["name"]),
+               "" if idx == 0 else " hidden", html.escape(g["name"]), tag, html.escape(hint),
+               "".join(rows))
+        )
+        short = g.get("short") or g["name"]
+        tab_html.append(
+            '<button type="button" class="cattab%s" data-group="%s" role="tab" aria-selected="%s" aria-controls="grp-%s">%s <span class="cnt"></span></button>'
+            % (" active" if idx == 0 else "", gid, "true" if idx == 0 else "false", gid, html.escape(short))
         )
     tools = static_files()
     if tools:
@@ -1432,17 +1590,21 @@ def render_page(nav=""):
                 % (html.escape(f["name"]), html.escape(f["name"]),
                    f["size"] / 1048576, f["sha256"])
             )
-        tools_html = (
-            '<div class="card"><h2>先装刷机工具 <span class="tag">Windows</span></h2>'
-            '<p class="hint">Amlogic 官方 USB Burning Tool，我们只做内网镜像转发，不改它。'
+        tools_link = '<a href="#" id="toolsLink" class="tools-link" title="查看刷机工具下载与校验值">刷机工具 ↗</a>'
+        tools_tpl = (
+            '<template id="toolsTpl"><p style="margin:0 0 10px;font-size:13px;color:var(--mut)">'
+            'Amlogic 官方 USB Burning Tool，我们只做内网镜像转发，不改它。'
             '安装时它会装驱动（WorldCup Device），杀毒软件可能报风险，属正常现象。'
-            '下完先对一下上面的 sha256 再双击。</p>%s</div>' % "".join(rows)
+            '下完先对一下 sha256 再双击。</p>%s</template>' % "".join(rows)
         )
     else:
-        tools_html = ""
+        tools_link = ""
+        tools_tpl = ""
     d = CUSTOM_DEFAULTS
     custom_html = (
-        '<div class="card"><h2>后台与网络 <span class="tag">写进固件，首启生效</span></h2>'
+        '<details class="card fold foldcard"><summary><span>后台与网络</span>'
+        '<span class="tag">写进固件，首启生效</span>'
+        '<span class="mut">默认值已填，点开修改品牌、后台地址、密码和 WiFi</span></summary>'
         '<p class="hint">这几项在第一次开机时应用一次（改的是 uci 配置，之后你在 LuCI 里怎么改都行，'
         '升级固件也不会被顶回去）。WiFi 那两项现在都有默认值——玩客云本体没有无线，'
         '插上 USB 网卡才会自动开 AP，所以默认值平时不生效，插卡即用。</p>'
@@ -1463,7 +1625,7 @@ def render_page(nav=""):
         '<p class="hint" style="margin:10px 0 0">WiFi 名称留空时按网卡自己算：'
         '<b>OpenWrt-&lt;网卡MAC后6位&gt;-2.4G</b> / <b>-5G</b>，一眼能看出连哪个频段。'
         '默认密码 <code>12345678</code> 是公开的，连上后请到无线设置里改掉。</p>'
-        '</div>'
+        '</details>'
         % (html.escape(str(d.get("brand") or "OpenWrt")),
            html.escape(str(d.get("lan_ip") or "192.168.23.1")),
            html.escape(str(d.get("root_password") or "admin")),
@@ -1478,20 +1640,25 @@ def render_page(nav=""):
         preset_rows.append(
             '<button type="button" class="btn2" data-preset="%s" title="%s">%s</button>'
             % (html.escape(p["id"]), html.escape(p["desc"]), html.escape(p["name"])))
-    if preset_rows:
-        presets_html = (
-            '<div class="card"><h2>一键方案 <span class="tag">懒人入口</span></h2>'
-            '<p class="hint">不知道自己该选什么？点一下把常用组合一次勾好；想微调再改下面的功能卡片。</p>'
-            '<div class="preset-row">%s</div></div>' % "".join(preset_rows))
-    else:
-        presets_html = ""
-    expert_html = (
-        '<details class="card fold" id="expert" style="font-size:14px">'
-        '<summary style="font-size:15px">专家模式：全量 KWRT 包搜索 '
-        '<span class="tag">可选</span><span class="mut">（全量包名，自动补依赖预览）</span></summary>'
-        '<p class="hint" style="margin:12px 0 0">给知道包名/英文关键词的人用：可以搜 KWRT 源里全部可用包，'
-        '选中后这里会自动列出将补装的依赖和大约占用空间；不选就不用管这一段。'
-        '已知的常用功能在上面的「功能套餐」里点选更简单。</p>'
+    preset_html = ('<div class="preset-row">%s</div>' % "".join(preset_rows)) if preset_rows else ''
+    select_html = (
+        '<div class="card selectcard" id="selectCard">'
+        '<div class="selhead"><div><h2>功能套餐</h2>'
+        '<p class="hint">点选需要的功能，包与依赖自动合并；两种模式随时切换，已选内容互不影响。</p></div>'
+        '<div class="modesw" role="tablist" aria-label="功能选择模式">'
+        '<button type="button" class="modebtn active" id="modeBtnSimple" data-mode="simple" role="tab" aria-selected="true">傻瓜模式 <span class="cnt" id="modeSimpleN"></span></button>'
+        '<button type="button" class="modebtn" id="modeBtnExpert" data-mode="expert" role="tab" aria-selected="false">专家模式 <span class="cnt" id="modeExpertN"></span></button>'
+        '</div></div>'
+        '<div class="mode-panel" id="simplePanel">'
+        '<div class="presetline"><span class="presetlabel">一键方案</span>%s</div>'
+        '<div class="selfilter" id="selSummary" style="display:none"></div>'
+        '<div class="catwrap"><div class="cattabs" id="catTabs" role="tablist" aria-label="功能分类">%s</div></div>'
+        '<div class="grp-panels" id="grpPanels">%s</div>'
+        '</div>'
+        '<div class="mode-panel" id="expertPanel" hidden>'
+        '<p class="hint" style="margin:0">给知道包名/英文关键词的人用：可以搜 KWRT 源里全部可用包，'
+        '选中后自动列出将补装的依赖和大约占用空间；不选就不用管这一段。'
+        '常用功能在「傻瓜模式」里点选更简单。</p>'
         '<div class="expert-search">'
         '<input id="expert_q" placeholder="输入包名或英文描述，至少 2 个字符，例如 aria2 / wireguard / printer" autocomplete="off">'
         '<button type="button" class="btn2 mini" id="expert_go">搜索</button></div>'
@@ -1499,24 +1666,26 @@ def render_page(nav=""):
         '<div class="expert-sel" style="margin-top:10px">'
         '<div class="hint" style="margin:0 0 4px">已选的专家包 <span id="expert_n">0</span> 个：</div>'
         '<div class="chips" id="expert_chips"><span class="mut" style="font-size:12.5px">还没有选择</span></div>'
-        '<div id="expert_dep" class="depbox" style="display:none"></div></div></details>'
+        '<div id="expert_dep" class="depbox" style="display:none"></div></div>'
+        '</div></div>'
+        % (preset_html, "".join(tab_html), "".join(group_html))
     )
     cur_ver = BUILD_ID or VERSION
     cur_meta = {"commit": SHOW_COMMIT, "time": SHOW_TIME}
-    return (PAGE.replace("__TOOLS__", tools_html)
+    return (PAGE.replace("__TOOLS_LINK__", tools_link)
+                .replace("__TOOLS_TPL__", tools_tpl)
                 .replace("__NAV__", nav)
+                .replace("__NOTICE__", notice)
+                .replace("__SELECT_CARD__", select_html)
                 .replace("__VER_POP__", render_ver_pop())
                 .replace("__VER__", html.escape(SHOW_VER))
                 .replace("__VER_TIP__", html.escape(VER_TIP))
                 .replace("__CUSTOM__", custom_html)
                 .replace("__BASE_CARD__", base_html)
-                .replace("__PRESETS__", presets_html)
-                .replace("__EXPERT__", expert_html)
                 .replace("__TPL_NAME__", html.escape(TEMPLATE_NAME))
-                .replace("__GROUPS__", notice + "".join(blocks))
                 .replace("__GROUPS_JSON__", _js_json([
-                    {"id": g["id"], "name": g["name"], "mode": g.get("mode", "multi"),
-                     "items": g["items"]} for g in RECIPES["groups"]]))
+                    {"id": g["id"], "name": g["name"], "short": g.get("short") or g["name"],
+                     "mode": g.get("mode", "multi"), "items": g["items"]} for g in RECIPES["groups"]]))
                 .replace("__BASE_JSON__", _js_json(RECIPES["base_packages"]))
                 .replace("__EXCL_JSON__", _js_json(RECIPES["exclude_packages"]))
                 .replace("__PRESETS_JSON__", _js_json(PRESETS))
@@ -1538,10 +1707,10 @@ def render_base_card():
                     % (" miss" if miss else "", html.escape(p)))
     miss = sum(1 for r in rows if 'chip miss' in r)
     warn = (' <span class="st warn">缺 %d 个</span>' % miss) if miss else ''
-    return ('<details class="card fold"><summary>底座<span class="tag">%d 个包</span>'
-            '<span class="mut">（固定层，不用选，点开看清单）</span>%s</summary>'
-            '<p class="hint" style="margin:12px 0 0">%s</p>'
-            '<div class="chips" style="margin-top:8px">%s</div>'
+    return ('<details class="card fold foldcard"><summary><span>底座</span><span class="tag">%d 个包</span>'
+            '<span class="mut">固定层，不用选，点开看清单</span>%s</summary>'
+            '<p class="hint" style="margin:0 0 10px">%s</p>'
+            '<div class="chips">%s</div>'
             '<p class="hint" style="margin:12px 0 0">%s</p></details>'
             % (len(pkgs), warn, html.escape(note), "".join(rows), html.escape(wifi_note)))
 

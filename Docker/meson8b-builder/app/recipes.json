@@ -116,6 +116,7 @@
     {
       "id": "docker",
       "name": "应用容器（Docker）",
+      "short": "Docker",
       "mode": "single",
       "items": [
         {
@@ -146,6 +147,7 @@
     {
       "id": "download",
       "name": "下载工具",
+      "short": "下载",
       "mode": "multi",
       "note": "按需多选，互不冲突；不选就没下载器",
       "items": [
@@ -182,6 +184,7 @@
     {
       "id": "media",
       "name": "媒体服务",
+      "short": "媒体",
       "mode": "multi",
       "note": "给电视/手机发现媒体文件",
       "items": [
@@ -199,6 +202,7 @@
     {
       "id": "cloud",
       "name": "网盘与同步",
+      "short": "网盘",
       "mode": "multi",
       "note": "按需勾选；体积较大的已标注，注意 eMMC 空间",
       "items": [
@@ -243,6 +247,7 @@
     {
       "id": "tunnel",
       "name": "内网穿透",
+      "short": "穿透",
       "mode": "multi",
       "note": "FRP / xfrpc 按需选择；需要自己有公网服务器或 FRP 服务",
       "items": [
@@ -278,6 +283,7 @@
     {
       "id": "remote",
       "name": "远程接入",
+      "short": "远程",
       "mode": "multi",
       "note": "WireGuard 已在底座，这里是 OpenVPN",
       "items": [
@@ -295,6 +301,7 @@
     {
       "id": "dns",
       "name": "DNS 与分流",
+      "short": "DNS",
       "mode": "single",
       "note": "单选，避免两个 DNS 插件抢 53 端口；不选就用底座 dnsmasq-full",
       "items": [
@@ -321,6 +328,7 @@
     {
       "id": "nettools",
       "name": "网络工具",
+      "short": "网络",
       "mode": "multi",
       "note": "排障和测速常用的小工具，体积都很小",
       "items": [
@@ -365,6 +373,7 @@
     {
       "id": "vpn",
       "name": "组网 / 穿透（可同时勾选）",
+      "short": "组网",
       "mode": "multi",
       "items": [
         {
@@ -392,6 +401,7 @@
     {
       "id": "sys",
       "name": "系统增强",
+      "short": "系统",
       "items": [
         {
           "id": "upnp",

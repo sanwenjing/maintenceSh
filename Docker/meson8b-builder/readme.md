@@ -1,13 +1,13 @@
 # meson8b-builder（玩客云固件构建站，一个容器搞定）
 
-> 更新（2026-12-21）：当前镜像 `repo.local.com/meson8b-builder:0.13.18`，底座 `kwrt`。正文里部分内容是 0.4 时期的（本地 360 个 ipk 等已被内网镜像站取代），**最新经验见文末「0.13.x 经验补记」**；0.13.18 起新增功能套餐、专家模式和版本改动记录，见文末。
+> 更新（2026-12-21）：当前镜像 `repo.local.com/meson8b-builder:0.13.19`，底座 `kwrt`。正文里部分内容是 0.4 时期的（本地 360 个 ipk 等已被内网镜像站取代），**最新经验见文末「0.13.x 经验补记」**；0.13.18 起新增功能套餐、专家模式和版本改动记录，0.13.19 起页面压成单张功能卡（傻瓜/专家模式切换）并把次要区域折叠，见文末。
 
 给「只想给玩客云刷个够用固件」这件事做的本地站点：浏览器勾选需要的功能，服务端用 OpenWrt
 ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.img.gz`，点一下下载，USB Burning Tool 直接导入烧进 eMMC。
 对标 openwrt.ai 的功能，但只服务一台设备（Thunder OneCloud / amlogic-meson8b），砍掉在线商店和
 上万种组合，保留真正的选择权（共享 / 打印 / 组网 / 无线网卡）。
 
-镜像 `repo.local.com/meson8b-builder:0.13.9`，容器 `meson8b-builder`，
+镜像 `repo.local.com/meson8b-builder:0.13.19`，容器 `meson8b-builder`，
 目录 `/root/git/maintenceSh/Docker/meson8b-builder/`，监听宿主 `8099`。
 
 0.4 相对 0.3 的三处实质改动（都是照着 openwrt.ai 的 kwrt 12.08 玩客云包对齐的）：
@@ -26,7 +26,7 @@ ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.i
 - 做：「文件与打印共享」不再当勾选项，直接进底座必装：`kmod-fs-ksmbd` + `ksmbd-server`
   （真能共享，不只是内核模块）、`kmod-usb-printer` + `p910nd`、`automount` + UAS、
   `kmod-fs-ntfs3`（NTFS 读写走内核原生，不依赖 ntfs-3g）。
-- 做：页面第一屏给 Windows 刷机工具的下载（`/files/<名>`，附大小与 sha256），
+- 做：页头角落提供 Windows 刷机工具的小链接，点开弹窗看下载、大小与 sha256（`/files/<名>`），
   工具本身放在 `/data/static`，换版本不用重打镜像。
 - 做：后台与网络四项（后台 IP / root 密码 / WiFi 名密码）做成表单，默认 `192.168.23.1` + `admin`，
   允许改。落地方式：`/etc/uci-defaults/99-onecloud-defaults`（首启一次，改完自动删）改
@@ -43,7 +43,7 @@ ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.i
 
 | 项 | 值 |
 |---|---|
-| 镜像 | `repo.local.com/meson8b-builder:0.13.9` |
+| 镜像 | `repo.local.com/meson8b-builder:0.13.19` |
 | 容器 | `meson8b-builder` |
 | 宿主端口 | `8099` → 容器 `8000` |
 | 网络 | bridge（`docker run`/compose 默认），无 privileged、无 docker.sock |
@@ -81,18 +81,18 @@ ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.i
 | `/srv/meson8b-builder/jobs/<job>.log` | 同 | 读写 | 每次构建的任务日志（每任务上限 10MB，超过原地截断留尾部；最多保留最近 20 个） |
 | `/srv/meson8b-builder/tmp` | `/data/tmp` | 读写 | `TMPDIR`，解包临时区 |
 
-镜像里只有 `app/server.py` 和 `app/recipes.json`（约 20KB）。ImageBuilder 与包源都在宿主上，
+镜像里只有 `app/server.py`、`app/recipes.json` 与 `app/changelog.json`。ImageBuilder 与包源都在宿主上，
 换 ImageBuilder 版本只换目录、重启容器即可，不用重打镜像。
 
 ## 启动
 
 ```bash
 cd /root/git/maintenceSh/Docker/meson8b-builder
-docker build --network host -t repo.local.com/meson8b-builder:0.13.9 .
+docker build --network host -t repo.local.com/meson8b-builder:0.13.19 .
 ./run.sh                       # 本机 docker 是 29.x + compose v1，走 docker run（见第 8 节）
 # 等价于：docker run -d --name meson8b-builder --restart unless-stopped \
 #   -p 8099:8000 -v /srv/meson8b-builder:/data --memory 6g --cpus 8 \
-#   repo.local.com/meson8b-builder:0.13.9
+#   repo.local.com/meson8b-builder:0.13.19
 ```
 
 - 看日志：`docker logs -f meson8b-builder`（Docker json-file 限制 `max-size=1m`、`max-file=1`，访问日志已关闭，健康检查不刷日志）
@@ -273,7 +273,7 @@ docker build --network host -t repo.local.com/meson8b-builder:0.13.9 .
 
 - 0.13.16（job f2701b9dd7，sha256 b2d65813…00515098，img.gz 128717561B）：= 0.13.15 + 状态页新增独立「构建版本」行（`10_system.js` 读 `/etc/buildstation.json`，显示 `镜像版本 (commit) · job <id> · 出包时间`；新增 `/usr/share/rpcd/acl.d/zz-buildstation.json` 放行读 `/etc/buildstation.json`、`/etc/buildstation-release`）。`server.py::build_overlay_kwrt` 每次出包写 `/etc/buildstation.json`（version/commit/image_time/job/job_time）；原 `/etc/buildstation-release` 与 os-release 拼接保持不变。产物 files 已核对：`etc/buildstation.json` = `{"version":"0.13.16","commit":"cb8154b","image_time":"12-20 07:25","job":"f2701b9dd7","job_time":"12-20 07:29"}`；10_system.js md5 29523ded…、zz-buildstation.json 7efab943…；本地烧录包 `C:\owtmp\burn\0.13.16\kwrt-0.13.16-burn.img`（363857788B）。
 
-### 0.13.17–0.13.18 经验补记（2026-12-21）
+### 0.13.17–0.13.19 经验补记（2026-12-21）
 
 - 0.13.17：构建日志封顶——单任务 `/data/jobs/<id>.log` 超过 10MB 后原地截断只留尾部，任务日志最多保留最近 20 个；容器 stdout/stderr 用 `--log-opt max-size=1m --log-file=1` 封顶；管理员恢复码只写容器内存 `/dev/shm`，5 分钟窗口，不落盘、不进日志。
 - 0.13.18：
@@ -282,3 +282,4 @@ docker build --network host -t repo.local.com/meson8b-builder:0.13.9 .
   - **专家模式**：页面末尾折叠区可按英文包名/描述搜索全量 KWRT 索引（约 1.1 万包），选中后调用 `/api/packages/deps` 预览自动补装的依赖与占用空间；提交时放进 `extra_packages`，`prepare_build` 会二次校验包源与 `exclude_packages`，最多 120 个。
   - **版本改动记录**：新增 `app/changelog.json`（Dockerfile 已 COPY），页头版本号 `vX.Y.Z` 支持悬停看本版摘要、点击弹窗看本版与历史完整改动；没有登记的版本自动回落显示构建 commit/时间。
   - **wifi-reconcile 0.13.18**：按 `iw phy info` 的能力选频段（5G 优先）、非 DFS 信道（5G 36/40/44/48/149/153/157/161，2.4G 6/1/11…）与频宽（5G 有 VHT 用 VHT80，否则 HT40/HT20；2.4G HT20；信道 165 强制 HT40）；跳过不支持 AP 的网卡；USB 网卡日志带 `usb=vid:pid`；冷启动等待 phy、iw 能力重试；`wifi reload` 最多 2 轮并等待 AP 空口；保留用户自定义 SSID/密码/有效信道。已在 RTL8821CU 活设备热替换并连跑两次 `boot` 验证：rc=0、wireless 配置 md5 不变、AP 未中断。
+- 0.13.19：页面压缩——功能选择收成一张卡片，顶部切换「傻瓜模式 / 专家模式」；傻瓜模式内为「一键方案 + 已选功能摘要 + 10 个分类标签 + 响应式小卡片网格（桌面 3 列 / 平板 2 列 / 手机 1 列）」，组内单选/多选与包清单联动保持不变；专家模式在同卡片内切换，保留全量搜索、已选 chips 与依赖预览，结果区限高滚动，两种模式的已选内容互不影响（共用原 `items` 与 `extra_packages`）。「后台与网络」「底座」默认折叠成一行，构建卡保持展开；Windows 刷机工具从页面大卡片移到页头角落小链接，点开弹窗看下载和 sha256。`recipes.json` 的 10 个组补了 `short` 短标签；`changelog.json` 头部新增 0.13.19；浏览器本地记忆保留原 `meson8b.form.v1`，新增 `meson8b.ui.v1` 记住当前模式和分类，恢复默认一并清掉。

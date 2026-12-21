@@ -1,0 +1,5 @@
+#!/bin/sh
+# 优先用 iproute2（LuCI 路由页需要 -j JSON 输出）；缺失时回退 BusyBox ip。
+[ -x /usr/libexec/ip-full ] && exec /usr/libexec/ip-full "$@"
+[ -x /usr/libexec/ip-tiny ] && exec /usr/libexec/ip-tiny "$@"
+exec /bin/busybox ip "$@"

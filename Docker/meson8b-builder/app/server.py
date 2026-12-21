@@ -168,7 +168,7 @@ def clean_custom(raw):
     if out["wifi_key"] and (not 8 <= len(out["wifi_key"]) <= 63 or "'" in out["wifi_key"]):
         return None, "WiFi 密码要 8–63 个字符，且不能含单引号"
     if not _re.match(r"^[A-Za-z0-9][A-Za-z0-9_.\- ]{0,15}$", out["brand"]):
-        return None, "品牌名只允许字母/数字/下划线/点/减号/空格，1-16 个字符"
+        return None, "品牌/主机名前缀只允许字母/数字/下划线/点/减号/空格，1-16 个字符"
     return out, None
 
 _lock = threading.Lock()
@@ -536,6 +536,20 @@ def _shadow_sed(pw):
     return "sed -i 's|^root:[^:]*:|root:%s:|' /etc/shadow" % h
 
 
+def _hostname_lines(prefix):
+    """首启生成唯一主机名：<前缀>-<网卡MAC后6位>；读不到网卡 MAC 时退回前缀。"""
+    return [
+        "_pfx='%s'" % prefix.replace("'", ""),
+        "_mac=$(cat /sys/class/net/eth0/address 2>/dev/null | tr -d ':')",
+        "[ -z \"$_mac\" ] && _mac=$(cat /sys/class/net/br-lan/address 2>/dev/null | tr -d ':')",
+        "[ -n \"$_mac\" ] && _mac=$(printf '%s' \"$_mac\" | cut -c7-12 | tr 'a-f' 'A-F')",
+        "if [ -n \"$_mac\" ]; then _host=\"$_pfx-$_mac\"; else _host=\"$_pfx\"; fi",
+        "uci -q set system.@system[0].hostname=\"$_host\"",
+        "uci -q commit system",
+        "[ -x /etc/init.d/system ] && /etc/init.d/system reload >/dev/null 2>&1 || true",
+    ]
+
+
 def build_overlay_kwrt(job):
     """kwrt 底座的文件层：底座自带的默认文件 + 按本次勾选改的地址/密码/无线。
     无线沿用 kwrt 的做法：不写死 path，首启 wifi config 探测后再配。"""
@@ -576,17 +590,18 @@ def build_overlay_kwrt(job):
         json.dump(binfo, fh, ensure_ascii=False)
         fh.write("\n")
     key = c.get("wifi_key") or ""
+    prefix = (c.get("brand") or "OpenWrt").strip().replace(" ", "-") or "OpenWrt"
     lines = ["#!/bin/sh", "# 由玩客云构建站生成（kwrt 底座）：%s" % job["id"],
              "uci -q get network.lan >/dev/null && uci -q set network.lan.ipaddr='%s'" % c["lan_ip"],
-             "uci -q commit network",
-             "uci -q set system.@system[0].hostname='%s'" % (c.get("brand") or "OpenWrt"),
-             "uci -q commit system",
+             "uci -q commit network"]
+    lines.extend(_hostname_lines(prefix))
+    lines.extend([
              # 主题：底座默认 mediaurlbase=/luci-static/bootstrap（argon 包虽在但没启用）。
              # 老站点要的是 Argon（暗色 Argon Dark → argon.@global[0].mode=dark）。
              "uci -q set luci.main.mediaurlbase='/luci-static/argon'",
              "uci -q set argon.@global[0].mode='dark'",
              "uci -q commit luci",
-             "uci -q commit argon"]
+             "uci -q commit argon"])
     # ZeroTier：kwrt 底座默认 /etc/config/zerotier 里 enabled 0，服务虽然链接了 S90 但被禁用，
     # 装好 luci-app-zerotier 后页面能开但守护进程不跑。首启把 enabled 打开。
     lines.append("uci -q set zerotier.global.enabled='1'")
@@ -1194,7 +1209,7 @@ function syncPresetActive(selSet){
 function render(){
   document.getElementById('pk').textContent = pkgs().join(' ');
   const c = custom();
-  const bits = [`品牌 ${c.brand||'OpenWrt'}`, `后台 ${c.lan_ip}`];
+  const bits = [`主机名 ${c.brand||'OpenWrt'}-MAC后6位`, `后台 ${c.lan_ip}`];
   if(c.wifi_ssid) bits.push(`WiFi ${c.wifi_ssid}`);
   else bits.push('WiFi 自动命名');
   document.getElementById('tpl').textContent =
@@ -1604,12 +1619,12 @@ def render_page(nav=""):
     custom_html = (
         '<details class="card fold foldcard"><summary><span>后台与网络</span>'
         '<span class="tag">写进固件，首启生效</span>'
-        '<span class="mut">默认值已填，点开修改品牌、后台地址、密码和 WiFi</span></summary>'
+        '<span class="mut">默认值已填，点开修改主机名前缀、后台地址、密码和 WiFi</span></summary>'
         '<p class="hint">这几项在第一次开机时应用一次（改的是 uci 配置，之后你在 LuCI 里怎么改都行，'
         '升级固件也不会被顶回去）。WiFi 那两项现在都有默认值——玩客云本体没有无线，'
         '插上 USB 网卡才会自动开 AP，所以默认值平时不生效，插卡即用。</p>'
         '<div class="grid">'
-        '<div class="fld"><label>品牌名（留空=OpenWrt）</label>'
+        '<div class="fld"><label>品牌 / 主机名前缀（留空=OpenWrt）</label>'
         '<input id="brand" name="brand" value="%s" placeholder="OpenWrt"></div>'
         '<div class="fld"><label>后台地址（LAN IP）</label>'
         '<input id="lan_ip" name="lan_ip" value="%s" placeholder="192.168.23.1" inputmode="decimal"></div>'
@@ -1622,7 +1637,9 @@ def render_page(nav=""):
         '<input id="wifi_key" name="wifi_key" value="%s" placeholder="12345678">'
         '<div class="e"></div></div>'
         '</div>'
-        '<p class="hint" style="margin:10px 0 0">WiFi 名称留空时按网卡自己算：'
+        '<p class="hint" style="margin:10px 0 0">主机名在首次开机时按本机网卡 MAC 自动生成：'
+        '<b>&lt;前缀&gt;-&lt;MAC后6位&gt;</b>（如 OpenWrt-A1B2C3），多台设备不重名；之后在 LuCI 里改过不会被覆盖。'
+        'WiFi 名称留空时按网卡自己算：'
         '<b>OpenWrt-&lt;网卡MAC后6位&gt;-2.4G</b> / <b>-5G</b>，一眼能看出连哪个频段。'
         '默认密码 <code>12345678</code> 是公开的，连上后请到无线设置里改掉。</p>'
         '</details>'

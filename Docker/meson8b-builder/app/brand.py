@@ -45,12 +45,18 @@ BANNER = r"""
 """
 
 UCI_DEFAULTS = r"""#!/bin/sh
-# 首启：主机名、时区、默认主题、发行版标识
-uci -q set system.@system[0].hostname='{brand}'
+# 首启：主机名（前缀-网卡MAC后6位）、时区、默认主题、发行版标识
+_pfx='{brand}'
+_mac=$(cat /sys/class/net/eth0/address 2>/dev/null | tr -d ':')
+[ -z "$_mac" ] && _mac=$(cat /sys/class/net/br-lan/address 2>/dev/null | tr -d ':')
+[ -n "$_mac" ] && _mac=$(printf '%s' "$_mac" | cut -c7-12 | tr 'a-f' 'A-F')
+if [ -n "$_mac" ]; then _host="$_pfx-$_mac"; else _host="$_pfx"; fi
+uci -q set system.@system[0].hostname="$_host"
 uci -q set system.@system[0].description='OpenWrt'
 uci -q set system.@system[0].timezone='CST-8'
 uci -q set system.@system[0].zonename='Asia/Shanghai'
 uci -q commit system
+[ -x /etc/init.d/system ] && /etc/init.d/system reload >/dev/null 2>&1 || true
 
 uci -q set luci.main.mediaurlbase='/luci-static/argon'
 uci -q commit luci
@@ -72,6 +78,7 @@ def _w(root, rel, content, mode=0o644):
 
 def write_brand(root, brand="OpenWrt"):
     brand = (brand or "OpenWrt").strip() or "OpenWrt"
+    host_prefix = brand.replace(" ", "-")
     # 注意：不能往 /www/luci-static/argon 里写东西。luci-theme-argon 自带这些文件，
     # 覆盖会让 opkg 安装时报文件冲突（IB 不带 --force-overwrite），整个构建失败。
     # 想换主题图标请改主题自带的 branding，或另写 etc/uci-defaults 里抄。
@@ -79,5 +86,5 @@ def write_brand(root, brand="OpenWrt"):
     _w(root, "etc/banner", BANNER)
     # 首启改主机名 / 主题 / 发行版标识
     _w(root, "etc/uci-defaults/98-brand-defaults",
-       UCI_DEFAULTS.replace("{brand}", brand), 0o755)
+       UCI_DEFAULTS.replace("{brand}", host_prefix), 0o755)
     return root

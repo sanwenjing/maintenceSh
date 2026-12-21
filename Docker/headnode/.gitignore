@@ -1,0 +1,7 @@
+# 构建输入（Linux amd64 Headscale 二进制），不进版本库
+headscale
+# 部署现场配置
+.env
+# 临时/备份文件
+*.bak.*
+*.tmp

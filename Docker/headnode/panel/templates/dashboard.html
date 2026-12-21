@@ -1,0 +1,54 @@
+{{define "content"}}
+<div class="page-head">
+  <div>
+    <h1>控制台</h1>
+    <p class="muted">{{if .IsAdmin}}管理全部网络、用户与注册审批{{else}}管理属于你的私有 Tailscale 网络{{end}}</p>
+  </div>
+</div>
+{{if .Stats}}
+  {{if .IsAdmin}}
+  <div class="stat-grid">
+    <div class="stat"><div class="label">网络</div><div class="value">{{.Stats.Networks}}</div></div>
+    <div class="stat"><div class="label">普通用户（正常）</div><div class="value">{{.Stats.Users}}</div></div>
+    <div class="stat"><div class="label">待审批申请</div><div class="value">{{.Stats.Pending}}</div></div>
+    <div class="stat"><div class="label">注册模式</div><div class="value text">{{.Stats.ModeLabel}}{{if .Stats.OpenMode}} <span class="badge badge-red">开放中</span>{{end}}</div></div>
+  </div>
+  {{else}}
+  <div class="stat-grid single">
+    <div class="stat"><div class="label">我的网络</div><div class="value">{{.Stats.Networks}} <span class="muted" style="font-size:12px;font-weight:400">每个网络独立隔离</span></div></div>
+  </div>
+  {{end}}
+{{end}}
+<div class="card">
+  <div class="card-header"><h2>新建网络</h2><span class="muted small">每个网络拥有独立的 Headscale 用户边界、设备与预授权 Key</span></div>
+  <form method="post" action="/admin/networks" class="inline-form">
+    <div class="field grow">
+      <label for="net-name">网络名称</label>
+      <input id="net-name" name="name" type="text" maxlength="40" placeholder="例如：家庭、办公室、测试环境" required>
+    </div>
+    <button class="btn btn-primary" type="submit">创建网络</button>
+  </form>
+</div>
+<div class="card">
+  <div class="card-header"><h2>{{if .IsAdmin}}全部网络{{else}}我的网络{{end}}</h2><span class="badge badge-gray">{{len .Networks}} 个</span></div>
+  {{if .Networks}}
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>名称</th>{{if .IsAdmin}}<th>拥有者</th>{{end}}<th>创建时间</th><th style="text-align:right">操作</th></tr></thead>
+      <tbody>
+      {{range .Networks}}
+        <tr>
+          <td><strong>{{.Name}}</strong></td>
+          {{if $.IsAdmin}}<td>{{.OwnerName}}</td>{{end}}
+          <td class="muted">{{.CreatedAt}}</td>
+          <td style="text-align:right"><a class="btn btn-sm" href="/admin/networks/{{.ID}}">进入</a></td>
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+  </div>
+  {{else}}
+  <div class="empty">还没有网络。在上方输入名称创建第一个网络。</div>
+  {{end}}
+</div>
+{{end}}

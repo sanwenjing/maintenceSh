@@ -1,0 +1,43 @@
+{{define "content"}}
+<div class="card auth-card">
+  <div class="auth-head">
+    <div class="auth-logo">!</div>
+    <h1>重置管理员密码</h1>
+    <p class="muted">使用本次启动生成的一次性恢复码</p>
+  </div>
+  {{if eq .Recover.State "active"}}
+    <div class="alert alert-ok">恢复码有效，约剩 <strong>{{.Recover.Remaining}}</strong> 秒（有效至 {{.Recover.ExpiresAtStr}}）。</div>
+  {{else if eq .Recover.State "used"}}
+    <div class="alert alert-warn">本次启动的恢复码已经使用过，旧码已永久失效。请重新生成一个恢复码后再试。</div>
+  {{else if eq .Recover.State "expired"}}
+    <div class="alert alert-warn">本次启动的恢复码已于 {{.Recover.ExpiresAtStr}} 过期（现在 {{.Recover.NowStr}}）。重启容器会生成新码，旧码永不恢复。</div>
+  {{else}}
+    <div class="alert alert-warn">当前没有可用的恢复码。请重启容器或执行下方命令生成。</div>
+  {{end}}
+  <div class="notice-box small">
+    <strong>正确顺序</strong>
+    <ol class="steps">
+      <li>先把本页面 <code>/admin/recover</code> 打开。</li>
+      <li>重启容器 <code>docker restart headnode</code>，或让运行中的面板现场生成新码：<code>docker exec headnode headnode-admin recovery</code>。</li>
+      <li>从命令输出或 <code>docker logs headnode</code> 里找到 16 位恢复码（形如 XXXX-XXXX-XXXX-XXXX），填入下方。</li>
+    </ol>
+    恢复码 5 分钟内有效、仅可使用一次，只用于重设根管理员密码；不会写入数据目录。
+  </div>
+  <form method="post" action="/admin/recover" class="stack" style="margin-top:16px">
+    <div class="field">
+      <label for="code">恢复码</label>
+      <input id="code" name="code" type="text" autocomplete="off" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX" required {{if .Recover.Disabled}}disabled{{end}}>
+    </div>
+    <div class="field">
+      <label for="new_password">新密码</label>
+      <input id="new_password" name="new_password" type="password" minlength="8" maxlength="256" required autocomplete="new-password" placeholder="至少 8 位" {{if .Recover.Disabled}}disabled{{end}}>
+    </div>
+    <div class="field">
+      <label for="confirm">确认新密码</label>
+      <input id="confirm" name="confirm" type="password" minlength="8" maxlength="256" required autocomplete="new-password" placeholder="再输入一次" {{if .Recover.Disabled}}disabled{{end}}>
+    </div>
+    <button class="btn btn-primary btn-block" type="submit" {{if .Recover.Disabled}}disabled{{end}}>重置密码</button>
+  </form>
+  <div class="auth-links"><a href="/admin/login">← 返回登录</a></div>
+</div>
+{{end}}

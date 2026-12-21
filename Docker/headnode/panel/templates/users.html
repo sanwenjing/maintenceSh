@@ -1,0 +1,114 @@
+{{define "content"}}
+<div class="page-head">
+  <div>
+    <h1>用户管理</h1>
+    <p class="muted">管理注册模式、审批申请与普通用户</p>
+  </div>
+</div>
+{{if .NewInvite}}
+<div class="invite-box">
+  <h3 style="margin:0 0 4px;color:#065f46">激活码已生成：{{.NewInvite.Username}}</h3>
+  <p class="small" style="margin:0;color:#166534">仅显示这一次，24 小时内有效、仅可使用一次。请把激活码和激活页面发给用户：</p>
+  <div class="code-big">{{.NewInvite.Code}}</div>
+  <div class="small" style="color:#166534">激活页面：<code>{{.NewInvite.ActivatePath}}</code> · 到期时间：{{.NewInvite.ExpiresAt}}</div>
+</div>
+{{end}}
+<div class="card">
+  <div class="card-header">
+    <h2>注册模式</h2>
+    <span class="badge badge-{{if eq .RegistrationMode "open"}}red{{else if eq .RegistrationMode "approval"}}amber{{else}}gray{{end}}">当前：{{.ModeLabel}}</span>
+  </div>
+  {{if eq .RegistrationMode "open"}}
+  <div class="warn-box">当前为<strong>开放注册</strong>：任何能打开注册页的人提交后都能立即登录并创建网络。建议用完尽快切回“需管理员审批”或“关闭”。</div>
+  {{end}}
+  <form method="post" action="/admin/users/mode">
+    <div class="mode-grid">
+      <label class="mode-option">
+        <input type="radio" name="mode" value="closed" {{if eq .RegistrationMode "closed"}}checked{{end}}><span class="mode-title">关闭</span>
+        <div class="mode-desc">没有公开注册入口。仅管理员新增用户并发放激活码。</div>
+      </label>
+      <label class="mode-option">
+        <input type="radio" name="mode" value="approval" {{if eq .RegistrationMode "approval"}}checked{{end}}><span class="mode-title">需管理员审批（推荐）</span>
+        <div class="mode-desc">访客可提交申请，但必须由根管理员批准后才能登录。</div>
+      </label>
+      <label class="mode-option">
+        <input type="radio" name="mode" value="open" {{if eq .RegistrationMode "open"}}checked{{end}}><span class="mode-title">开放注册</span>
+        <div class="mode-desc">提交后立即可用。仅建议在信任环境或短期开放时使用。</div>
+      </label>
+    </div>
+    <button class="btn btn-primary" type="submit">保存注册模式</button>
+  </form>
+</div>
+
+<div class="card">
+  <div class="card-header"><h2>待审批申请</h2><span class="badge badge-{{if .Pending}}amber{{else}}gray{{end}}">{{len .Pending}} 条</span></div>
+  {{if .Pending}}
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>用户名</th><th>备注</th><th>申请时间</th><th>来源 IP</th><th style="text-align:right">操作</th></tr></thead>
+      <tbody>
+      {{range .Pending}}
+        <tr>
+          <td><strong>{{.Username}}</strong></td>
+          <td>{{if .Note}}{{.Note}}{{else}}<span class="muted">—</span>{{end}}</td>
+          <td class="muted">{{.CreatedAt}}</td>
+          <td class="muted"><code>{{.SourceIP}}</code></td>
+          <td style="text-align:right">
+            <div class="actions-row" style="justify-content:flex-end">
+              <form method="post" action="/admin/users/{{.ID}}/approve"><button class="btn btn-sm btn-primary" type="submit">批准</button></form>
+              <form method="post" action="/admin/users/{{.ID}}/reject"><button class="btn btn-sm btn-danger-ghost" type="submit">拒绝</button></form>
+            </div>
+          </td>
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+  </div>
+  {{else}}
+  <div class="empty">暂无待审批申请。</div>
+  {{end}}
+  <p class="muted small" style="margin-top:10px;margin-bottom:0">待审批申请 7 天内未处理会自动过期清理；待审批总数上限 20 条。</p>
+</div>
+
+<div class="card">
+  <div class="card-header"><h2>新增用户</h2><span class="muted small">生成 24 小时一次性激活码，由用户自行设置密码</span></div>
+  <form method="post" action="/admin/users/create" class="inline-form">
+    <div class="field">
+      <label for="new-username">用户名</label>
+      <input id="new-username" name="username" type="text" maxlength="24" placeholder="3–24 位小写字母/数字/_/-" required>
+    </div>
+    <div class="field grow">
+      <label for="new-note">备注（可选）</label>
+      <input id="new-note" name="note" type="text" maxlength="120" placeholder="例如：同事、家人">
+    </div>
+    <button class="btn btn-primary" type="submit">新增并生成激活码</button>
+  </form>
+</div>
+
+<div class="card">
+  <div class="card-header"><h2>用户列表</h2><span class="badge badge-gray">{{len .Users}} 个账号</span></div>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>用户名</th><th>角色</th><th>状态</th><th>备注</th><th>创建时间</th><th style="text-align:right">操作</th></tr></thead>
+      <tbody>
+      {{range .Users}}
+        <tr>
+          <td><strong>{{.Username}}</strong></td>
+          <td>{{if eq .Role "admin"}}<span class="badge badge-blue">{{.RoleLabel}}</span>{{else}}<span class="badge badge-gray">{{.RoleLabel}}</span>{{end}}</td>
+          <td><span class="badge badge-{{.StatusClass}}">{{.StatusLabel}}</span>{{if .InviteExpired}}<div class="muted small">{{.InviteExpiredText}}</div>{{end}}</td>
+          <td>{{if .Note}}{{.Note}}{{else}}<span class="muted">—</span>{{end}}</td>
+          <td class="muted">{{.CreatedAt}}</td>
+          <td style="text-align:right">
+            {{if eq .Role "admin"}}<span class="muted small">系统内置</span>
+            {{else if eq .Status "invited"}}<form method="post" action="/admin/users/{{.ID}}/invite"><button class="btn btn-sm" type="submit">重发激活码</button></form>
+            {{else if eq .Status "active"}}<form method="post" action="/admin/users/{{.ID}}/disable"><button class="btn btn-sm btn-danger-ghost" type="submit">停用</button></form>
+            {{else if eq .Status "disabled"}}<form method="post" action="/admin/users/{{.ID}}/enable"><button class="btn btn-sm" type="submit">启用</button></form>
+            {{else}}<span class="muted small">—</span>{{end}}
+          </td>
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+  </div>
+</div>
+{{end}}

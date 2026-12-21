@@ -1,0 +1,20 @@
+{{define "content"}}
+<div class="card auth-card">
+  <div class="auth-head">
+    <div class="auth-logo">✓</div>
+    <h1>预授权 Key 已生成</h1>
+    <p class="muted">仅显示这一次，请立即复制保存</p>
+  </div>
+  {{if .NewKey}}
+  <div class="alert alert-warn">关闭或刷新本页后，完整 Key 不会再显示。丢失后只能重新生成。</div>
+  <div class="mono-box" style="margin-bottom:12px">{{.NewKey.Key}}</div>
+  <div class="small muted" style="margin-bottom:14px">网络：{{if .Network}}{{.Network.Name}}{{else}}—{{end}} · 类型：{{.NewKey.Type}} · 到期时间：{{.NewKey.ExpiresAt}}</div>
+  <h3>在设备上执行</h3>
+  <div class="mono-box">{{.NewKey.Command}}</div>
+  <p class="muted small" style="margin-top:12px">也可以不带 Key 执行 <code>tailscale up --login-server={{.ServerURL}}</code>，然后在网络页粘贴注册链接里的 Auth ID 批准加入。</p>
+  {{if .Network}}<a class="btn btn-primary btn-block" href="/admin/networks/{{.NewKey.NetworkID}}">返回网络</a>{{end}}
+  {{else}}
+  <div class="alert alert-error">没有可显示的 Key。</div>
+  {{end}}
+</div>
+{{end}}

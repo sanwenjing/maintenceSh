@@ -1,0 +1,48 @@
+{{define "content"}}
+<div class="card auth-card">
+  {{if .Notice}}
+    <div class="auth-head">
+      <div class="auth-logo">✓</div>
+      <h1>{{.Title}}</h1>
+    </div>
+    <div class="alert alert-ok">{{.Notice}}</div>
+    <div class="auth-links"><a href="/admin/login">返回登录</a></div>
+  {{else if eq .RegistrationMode "closed"}}
+    <div class="auth-head">
+      <div class="auth-logo">H</div>
+      <h1>自助注册已关闭</h1>
+      <p class="muted">当前只能由根管理员新增账号并发放激活码。</p>
+    </div>
+    <div class="auth-links"><a href="/admin/login">← 返回登录</a></div>
+  {{else}}
+    <div class="auth-head">
+      <div class="auth-logo">+</div>
+      <h1>{{if eq .RegistrationMode "approval"}}申请注册{{else}}注册账号{{end}}</h1>
+      <p class="muted">{{if eq .RegistrationMode "approval"}}提交后需要根管理员批准才能登录{{else}}提交后账号立即可用{{end}}</p>
+    </div>
+    {{if eq .RegistrationMode "open"}}
+    <div class="warn-box">当前为<strong>开放注册</strong>模式：任何能访问本页面的人提交后都可以立即登录。建议仅临时开启。</div>
+    {{end}}
+    <form method="post" action="/admin/register" class="stack">
+      <div class="field">
+        <label for="username">用户名</label>
+        <input id="username" name="username" type="text" maxlength="24" autocomplete="username" autocapitalize="none" spellcheck="false" required placeholder="3–24 位小写字母、数字、_ 或 -">
+      </div>
+      <div class="field">
+        <label for="password">密码</label>
+        <input id="password" name="password" type="password" minlength="8" maxlength="256" autocomplete="new-password" required placeholder="至少 8 位">
+      </div>
+      <div class="field">
+        <label for="confirm">确认密码</label>
+        <input id="confirm" name="confirm" type="password" minlength="8" maxlength="256" autocomplete="new-password" required placeholder="再输入一次">
+      </div>
+      <div class="field">
+        <label for="note">备注（可选）</label>
+        <input id="note" name="note" type="text" maxlength="120" placeholder="告诉管理员你是谁">
+      </div>
+      <button class="btn btn-primary btn-block" type="submit">{{if eq .RegistrationMode "approval"}}提交注册申请{{else}}注册账号{{end}}</button>
+    </form>
+    <div class="auth-links"><a href="/admin/login">已有账号？返回登录</a></div>
+  {{end}}
+</div>
+{{end}}

@@ -1,0 +1,138 @@
+{{define "content"}}
+{{if .Network}}
+<p><a href="/admin/" class="muted">← 返回控制台</a></p>
+<div class="page-head">
+  <div>
+    <h1>{{.Network.Name}}</h1>
+    <p class="muted">{{if .Network.IsAdmin}}拥有者：{{.Network.OwnerName}} · {{end}}创建于 {{.Network.CreatedAt}} · 网络标识 <code>{{.Network.HSUser}}</code></p>
+  </div>
+</div>
+
+<div class="card compact">
+  <form method="post" action="/admin/networks/{{.Network.ID}}/rename" class="inline-form">
+    <div class="field grow">
+      <label for="rename">网络名称</label>
+      <input id="rename" name="name" type="text" value="{{.Network.Name}}" maxlength="40" required>
+    </div>
+    <button class="btn" type="submit">保存名称</button>
+  </form>
+  {{if .Network.CanDelete}}
+  <div class="danger-zone">
+    <span class="muted small">网络内没有设备，可以删除。删除后预授权 Key 与网络边界一并移除，不可恢复。</span>
+    <form method="post" action="/admin/networks/{{.Network.ID}}/delete"><button class="btn btn-danger btn-sm" type="submit">删除网络</button></form>
+  </div>
+  {{else}}
+  <div class="danger-zone">
+    <span class="muted small">网络内还有 {{len .Network.Nodes}} 台设备。先移除所有设备后才能删除网络。</span>
+    <button class="btn btn-danger btn-sm" type="button" disabled>删除网络</button>
+  </div>
+  {{end}}
+</div>
+
+<div class="card" id="devices">
+  <div class="card-header"><h2>设备</h2><span class="badge badge-gray">{{len .Network.Nodes}} 台</span></div>
+  {{if .Network.Nodes}}
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>设备</th><th>Tailscale IP</th><th>状态</th><th>最后在线</th><th>子网路由</th><th style="text-align:right">操作</th></tr></thead>
+      <tbody>
+      {{range .Network.Nodes}}{{$node := .}}
+        <tr>
+          <td><strong>{{.Name}}</strong><div class="muted small">#{{.ID}}</div></td>
+          <td>{{if .IPs}}<code>{{.IPs}}</code>{{else}}<span class="muted">—</span>{{end}}</td>
+          <td>{{if .Online}}<span class="badge badge-green">在线</span>{{else}}<span class="badge badge-gray">离线</span>{{end}}</td>
+          <td class="muted">{{.LastSeen}}</td>
+          <td>
+            {{if .Routes}}{{range .Routes}}
+              <form method="post" action="/admin/networks/{{$.Network.ID}}/routes" class="route-form">
+                <input type="hidden" name="node_id" value="{{$node.ID}}">
+                <input type="hidden" name="route" value="{{.CIDR}}">
+                {{if .Approved}}<input type="hidden" name="action" value="unapprove">{{else}}<input type="hidden" name="action" value="approve">{{end}}
+                <span class="code-inline">{{.CIDR}}</span>{{if .Exit}} <span class="badge badge-gray">出口</span>{{end}}
+                {{if .Approved}}<span class="badge badge-green">已批准</span><button class="btn btn-xs btn-ghost" type="submit">取消批准</button>{{else}}<span class="badge badge-amber">待批准</span><button class="btn btn-xs btn-primary" type="submit">批准</button>{{end}}
+              </form>
+            {{end}}{{else}}<span class="muted">未公布子网路由</span>{{end}}
+          </td>
+          <td style="text-align:right">
+            <form method="post" action="/admin/networks/{{$.Network.ID}}/nodes/delete" style="display:inline">
+              <input type="hidden" name="node_id" value="{{$node.ID}}">
+              <button class="btn btn-sm btn-danger-ghost" type="submit">移除</button>
+            </form>
+          </td>
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+  </div>
+  {{else}}
+  <div class="empty">还没有设备。在下方生成预授权 Key，然后在设备上执行 <code>tailscale up --login-server={{.Network.ServerURL}} --authkey=…</code>。</div>
+  {{end}}
+</div>
+
+<div class="card" id="keys">
+  <div class="card-header"><h2>预授权 Key</h2><span class="muted small">明文只在生成时显示一次</span></div>
+  <form method="post" action="/admin/networks/{{.Network.ID}}/keys" class="inline-form" style="margin-bottom:14px">
+    <div class="field">
+      <label for="exp">有效期</label>
+      <select id="exp" name="expiration">
+        <option value="1h">1 小时</option>
+        <option value="24h" selected>24 小时</option>
+        <option value="7d">7 天</option>
+        <option value="30d">30 天</option>
+      </select>
+    </div>
+    <div class="check-row" style="height:38px">
+      <label><input type="checkbox" name="reusable">可复用</label>
+      <label><input type="checkbox" name="ephemeral">临时设备（离线自动清理）</label>
+    </div>
+    <button class="btn btn-primary" type="submit">生成预授权 Key</button>
+  </form>
+  <div class="notice-box small" style="margin-top:0;margin-bottom:14px">设备端命令：<code>tailscale up --login-server={{.Network.ServerURL}} --authkey=&lt;KEY&gt;</code>。使用某个网络的 Key 注册的设备会自动归属该网络。</div>
+  {{if .Network.Keys}}
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>ID</th><th>Key</th><th>类型</th><th>状态</th><th>到期时间</th><th style="text-align:right">操作</th></tr></thead>
+      <tbody>
+      {{range .Network.Keys}}
+        <tr>
+          <td>#{{.ID}}</td>
+          <td><code>{{.MaskedKey}}</code></td>
+          <td>{{.Type}}</td>
+          <td><span class="badge badge-{{.StatusClass}}">{{.Status}}</span></td>
+          <td class="muted">{{.ExpiresAt}}</td>
+          <td style="text-align:right">
+            {{if .Active}}
+            <form method="post" action="/admin/networks/{{$.Network.ID}}/keys/expire" style="display:inline">
+              <input type="hidden" name="key_id" value="{{.ID}}">
+              <button class="btn btn-sm btn-danger-ghost" type="submit">作废</button>
+            </form>
+            {{else}}<span class="muted small">—</span>{{end}}
+          </td>
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+  </div>
+  {{else}}
+  <div class="empty">还没有预授权 Key。</div>
+  {{end}}
+</div>
+
+<div class="card" id="auth">
+  <div class="card-header"><h2>批准 / 拒绝待加入设备</h2></div>
+  <form method="post" action="/admin/networks/{{.Network.ID}}/auth" class="stack">
+    <div class="field">
+      <label for="auth_id">Auth ID 或注册链接</label>
+      <input id="auth_id" name="auth_id" type="text" autocomplete="off" spellcheck="false" placeholder="hskey-authreq-… 或 https://…/register/hskey-authreq-…" required>
+    </div>
+    <div class="actions-row">
+      <button class="btn btn-primary" name="action" value="approve" type="submit">批准加入本网络</button>
+      <button class="btn btn-danger-ghost" name="action" value="reject" type="submit">拒绝</button>
+    </div>
+  </form>
+  <p class="muted small" style="margin-top:10px;margin-bottom:0">设备执行 <code>tailscale up --login-server={{.Network.ServerURL}}</code>（不带 Key）后，会给出注册链接；把链接或其中的 Auth ID 粘贴到这里。Headscale 0.29.8 未提供待批准请求的列表接口，因此这里采用“粘贴后批准/拒绝”的方式；预授权 Key 仍是最省事的方式。</p>
+</div>
+{{else}}
+<div class="empty">网络不存在或暂时无法读取。</div>
+{{end}}
+{{end}}

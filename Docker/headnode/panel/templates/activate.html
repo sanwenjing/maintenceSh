@@ -1,0 +1,29 @@
+{{define "content"}}
+<div class="card auth-card">
+  <div class="auth-head">
+    <div class="auth-logo">+</div>
+    <h1>激活账号</h1>
+    <p class="muted">使用管理员提供的 24 小时一次性激活码设置密码</p>
+  </div>
+  <form method="post" action="/admin/activate" class="stack">
+    <div class="field">
+      <label for="username">用户名</label>
+      <input id="username" name="username" type="text" maxlength="24" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus placeholder="管理员为你创建的用户名">
+    </div>
+    <div class="field">
+      <label for="code">激活码</label>
+      <input id="code" name="code" type="text" autocomplete="off" spellcheck="false" required placeholder="hnact-XXXX-XXXX-XXXX-XXXX">
+    </div>
+    <div class="field">
+      <label for="password">设置密码</label>
+      <input id="password" name="password" type="password" minlength="8" maxlength="256" autocomplete="new-password" required placeholder="至少 8 位">
+    </div>
+    <div class="field">
+      <label for="confirm">确认密码</label>
+      <input id="confirm" name="confirm" type="password" minlength="8" maxlength="256" autocomplete="new-password" required placeholder="再输入一次">
+    </div>
+    <button class="btn btn-primary btn-block" type="submit">激活并设置密码</button>
+  </form>
+  <div class="auth-links"><a href="/admin/login">已有账号？返回登录</a></div>
+</div>
+{{end}}

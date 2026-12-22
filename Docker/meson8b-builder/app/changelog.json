@@ -1,5 +1,14 @@
 [
   {
+    "version": "0.13.25",
+    "date": "2026-12-22",
+    "title": "修复 LED 首启默认配置引号错误并补齐 interval=50",
+    "changes": [
+      "首启 92-led-defaults：修正 uci set 双引号内嵌单引号导致值带字面单引号的问题，blue:status / trigger=none / interval=50 / default=0 均写入干净值，新刷机首启即生效",
+      "兼容 0.13.24 旧配置：自动识别 blue:status 和带字面单引号的旧值，去掉值外层单引号并补齐缺失的 interval=50；保留用户自定义的 trigger/interval，仅配置变化时 commit"
+    ]
+  },
+  {
     "version": "0.13.24",
     "date": "2026-12-22",
     "title": "修复无线 phy 漂移与看门狗重复动作，默认开启 Tailscale 和 LED 配置",

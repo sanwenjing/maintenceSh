@@ -1,13 +1,13 @@
 # meson8b-builder（玩客云固件构建站，一个容器搞定）
 
-> 更新（2026-12-22）：当前镜像 `repo.local.com/meson8b-builder:0.13.24`，底座 `kwrt`。正文里部分内容是 0.4 时期的（本地 360 个 ipk 等已被内网镜像站取代），**最新经验见文末「0.13.x 经验补记」**；0.13.18 起新增功能套餐、专家模式和版本改动记录，0.13.19 起页面压成单张功能卡（傻瓜/专家模式切换）并把次要区域折叠，0.13.20 修复 LuCI 路由页三张表空白，0.13.21 主机名按网卡 MAC 自动唯一，0.13.22 移除首启 system reload 修复刷机后起不来，0.13.23 SMB 支持 Tailscale 且默认匿名可读写，0.13.24 修复无线 phy 漂移与看门狗重复动作并默认开启 Tailscale/LED，见文末。
+> 更新（2026-12-22）：当前镜像 `repo.local.com/meson8b-builder:0.13.25`，底座 `kwrt`。正文里部分内容是 0.4 时期的（本地 360 个 ipk 等已被内网镜像站取代），**最新经验见文末「0.13.x 经验补记」**；0.13.18 起新增功能套餐、专家模式和版本改动记录，0.13.19 起页面压成单张功能卡（傻瓜/专家模式切换）并把次要区域折叠，0.13.20 修复 LuCI 路由页三张表空白，0.13.21 主机名按网卡 MAC 自动唯一，0.13.22 移除首启 system reload 修复刷机后起不来，0.13.23 SMB 支持 Tailscale 且默认匿名可读写，0.13.24 修复无线 phy 漂移与看门狗重复动作并默认开启 Tailscale/LED，0.13.25 修复 LED 首启默认配置引号错误并补齐 interval=50，见文末。
 
 给「只想给玩客云刷个够用固件」这件事做的本地站点：浏览器勾选需要的功能，服务端用 OpenWrt
 ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.img.gz`，点一下下载，USB Burning Tool 直接导入烧进 eMMC。
 对标 openwrt.ai 的功能，但只服务一台设备（Thunder OneCloud / amlogic-meson8b），砍掉在线商店和
 上万种组合，保留真正的选择权（共享 / 打印 / 组网 / 无线网卡）。
 
-镜像 `repo.local.com/meson8b-builder:0.13.24`，容器 `meson8b-builder`，
+镜像 `repo.local.com/meson8b-builder:0.13.25`，容器 `meson8b-builder`，
 目录 `/root/git/maintenceSh/Docker/meson8b-builder/`，监听宿主 `8099`。
 
 0.4 相对 0.3 的三处实质改动（都是照着 openwrt.ai 的 kwrt 12.08 玩客云包对齐的）：
@@ -43,7 +43,7 @@ ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.i
 
 | 项 | 值 |
 |---|---|
-| 镜像 | `repo.local.com/meson8b-builder:0.13.24` |
+| 镜像 | `repo.local.com/meson8b-builder:0.13.25` |
 | 容器 | `meson8b-builder` |
 | 宿主端口 | `8099` → 容器 `8000` |
 | 网络 | bridge（`docker run`/compose 默认），无 privileged、无 docker.sock |
@@ -88,11 +88,11 @@ ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.i
 
 ```bash
 cd /root/git/maintenceSh/Docker/meson8b-builder
-docker build --network host -t repo.local.com/meson8b-builder:0.13.24 .
+docker build --network host -t repo.local.com/meson8b-builder:0.13.25 .
 ./run.sh                       # 本机 docker 是 29.x + compose v1，走 docker run（见第 8 节）
 # 等价于：docker run -d --name meson8b-builder --restart unless-stopped \
 #   -p 8099:8000 -v /srv/meson8b-builder:/data --memory 6g --cpus 8 \
-#   repo.local.com/meson8b-builder:0.13.24
+#   repo.local.com/meson8b-builder:0.13.25
 ```
 
 - 看日志：`docker logs -f meson8b-builder`（Docker json-file 限制 `max-size=1m`、`max-file=1`，访问日志已关闭，健康检查不刷日志）
@@ -299,3 +299,9 @@ docker build --network host -t repo.local.com/meson8b-builder:0.13.24 .
 - **首启默认配置（只补缺失、不覆盖用户）**：新增 `92-led-defaults`（`system` 缺 `blue:status` 时加 `config led`：`trigger=none`、`default=0`）和 `93-tailscale-defaults`（`tailscale.settings` 缺键时写 `service_enabled=1`、`fw_mode=nftables`、`accept_routes=1`、`exit_node_allow_lan_access=1`、`nosnat=1`，其余 `advertise_exit_node/runwebclient/shields_up/ssh/disable_fw_config/enable_relay=0`、`dns_mode=disabled`；`service_enabled=1` 时只对 `/etc/init.d/tailscale`、`tailscale-settings` 做 `enable` 建软链）。两脚本都遵守 uci-defaults 铁律：只写 UCI + commit，不调 start/reload/restart。已有设备在 LuCI 改过的设置不会被升级首启覆盖。
 - **legacy 遗留**：`app/netstack.py` 里旧的 `AUTOAP_ENSURE` 健康检查写死 `/sys/class/net/wlan*`，在当前 `phyN-apM` 命名下永远判定"AP 未就绪"并触发破坏性重建；已改为 `iw dev` 枚举无线接口再按 `type AP` / `ssid` 校验（仅 legacy 分支使用，kwrt 不走这里）。
 - **经验**：以后给网络/存储加"看门狗"或 hotplug 重试逻辑，必须先写幂等判定和状态文件：配置/运行态已匹配就完全静默；重载动作只有确认目标状态缺失才做一次，并用 marker 防失败循环；不要用"每轮重建配置"代替"比较后修正"。
+
+### 0.13.25 经验补记（2026-12-22）
+
+- **LED 首启默认失效的真实原因**：`92-led-defaults` 原先把 `uci -q set "system.$sec.sysfs='blue:status'"` 写在双引号里，POSIX shell 不会剥掉内层单引号，UCI 实际存成带字面单引号的 `'blue:status'`，`trigger` / `default` 同样；`/etc/init.d/led` 找不到 `/sys/class/leds/'blue:status'/brightness`，首启等于没生效。后来在 LuCI 手动改过，LuCI 写入干净值才恢复。
+- **0.13.25 修复**：`92-led-defaults` 改为写干净值（`sysfs=blue:status`、`trigger=none`、`interval=50`、`default=0`），并兼容 0.13.24 旧配置：识别 `blue:status` 与带字面单引号的旧值，剥掉值外层单引号、补齐缺失的 `interval=50`，用户自定义的 `trigger` / `interval` 保留；仅变化时 commit。已在 23.1 临时 UCI 目录验证无段、旧版带引号、缺 interval、自定义值四类场景，二次运行不变。
+- **通用坑**：shell 里 `uci set "pkg.sec.opt='value'"` 会把单引号当作值的一部分；应写 `uci set "pkg.sec.opt=value"` 或 `uci set pkg.sec.opt='value'`（单引号放双引号外）。验证 UCI 默认值脚本时要直接看 `uci show` 的值不带 `'\''`，不能只看文件里有没有那一行。

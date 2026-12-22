@@ -1,17 +1,57 @@
 #!/bin/sh
 # 首启默认把状态灯 blue:status 设为 trigger=none（不闪烁、熄灭），对应 LuCI：
-#   LED 名称 blue:status / 触发器 none / 默认状态 0
-# 仅当 system 配置里还没有 blue:status 这一条 LED 时才新增；用户已有配置不覆盖。
+#   LED 名称 blue:status / 触发器 none / Interval 50 / 默认状态 0
+# 没有 blue:status 段时新增；已有段只补缺失项并修复旧脚本写进值的字面单引号，
+# 用户自己改过的 trigger / interval 等值不覆盖。
 # 只写 UCI + commit，不调用运行期 init 脚本。
 [ -f /etc/config/system ] || touch /etc/config/system
 
-if ! uci -q show system 2>/dev/null | grep -q "\.sysfs='blue:status'"; then
-	sec=$(uci -q add system led)
-	if [ -n "$sec" ]; then
-		uci -q set "system.$sec.sysfs='blue:status'"
-		uci -q set "system.$sec.trigger='none'"
-		uci -q set "system.$sec.default='0'"
-		uci -q commit system
+trim_quotes() {
+	printf '%s' "$1" | sed "s/^'//; s/'$//"
+}
+
+ensure_opt() {
+	local sec="$1" opt="$2" def="$3" cur new
+	cur=$(uci -q get "system.$sec.$opt" 2>/dev/null)
+	if [ -z "$cur" ]; then
+		uci -q set "system.$sec.$opt=$def"
+		CHANGED=1
+		return 0
 	fi
+	new=$(trim_quotes "$cur")
+	if [ "$new" != "$cur" ]; then
+		uci -q set "system.$sec.$opt=$new"
+		CHANGED=1
+	fi
+}
+
+CHANGED=0
+SEC=""
+
+# 找出 blue:status 段（兼容 0.13.24 写进了字面单引号的旧值）
+for s in $(uci -q show system 2>/dev/null | awk -F'[.=]' '$1=="system" && $3=="sysfs" {print $2}'); do
+	v=$(uci -q get "system.$s.sysfs" 2>/dev/null)
+	v=$(trim_quotes "$v")
+	if [ "$v" = "blue:status" ]; then
+		SEC="$s"
+		break
+	fi
+done
+
+if [ -z "$SEC" ]; then
+	SEC=$(uci -q add system led)
+	[ -n "$SEC" ] || exit 0
+	uci -q set "system.$SEC.sysfs=blue:status"
+	uci -q set "system.$SEC.trigger=none"
+	uci -q set "system.$SEC.interval=50"
+	uci -q set "system.$SEC.default=0"
+	CHANGED=1
+else
+	ensure_opt "$SEC" sysfs blue:status
+	ensure_opt "$SEC" trigger none
+	ensure_opt "$SEC" interval 50
+	ensure_opt "$SEC" default 0
 fi
+
+[ "$CHANGED" = 1 ] && uci -q commit system
 exit 0

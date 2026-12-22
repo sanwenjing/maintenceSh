@@ -1,13 +1,13 @@
 # meson8b-builder（玩客云固件构建站，一个容器搞定）
 
-> 更新（2026-12-22）：当前镜像 `repo.local.com/meson8b-builder:0.13.26`，底座 `kwrt`。正文里部分内容是 0.4 时期的（本地 360 个 ipk 等已被内网镜像站取代），**最新经验见文末「0.13.x 经验补记」**；0.13.18 起新增功能套餐、专家模式和版本改动记录，0.13.19 起页面压成单张功能卡（傻瓜/专家模式切换）并把次要区域折叠，0.13.20 修复 LuCI 路由页三张表空白，0.13.21 主机名按网卡 MAC 自动唯一，0.13.22 移除首启 system reload 修复刷机后起不来，0.13.23 SMB 支持 Tailscale 且默认匿名可读写，0.13.24 修复无线 phy 漂移与看门狗重复动作并默认开启 Tailscale/LED，0.13.25 修复 LED 首启默认配置引号错误并补齐 interval=50，0.13.26 构建窗口改为浅色五阶段流程进度条（接口新增 `progress`），见文末。
+> 更新（2026-12-22）：当前镜像 `repo.local.com/meson8b-builder:0.13.27`，底座 `kwrt`。正文里部分内容是 0.4 时期的（本地 360 个 ipk 等已被内网镜像站取代），**最新经验见文末「0.13.x 经验补记」**；0.13.18 起新增功能套餐、专家模式和版本改动记录，0.13.19 起页面压成单张功能卡（傻瓜/专家模式切换）并把次要区域折叠，0.13.20 修复 LuCI 路由页三张表空白，0.13.21 主机名按网卡 MAC 自动唯一，0.13.22 移除首启 system reload 修复刷机后起不来，0.13.23 SMB 支持 Tailscale 且默认匿名可读写，0.13.24 修复无线 phy 漂移与看门狗重复动作并默认开启 Tailscale/LED，0.13.25 修复 LED 首启默认配置引号错误并补齐 interval=50，0.13.26 构建窗口改为浅色五阶段流程进度条（接口新增 `progress`），0.13.27 进度面板改为持久 DOM 局部更新 + 本地平滑读秒 + 日志不抢滚动 + 后端增量进度解析，见文末。
 
 给「只想给玩客云刷个够用固件」这件事做的本地站点：浏览器勾选需要的功能，服务端用 OpenWrt
 ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.img.gz`，点一下下载，USB Burning Tool 直接导入烧进 eMMC。
 对标 openwrt.ai 的功能，但只服务一台设备（Thunder OneCloud / amlogic-meson8b），砍掉在线商店和
 上万种组合，保留真正的选择权（共享 / 打印 / 组网 / 无线网卡）。
 
-镜像 `repo.local.com/meson8b-builder:0.13.26`，容器 `meson8b-builder`，
+镜像 `repo.local.com/meson8b-builder:0.13.27`，容器 `meson8b-builder`，
 目录 `/root/git/maintenceSh/Docker/meson8b-builder/`，监听宿主 `8099`。
 
 0.4 相对 0.3 的三处实质改动（都是照着 openwrt.ai 的 kwrt 12.08 玩客云包对齐的）：
@@ -43,7 +43,7 @@ ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.i
 
 | 项 | 值 |
 |---|---|
-| 镜像 | `repo.local.com/meson8b-builder:0.13.26` |
+| 镜像 | `repo.local.com/meson8b-builder:0.13.27` |
 | 容器 | `meson8b-builder` |
 | 宿主端口 | `8099` → 容器 `8000` |
 | 网络 | bridge（`docker run`/compose 默认），无 privileged、无 docker.sock |
@@ -57,7 +57,7 @@ ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.i
 | GET | `/` | 配方页（勾选项、实际包列表实时预览） |
 | GET | `/healthz` | 探活：`status` / `imagebuilder` / `burn_ready` / `disk_free_gb` / `queue` |
 | POST | `/api/build` | body `{"items":["zerotier","wpad",…],"extra_packages":["aria2"],"custom":{"lan_ip":"<LAN_IP>","root_password":"<ROOT_PASSWORD>","wifi_ssid":"","wifi_key":""}}` → `{"id":"…","queue_pos":1}`；`extra_packages` 可选（专家模式包名，最多 120 个，服务端会校验包源与排除项）；缺包或参数不合法返回 400 |
-| GET | `/api/job/<id>` | 状态、耗时、产物列表，运行中附 `tail`（日志尾 4KB）；附 `progress`（`state`/`pct`/`stage_index`/`stage_name`/`detail`/`packages_done`/`substage`/`stages`，由日志实时推导） |
+| GET | `/api/job/<id>` | 状态、耗时、产物列表，运行中附 `tail`（日志尾 4KB）；附 `progress`（`state`/`pct`/`stage_index`/`stage_name`/`detail`/`packages_done`/`substage`/`stages`，由日志实时推导；0.13.27 起后端按日志增量缓存，只解析新增字节） |
 | GET | `/api/jobs` | 全部任务摘要 |
 | GET | `/api/packages/search?q=aria2` | 页面鉴权后可用：搜索全量包索引（至少 2 个字符，返回前 60 个：name/desc/size/section） |
 | POST | `/api/packages/deps` | 页面鉴权后可用：body `{"packages":["aria2"],"existing":["luci",…]}`，返回依赖闭包预览 `resolved/extra/missing/total_kb`（仅预览，最终以 ImageBuilder 为准） |
@@ -88,11 +88,11 @@ ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.i
 
 ```bash
 cd /root/git/maintenceSh/Docker/meson8b-builder
-docker build --network host -t repo.local.com/meson8b-builder:0.13.26 .
+docker build --network host -t repo.local.com/meson8b-builder:0.13.27 .
 ./run.sh                       # 本机 docker 是 29.x + compose v1，走 docker run（见第 8 节）
 # 等价于：docker run -d --name meson8b-builder --restart unless-stopped \
 #   -p 8099:8000 -v /srv/meson8b-builder:/data --memory 6g --cpus 8 \
-#   repo.local.com/meson8b-builder:0.13.26
+#   repo.local.com/meson8b-builder:0.13.27
 ```
 
 - 看日志：`docker logs -f meson8b-builder`（Docker json-file 限制 `max-size=1m`、`max-file=1`，访问日志已关闭，健康检查不刷日志）
@@ -105,7 +105,7 @@ docker build --network host -t repo.local.com/meson8b-builder:0.13.26 .
 | 日志 | 位置 | 上限 / 保留 |
 |---|---|---|
 | 容器 stdout/stderr | Docker json-file，`docker logs meson8b-builder` 查看 | `max-size=1m`、`max-file=1`（约 1MB 封顶） |
-| 任务构建日志 | `/srv/meson8b-builder/jobs/<job>.log`（容器内 `/data/jobs/<job>.log`） | 每任务 10MB；超过后同 inode 原地截断只留尾部；启动时和每次构建前回收，最多留最近 20 个（运行中/队列中/已标记保留的不动） |
+| 任务构建日志 | `/srv/meson8b-builder/jobs/<job>.log`（容器内 `/data/jobs/<job>.log`） | 每任务 10MB；超过后同 inode 原地截断只留尾部；启动时和每次构建前回收，最多留最近 20 个（运行中/队列中/已标记保留的不动）；进度增量解析用 inode + 文件头指纹 + mtime 识别截断/重写 |
 | API 审计日志 | `/srv/meson8b-builder/api_audit.jsonl`（权限 0600） | 1MB 封顶；超过后同 inode 原地截断，保留后半段完整 JSONL 行（约 512KB） |
 | 管理员恢复码 | 容器内 `/dev/shm/meson8b-recovery-code.txt`（内存盘） | 仅本次启动 5 分钟内有效，不写容器日志；过期或使用后即删；读取：`docker exec meson8b-builder cat /dev/shm/meson8b-recovery-code.txt` |
 
@@ -310,4 +310,12 @@ docker build --network host -t repo.local.com/meson8b-builder:0.13.26 .
 
 - **构建进度不靠新事件通道，直接从 ImageBuilder 文本日志推导**：`_job_progress(job)` 只读 `job["log"]`、不改任务状态、不新增落盘字段；`/api/job/<id>` 每次轮询现算返回 `progress`。5 个阶段按稳定日志标记切分：`Installing packages...`（进入安装）、`Finalizing root filesystem...`（进入收尾）、`Building images...`（进入出盘）、`$ ... build_burn.py`（进入打包）、`OK ...`（校验完成），权重按典型成功日志（总 139.6s、540 个包处理记录、dd rootfs 约 13s）定为 8/54/12/16/10。
 - **阶段内进度估算必须可退化**：安装阶段按 `Installing ... to root` 与 `Package ... installed in root is up to date` 两行累计，除以 540 并封顶 0.97（早期 480 包或包数变化也不会停在 100% 前不动）；无包时给 0.05 起步。出盘阶段按 `Created filesystem with`、`+ dd ... root.ext4`、`Calculating checksums` 三个标记给 0.5/0.75/0.95；打包阶段按 `[n/5]` 给 0.12/0.32/0.52/0.72/0.90，见到 `OK ` 给 0.98。运行中总进度封顶 99%，只有 `status=done` 才给 100%；失败冻结在当前估算并标红当前阶段，`job["stage"]=="打包烧录包"` 作为日志缺失时进入第 5 阶段的兜底。
-- **前端实现要点**：`PAGE` 内嵌 `.bp-*` 浅色流程卡片 CSS 和 `bpPanel(j,state,withLog)` 渲染函数；5 张步骤卡（颜色 青 `#22d3ee` / 蓝 `#4f8cff` / 紫 `#a78bfa` / 橙 `#f5a524` / 绿 `#34d399`）+ 5 段按权重 `flex-grow` 的总进度条，已完成段由 `stage.fill` 决定点亮比例；日志区保持深色 `#0f172a` 高 230px，每次轮询滚到底。所有动态文本（包括日志 tail）必须走 `esc()`；`bpPanel` 只拼接固定结构和转义后的字符串，不把日志直接塞进 `innerHTML`。页面样式规范见 burn-img `references/web-style.md`。
+- **前端实现要点（0.13.26 初版，0.13.27 已改为持久 DOM 局部更新）**：`PAGE` 内嵌 `.bp-*` 浅色流程卡片 CSS；5 张步骤卡（颜色 青 `#22d3ee` / 蓝 `#4f8cff` / 紫 `#a78bfa` / 橙 `#f5a524` / 绿 `#34d399`）+ 5 段按权重 `flex-grow` 的总进度条，已完成段由 `stage.fill` 决定点亮比例；日志区保持深色 `#0f172a` 高 230px。0.13.26 每次轮询用 `bpPanel(j,state,withLog)` 重新拼整块 HTML（0.13.27 已废弃该渲染路径，见下节）；所有动态文本（包括日志 tail）必须走 `esc()`，不把日志直接塞进 `innerHTML`。页面样式规范见 burn-img `references/web-style.md`。
+
+### 0.13.27 经验补记（2026-12-22）
+
+- **卡顿根因**：0.13.26 的 `poll()` 每 2.5 秒才更新一次构建用时，前端没有本地读秒，所以 “已用 X.Xs” 每 2.5 秒跳一大格；每次轮询还执行 `jbody.innerHTML = bpPanel(...)`，把 5 张步骤卡、总进度条、3 个信息盒和 `<pre>` 日志整块重建，导致呼吸点/流光动画反复重置、宽度过渡失效、日志滚动位置丢失，浏览器每次轮询整块 layout+paint；同时 `_job_progress()` 每次请求从 10MB 日志头部全量扫描，日志区每次强制滚到底，收尾 `[5/5] 校验` 仍按 2.5 秒轮询。这些叠在一起就是“一卡一卡、读秒不顺、99% 停住”的观感。
+- **前端 0.13.27 修复**：① 静态骨架只创建一次（`bpEnsureView`），5 张步骤卡和总进度条节点缓存到 `bpView.steps/bars`，后续轮询只改 `textContent` / `className` / `style.width`，绝不重建节点；② 100ms `setInterval` 本地秒表更新“已用”与信息盒“构建用时”，轮询返回的 `j.elapsed` 只校准基准，若服务端值比本地估算低 0.05s 以内不回退，数字用 `font-variant-numeric: tabular-nums` 防宽度抖动；done 显示 `j.seconds` 的“用时”，failed 冻结在最后本地时间；③ 日志仅在 `j.tail` 变化时替换 `textContent`，替换前判断 `scrollTop + clientHeight >= scrollHeight - 24`：在底部才自动滚动，否则保留 `scrollTop`/`scrollLeft` 并提示“已暂停自动滚动”，用户回到底部自动恢复“自动滚动”；④ 收尾阶段（`stage_index >= 4`）轮询 1000ms，其余 2500ms；`visibilitychange` 时隐藏暂停定时器、恢复可见立即 `poll()`；`pollInFlight` 防重入，网络失败 2.5s 后重试；完成/失败后 `stopPolling()` 且弹窗只弹一次。
+- **后端 0.13.27 修复**：`/api/job/<id>` 的 `progress` 改为 `_PROGRESS_CACHE` 增量解析，只在锁内读取新增字节；每任务缓存 offset/partial/阶段计数；用 inode、`st_size < offset`、mtime 和文件开头 64 字节指纹识别日志被截断或重写（任务日志 10MB 封顶是**同 inode 原地截断**，只看 inode 和 size 不够）；半截行留在 `partial`，补齐换行后再解析。接口字段与 0.13.26 完全兼容。
+- **通用经验**：轮询式进度 UI 不要每轮重建 DOM——持久骨架 + 局部字段更新，本地高频时钟负责读秒、网络只负责低频校准；日志类滚动区默认吸底，但用户上翻时不得抢滚动；日志增量解析必须同时考虑 inode、文件大小回退、同 inode 原地截断/重写与跨轮询半行；收尾阶段和后台标签页要单独管理轮询节奏（加快 / 暂停 / 恢复立即刷新）。
+- **验证**：Python 增量样本/截断/重写/半行测试通过；`node --check` 通过；无头 Chrome CDP 实测轮询前后面板/步骤卡/pre 节点为同一对象，360ms 内本地读秒 30.2s→30.5s，上滚后 scrollTop 保持且提示暂停，done/failed 复用同面板并正确显示 100% / 冻结读秒 / 文件区，收尾阶段轮询间隔 1000ms。0.13.27 镜像与线上部署验收见 burn-img `references/ops.md`。

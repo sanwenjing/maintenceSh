@@ -1089,7 +1089,7 @@ details.fold.foldcard[open]>summary{margin-bottom:10px}
 .bp-sub{color:#6b7280;font-size:12.5px;line-height:1.5}
 .bp-sub code{font:12px/1.4 ui-monospace,Consolas,monospace;color:#315fc4;word-break:break-all}
 .bp-pctbox{text-align:right;flex:0 0 auto}
-.bp-pctbox strong{display:block;font:700 31px/1 ui-monospace,Consolas,monospace;color:#1d4ed8;letter-spacing:-1px}
+.bp-pctbox strong{display:block;font:700 31px/1 ui-monospace,Consolas,monospace;color:#1d4ed8;letter-spacing:-1px;font-variant-numeric:tabular-nums}
 .bp-panel.is-done .bp-pctbox strong{color:#059669}
 .bp-panel.is-failed .bp-pctbox strong{color:#dc2626}
 .bp-panel.is-queued .bp-pctbox strong{color:#64748b}
@@ -1125,11 +1125,12 @@ details.fold.foldcard[open]>summary{margin-bottom:10px}
 .bp-info{display:grid;grid-template-columns:1.45fr 1fr .7fr;gap:9px;margin-bottom:13px}
 .bp-ibox{background:#fff;border:1px solid #e3ebf6;border-radius:9px;padding:9px 11px;min-width:0}
 .bp-ibox label{display:block;color:#8491a5;font-size:10.5px;margin-bottom:3px}
-.bp-ibox b{display:block;font-size:12.5px;color:#22314a;font-weight:650;line-height:1.45;word-break:break-all}
+.bp-ibox b{display:block;font-size:12.5px;color:#22314a;font-weight:650;line-height:1.45;word-break:break-all;font-variant-numeric:tabular-nums}
 .bp-ibox b code{font:11.5px/1.35 ui-monospace,Consolas,monospace;color:#2b5ec9}
 .bp-log{background:#0f172a;border-radius:9px;overflow:hidden;border:1px solid #1e2b45}
 .bp-logtop{display:flex;justify-content:space-between;padding:7px 11px;background:#131e35;color:#92a5c6;font-size:11px;border-bottom:1px solid #1e2b45}
 .bp-log pre{margin:0;padding:11px 12px;height:230px;max-height:230px;overflow:auto;border-radius:0;background:#0f172a;color:#c9d8ef;font:11.8px/1.65 ui-monospace,Consolas,monospace}
+.bp-log[hidden],.bp-files[hidden]{display:none}
 .bp-files{margin-top:14px;padding-top:14px;border-top:1px solid #e5e7eb}
 @media(max-width:720px){.bp-steps{grid-template-columns:repeat(2,minmax(0,1fr))}.bp-info{grid-template-columns:1fr}.bp-head{align-items:flex-start}.bp-title{font-size:18px}.bp-pctbox strong{font-size:26px}}
 @media(prefers-reduced-motion:reduce){.bp-pulse.active,.bp-step.active .bp-line i:after{animation:none}.bp-line i,.bp-totalbar i{transition:none}}
@@ -1558,7 +1559,7 @@ setMode(initUI.mode === 'expert' ? 'expert' : 'simple', false);
 activateGroup(initGroup, false);
 render();
 if(EXPERT.length) updateDeps();
-let timer=null, jid=null;
+let timer=null, jid=null, bpView=null, pollTimer=null, pollInFlight=false;
 document.getElementById('f').addEventListener('submit', async ev=>{
   ev.preventDefault();
   const btn=document.getElementById('go'); btn.disabled=true;
@@ -1567,8 +1568,10 @@ document.getElementById('f').addEventListener('submit', async ev=>{
     body:JSON.stringify({items:selected(), extra_packages:EXPERT, custom:custom()})});
   const j = await r.json();
   if(!r.ok){ document.getElementById('st').textContent=j.error||'失败'; btn.disabled=false; return; }
-  jid=j.id; document.getElementById('jobcard').style.display='block';
+  stopPolling(); jid=j.id; bpView=null;
+  document.getElementById('jobcard').style.display='block';
   document.getElementById('jid').textContent=jid;
+  document.getElementById('jbody').innerHTML='';
   document.getElementById('st').textContent='已排队，位置 '+j.queue_pos;
   poll();
 });
@@ -1576,76 +1579,288 @@ function bpFallback(){
   return {state:'active',pct:0,stage_index:0,stage_name:'编译中',detail:'正在准备构建',packages_done:0,substage:'',
     stages:['准备构建','安装软件包','收尾 rootfs','生成磁盘镜像','打包并校验'].map((name,i)=>({name,state:i===0?'active':'pending',fill:0}))};
 }
-function bpPanel(j, state, withLog){
-  const p = j.progress || bpFallback();
-  const st = state || p.state || 'active';
-  const stages = p.stages || [];
-  const total = stages.length || 5;
-  const idx = p.stage_index || 0;
-  const pct = st==='done' ? 100 : Math.max(0, Math.min(99, Math.round(p.pct || 0)));
-  const title = st==='done' ? '构建完成' : st==='failed' ? `构建失败 · ${p.stage_name || ''}` : st==='queued' ? '排队中' : `正在${p.stage_name || '构建'}`;
-  let sub = '';
+function bpProgress(j, st){
+  let p = j.progress;
+  if(!p){
+    p = bpFallback();
+    if(st==='done'){
+      p.pct=100; p.stage_index=4; p.stage_name='完成'; p.detail='5 个阶段全部完成';
+      p.stages.forEach(s=>{ s.state='done'; s.fill=1; });
+    } else if(st==='queued'){
+      p.pct=0; p.stage_index=0; p.stage_name='排队中'; p.detail='等待前一个构建完成';
+      p.stages.forEach(s=>{ s.state='pending'; s.fill=0; });
+    } else if(st==='failed'){
+      p.stages[0].state='failed';
+      p.detail = j.error || j.detail || '构建失败';
+    }
+  }
+  return p;
+}
+function bpShellHtml(){
+  return `<div class="bp-panel" id="bpPanel">
+    <div class="bp-head">
+      <div><div class="bp-title"><span class="bp-pulse" id="bpPulse"></span><span id="bpTitle"></span></div><div class="bp-sub" id="bpSub"></div></div>
+      <div class="bp-pctbox"><strong id="bpPct">0%</strong><span id="bpElapsedTop">已用 —s</span></div>
+    </div>
+    <div class="bp-steps" id="bpSteps"></div>
+    <div class="bp-totalbar" id="bpBar"></div>
+    <div class="bp-info">
+      <div class="bp-ibox"><label>当前处理</label><b id="bpCur"></b></div>
+      <div class="bp-ibox"><label>阶段进度</label><b id="bpMid"></b></div>
+      <div class="bp-ibox"><label>构建用时</label><b id="bpElapsedBox">— 秒</b></div>
+    </div>
+    <div class="bp-log" id="bpLog" hidden><div class="bp-logtop"><span>实时日志</span><span id="bpLogHint">自动滚动</span></div><pre id="bpLogPre"></pre></div>
+    <div class="bp-files" id="bpFiles" hidden></div>
+  </div>`;
+}
+function bpEnsureView(p){
+  if(bpView && bpView.jid===jid) return bpView;
+  const host=document.getElementById('jbody');
+  host.innerHTML=bpShellHtml();
+  const mk=id=>document.getElementById(id);
+  const names=(p.stages && p.stages.length) ? p.stages : bpFallback().stages;
+  const stepsWrap=mk('bpSteps');
+  const steps=[];
+  for(let i=0;i<5;i++){
+    const el=document.createElement('div');
+    el.className='bp-step bp-s'+i;
+    const num=document.createElement('div'); num.className='bp-num'; num.textContent='0'+(i+1);
+    const name=document.createElement('div'); name.className='bp-name'; name.textContent=(names[i] && names[i].name) || '';
+    const st=document.createElement('div'); st.className='bp-state';
+    const line=document.createElement('div'); line.className='bp-line';
+    const fill=document.createElement('i');
+    line.appendChild(fill);
+    el.appendChild(num); el.appendChild(name); el.appendChild(st); el.appendChild(line);
+    stepsWrap.appendChild(el);
+    steps.push({root:el,name:name,state:st,fill:fill});
+  }
+  const barWrap=mk('bpBar');
+  const bars=[];
+  for(let i=0;i<5;i++){
+    const d=document.createElement('div'); d.className='bp-t'+(i+1);
+    const fill=document.createElement('i'); d.appendChild(fill); barWrap.appendChild(d); bars.push(fill);
+  }
+  const pre=mk('bpLogPre');
+  const logHint=mk('bpLogHint');
+  const view={jid:jid, refs:{
+      panel:mk('bpPanel'), pulse:mk('bpPulse'), title:mk('bpTitle'), sub:mk('bpSub'),
+      pct:mk('bpPct'), elapsedTop:mk('bpElapsedTop'), elapsedBox:mk('bpElapsedBox'),
+      cur:mk('bpCur'), mid:mk('bpMid'), log:mk('bpLog'), logHint:logHint, pre:pre, files:mk('bpFiles')
+    }, steps:steps, bars:bars,
+    tail:'', baseElapsed:null, basePerf:0, ticking:false, fixedElapsed:null, lastStatus:'', filesRendered:false};
+  pre.addEventListener('scroll', ()=>{
+    if(bpView !== view) return;
+    const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24;
+    logHint.textContent = atBottom ? '自动滚动' : '已暂停自动滚动';
+  });
+  bpView=view;
+  return view;
+}
+function bpPaintElapsed(view, st){
+  let txt;
+  if(st==='active' && view.ticking){
+    const base=(view.baseElapsed==null ? 0 : view.baseElapsed);
+    const val=Math.max(0, base + (performance.now() - view.basePerf) / 1000);
+    txt=val.toFixed(1);
+    view.lastLiveElapsed=val;
+  } else if((st==='done' || st==='failed') && view.fixedElapsed!=null){
+    txt=String(view.fixedElapsed);
+  } else {
+    txt='—';
+  }
+  const label = st==='done' ? '用时' : '已用';
+  const topStr=label + ' ' + txt + (txt==='—' ? '' : 's');
+  const boxStr=txt + ' 秒';
+  if(view.refs.elapsedTop.textContent !== topStr) view.refs.elapsedTop.textContent = topStr;
+  if(view.refs.elapsedBox.textContent !== boxStr) view.refs.elapsedBox.textContent = boxStr;
+}
+function bpFileLinksHtml(files){
+  return (files||[]).map(f=>{
+    const href='/out/'+encodeURIComponent(jid)+'/'+encodeURIComponent(f.name);
+    const sha=f.sha256?`<br><span class="mut" style="font-family:ui-monospace,monospace;font-size:11.5px">sha256 ${esc(f.sha256)}</span>`:'';
+    return `<p><a href="${href}">${esc(f.name)}</a> <span class="mut">${(f.size/1048576).toFixed(1)} MB</span>${sha}</p>`;
+  }).join('');
+}
+function bpRenderFiles(j){
+  const box=bpView.refs.files;
+  box.textContent='';
+  (j.files||[]).forEach(f=>{
+    const p=document.createElement('p');
+    const a=document.createElement('a');
+    a.href='/out/'+encodeURIComponent(jid)+'/'+encodeURIComponent(f.name);
+    a.textContent=f.name;
+    p.appendChild(a);
+    p.appendChild(document.createTextNode(' '));
+    const size=document.createElement('span'); size.className='mut';
+    size.textContent=(f.size/1048576).toFixed(1)+' MB';
+    p.appendChild(size);
+    if(f.sha256){
+      p.appendChild(document.createElement('br'));
+      const sh=document.createElement('span'); sh.className='mut';
+      sh.style.cssText='font-family:ui-monospace,monospace;font-size:11.5px';
+      sh.textContent='sha256 '+f.sha256;
+      p.appendChild(sh);
+    }
+    box.appendChild(p);
+  });
+  const note=document.createElement('p'); note.className='mut'; note.style.marginBottom='0';
+  note.appendChild(document.createTextNode('刷机：拆机短接进 USB Burning Tool，选这个 '));
+  const code=document.createElement('code'); code.textContent='*_burn.img.gz'; note.appendChild(code);
+  note.appendChild(document.createTextNode(' 烧 eMMC；刷之前先备份原机 eMMC。'));
+  box.appendChild(note);
+}
+function bpUpdate(j, st, withLog){
+  const p=bpProgress(j, st);
+  const stages=p.stages || [];
+  const view=bpEnsureView(p);
+  const refs=view.refs;
+  const total=stages.length || 5;
+  const idx=Math.max(0, Math.min(total-1, p.stage_index || 0));
+  const pct=st==='done' ? 100 : Math.max(0, Math.min(99, Math.round(p.pct || 0)));
+  const title=st==='done' ? '构建完成' : st==='failed' ? `构建失败 · ${p.stage_name || ''}` : st==='queued' ? '排队中' : `正在${p.stage_name || '构建'}`;
+  let sub='';
   if(st==='done') sub='5 个阶段全部完成 · 共 ' + (j.seconds == null ? '—' : j.seconds) + ' 秒';
   else if(st==='failed') sub=`第 ${idx+1} / ${total} 阶段失败` + (j.rc!=null?` · rc=${j.rc}`:'');
   else if(st==='queued') sub='等待前一个构建完成';
   else sub=`第 ${idx+1} / ${total} 阶段 · ${p.detail || '正在构建'} · 首次装包约 2–4 分钟`;
-  let mid = `第 ${idx+1} / ${total} 阶段`;
+  let mid=`第 ${idx+1} / ${total} 阶段`;
   if(st==='done') mid='全部 5 个阶段完成';
   else if(st==='failed') mid=`停在「${p.stage_name || '构建'}」阶段`;
   else if(idx===1 && p.packages_done) mid=`已处理 ${p.packages_done} 个包`;
   else if(idx===4 && p.substage) mid=p.substage;
-  let cur = p.detail || (st==='done' ? '镜像与烧录包已生成' : st==='queued' ? '等待前一个构建完成' : '正在准备构建');
-  if(st==='failed') cur = j.error || p.detail || j.detail || '构建失败';
-  const used = st==='done' ? (j.seconds == null ? '—' : j.seconds) : (j.elapsed == null ? '—' : j.elapsed);
-  const steps = stages.map((s,i)=>{
-    let tx = s.state==='done' ? '✓ 已完成' : s.state==='failed' ? '失败' : s.state==='active' ? ((i===1 && p.packages_done) ? `进行中 · ${p.packages_done} 个包` : '进行中') : '等待';
-    const fill = Math.max(0,Math.min(100,Math.round((s.fill||0)*100)));
-    return `<div class="bp-step bp-s${i} ${esc(s.state||'pending')}"><div class="bp-num">0${i+1}</div><div class="bp-name">${esc(s.name)}</div><div class="bp-state">${esc(tx)}</div><div class="bp-line"><i style="width:${fill}%"></i></div></div>`;
-  }).join('');
-  const bar = stages.map((s,i)=>{
-    const fill=Math.max(0,Math.min(100,Math.round((s.fill||0)*100)));
-    return `<div class="bp-t${i+1}"><i style="width:${fill}%"></i></div>`;
-  }).join('');
-  const log = (withLog && j.tail) ? `<div class="bp-log"><div class="bp-logtop"><span>实时日志</span><span>自动滚动</span></div><pre id="bpLogPre">${esc(j.tail)}</pre></div>` : '';
-  return `<div class="bp-panel is-${esc(st)}">
-    <div class="bp-head">
-      <div><div class="bp-title"><span class="bp-pulse ${esc(st)}"></span>${esc(title)}</div><div class="bp-sub">${esc(sub)}</div></div>
-      <div class="bp-pctbox"><strong>${pct}%</strong><span>${st==='done'?'用时':'已用'} ${esc(String(used))}s</span></div>
-    </div>
-    <div class="bp-steps">${steps}</div>
-    <div class="bp-totalbar">${bar}</div>
-    <div class="bp-info">
-      <div class="bp-ibox"><label>当前处理</label><b>${esc(cur)}</b></div>
-      <div class="bp-ibox"><label>阶段进度</label><b>${esc(mid)}</b></div>
-      <div class="bp-ibox"><label>构建用时</label><b>${esc(String(used))} 秒</b></div>
-    </div>
-    ${log}
-  </div>`;
-}
-async function poll(){
-  const r = await fetch('/api/job/'+jid); const j = await r.json();
-  const el = document.getElementById('jbody');
-  if(j.status==='queued'){
-    el.innerHTML=bpPanel(j,'queued',false);
+  let cur=p.detail || (st==='done' ? '镜像与烧录包已生成' : st==='queued' ? '等待前一个构建完成' : '正在准备构建');
+  if(st==='failed') cur=j.error || p.detail || j.detail || '构建失败';
+
+  refs.panel.className='bp-panel is-'+st;
+  refs.pulse.className='bp-pulse '+st;
+  refs.title.textContent=title;
+  refs.sub.textContent=sub;
+  refs.pct.textContent=pct+'%';
+  refs.cur.textContent=cur;
+  refs.mid.textContent=mid;
+  const fallbackNames=bpFallback().stages;
+  for(let i=0;i<5;i++){
+    const s=stages[i] || {name:fallbackNames[i].name,state:'pending',fill:0};
+    const step=view.steps[i];
+    if(step){
+      step.root.className='bp-step bp-s'+i+' '+(s.state||'pending');
+      step.name.textContent=s.name || fallbackNames[i].name;
+      const tx=s.state==='done' ? '✓ 已完成' : s.state==='failed' ? '失败' : s.state==='active' ? ((i===1 && p.packages_done) ? `进行中 · ${p.packages_done} 个包` : '进行中') : '等待';
+      step.state.textContent=tx;
+      const fill=Math.max(0,Math.min(100,Math.round((s.fill||0)*100)));
+      step.fill.style.width=fill+'%';
+      if(view.bars[i]) view.bars[i].style.width=fill+'%';
+    }
   }
-  else if(j.status==='running'){
-    el.innerHTML=bpPanel(j,'active',true);
-    const pre=document.getElementById('bpLogPre'); if(pre) pre.scrollTop=pre.scrollHeight;
-  } else if(j.status==='done'){
-    const links = (j.files||[]).map(f=>`<p><a href="/out/${jid}/${f.name}">${f.name}</a> <span class="mut">${(f.size/1048576).toFixed(1)} MB</span>${f.sha256?`<br><span class="mut" style="font-family:ui-monospace,monospace;font-size:11.5px">sha256 ${f.sha256}</span>`:''}</p>`).join('');
-    el.innerHTML=bpPanel(j,'done',false)+`<div class="bp-files">${links}<p class="mut" style="margin-bottom:0">刷机：拆机短接进 USB Burning Tool，选这个 <code>*_burn.img.gz</code> 烧 eMMC；刷之前先备份原机 eMMC。</p></div>`;
-    document.getElementById('st').textContent='完成'; document.getElementById('go').disabled=false;
-    openModal('✅ 构建完成', `<p>用时 ${j.seconds} 秒，镜像已经生成好了。</p>${links}<p class="mut" style="margin-top:12px">刷机：拆机短接进 USB Burning Tool，选 <code>*_burn.img.gz</code> 烧 eMMC。刷之前先备份原机 eMMC。</p>`);
-    document.getElementById('jobcard').scrollIntoView({behavior:'smooth',block:'center'});
-    return;
+
+  view.lastStatus=st;
+  if(st==='done'){
+    view.ticking=false;
+    view.fixedElapsed=(j.seconds==null ? null : Number(j.seconds));
+    bpPaintElapsed(view, st);
+  } else if(st==='failed'){
+    view.ticking=false;
+    if(j.elapsed!=null) view.fixedElapsed=Number(j.elapsed);
+    else if(view.lastLiveElapsed!=null) view.fixedElapsed=view.lastLiveElapsed.toFixed(1);
+    bpPaintElapsed(view, st);
+  } else if(st==='queued'){
+    view.ticking=false; view.fixedElapsed=null;
+    bpPaintElapsed(view, st);
   } else {
-    el.innerHTML=bpPanel(j,'failed',true);
-    const pre=document.getElementById('bpLogPre'); if(pre) pre.scrollTop=pre.scrollHeight;
+    const now=performance.now();
+    if(j.elapsed!=null){
+      const nextBase=Number(j.elapsed);
+      const localNow=(view.baseElapsed==null ? 0 : view.baseElapsed + (now - view.basePerf) / 1000);
+      if(view.baseElapsed==null || nextBase >= localNow - 0.05){
+        view.baseElapsed=nextBase;
+        view.basePerf=now;
+      }
+    } else if(view.baseElapsed==null){
+      view.baseElapsed=0;
+      view.basePerf=now;
+    }
+    view.ticking=true; view.fixedElapsed=null;
+    bpPaintElapsed(view, 'active');
+  }
+
+  if(withLog && j.tail){
+    refs.log.hidden=false;
+    if(view.tail !== j.tail){
+      const pre=refs.pre;
+      const stick=!view.tail || (pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24);
+      const prevTop=pre.scrollTop, prevLeft=pre.scrollLeft;
+      pre.textContent=j.tail;
+      if(stick){
+        pre.scrollTop=pre.scrollHeight;
+        refs.logHint.textContent='自动滚动';
+      } else {
+        pre.scrollTop=prevTop;
+        pre.scrollLeft=prevLeft;
+        refs.logHint.textContent='已暂停自动滚动';
+      }
+      view.tail=j.tail;
+    }
+  } else {
+    refs.log.hidden=true;
+  }
+
+  if(st==='done'){
+    refs.files.hidden=false;
+    if(!view.filesRendered){ bpRenderFiles(j); view.filesRendered=true; }
+  } else {
+    refs.files.hidden=true;
+  }
+  return view;
+}
+setInterval(()=>{
+  if(bpView && bpView.lastStatus==='active' && bpView.ticking) bpPaintElapsed(bpView, 'active');
+}, 100);
+function stopPolling(){ clearTimeout(pollTimer); pollTimer=null; }
+function schedulePoll(ms){
+  clearTimeout(pollTimer); pollTimer=null;
+  if(document.hidden) return;
+  pollTimer=setTimeout(poll, ms);
+}
+document.addEventListener('visibilitychange', ()=>{
+  if(document.hidden){ stopPolling(); return; }
+  if(jid && (!bpView || bpView.lastStatus==='active' || bpView.lastStatus==='queued')){
+    clearTimeout(pollTimer); pollTimer=null; poll();
+  }
+});
+async function poll(){
+  if(!jid) return;
+  if(pollInFlight) return;
+  pollInFlight=true;
+  const myJid=jid;
+  let j=null, failedFetch=false;
+  try{
+    const r=await fetch('/api/job/'+encodeURIComponent(myJid));
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    j=await r.json();
+  }catch(e){ failedFetch=true; }
+  pollInFlight=false;
+  if(jid!==myJid) return;
+  if(failedFetch || !j){ schedulePoll(2500); return; }
+  if(j.status==='queued'){
+    bpUpdate(j,'queued',false);
+    schedulePoll(2500);
+  } else if(j.status==='running'){
+    bpUpdate(j,'active',true);
+    const stageIdx=(j.progress && j.progress.stage_index) || 0;
+    schedulePoll(stageIdx>=4 ? 1000 : 2500);
+  } else if(j.status==='done'){
+    bpUpdate(j,'done',false);
+    const links=bpFileLinksHtml(j.files);
+    document.getElementById('st').textContent='完成'; document.getElementById('go').disabled=false;
+    openModal('✅ 构建完成', `<p>用时 ${esc(j.seconds)} 秒，镜像已经生成好了。</p>${links}<p class="mut" style="margin-top:12px">刷机：拆机短接进 USB Burning Tool，选 <code>*_burn.img.gz</code> 烧 eMMC。刷之前先备份原机 eMMC。</p>`);
+    document.getElementById('jobcard').scrollIntoView({behavior:'smooth',block:'center'});
+    stopPolling(); return;
+  } else {
+    bpUpdate(j,'failed',true);
     document.getElementById('st').textContent='失败'; document.getElementById('go').disabled=false;
     openModal('❌ 构建失败', `<p>${esc(j.error || ('返回码 rc=' + j.rc))}。日志留在页面下面的构建卡片里，复制最后几十行给我就能看。</p>`);
-    return;
+    stopPolling(); return;
   }
-  setTimeout(poll, 2500);
 }
 function openModal(title, html){
   document.getElementById('mtitle').textContent = title;
@@ -1858,10 +2073,109 @@ BUILD_STAGES = (
     ("package", "打包并校验", 10),
 )
 BUILD_INSTALL_EXPECTED = 540.0
+_PROGRESS_CACHE = {}
+_PROGRESS_CACHE_MAX = 64
+_PROGRESS_LOCK = threading.Lock()
+
+
+def _new_progress_state():
+    return {
+        "inode": None, "offset": 0, "partial": b"", "head": b"", "mtime": 0,
+        "install_seen": False, "finalize_seen": False,
+        "image_seen": False, "burn_seen": False, "ok_seen": False,
+        "packages_done": 0, "current": "", "substage": "",
+        "image_marks": 0, "stage_idx": 0,
+    }
+
+
+def _apply_progress_line(s, st):
+    if st == "Installing packages...":
+        if not s["install_seen"]:
+            s["install_seen"] = True
+            s["stage_idx"] = max(s["stage_idx"], 1)
+    elif s["install_seen"] and not s["finalize_seen"] and st == "Finalizing root filesystem...":
+        s["finalize_seen"] = True
+        s["stage_idx"] = max(s["stage_idx"], 2)
+    elif s["finalize_seen"] and not s["image_seen"] and st == "Building images...":
+        s["image_seen"] = True
+        s["stage_idx"] = max(s["stage_idx"], 3)
+    elif s["image_seen"] and not s["burn_seen"] and st.startswith("$ ") and "build_burn.py" in st:
+        s["burn_seen"] = True
+        s["stage_idx"] = max(s["stage_idx"], 4)
+    if st.startswith("OK "):
+        s["ok_seen"] = True
+    if s["install_seen"] and not s["finalize_seen"]:
+        if st.startswith("Installing ") and " to root" in st:
+            s["packages_done"] += 1
+            m = re.match(r"^Installing (\S+)", st)
+            s["current"] = "正在安装 " + (m.group(1) if m else st)
+        elif st.startswith("Package ") and " installed in root is up to date" in st:
+            s["packages_done"] += 1
+            m = re.match(r"^Package (\S+)", st)
+            s["current"] = "已是最新 " + (m.group(1) if m else st)
+        elif st.startswith("Configuring ") and st.endswith("."):
+            s["current"] = "正在配置 " + st[len("Configuring "):-1]
+    if s["image_seen"] and not s["burn_seen"]:
+        if st.startswith("Created filesystem with"):
+            s["image_marks"] = max(s["image_marks"], 1)
+        elif st.startswith("+ dd ") and "root.ext4" in st:
+            s["image_marks"] = max(s["image_marks"], 2)
+        elif st.startswith("Calculating checksums"):
+            s["image_marks"] = max(s["image_marks"], 3)
+    m = re.match(r"^\[(\d)/5\]\s*(.+)$", st)
+    if m and s["burn_seen"]:
+        s["substage"] = "[%s/5] %s" % (m.group(1), m.group(2).strip())
+
+
+def _update_progress_state(log_path, s):
+    """只读取日志新增的字节，避免每次轮询全量扫描（上限 10MB）。"""
+    try:
+        st = os.stat(log_path)
+    except OSError:
+        return s
+    inode = (st.st_dev, st.st_ino)
+    if s["inode"] != inode or st.st_size < s["offset"]:
+        fresh = _new_progress_state()
+        fresh["inode"] = inode
+        s.clear()
+        s.update(fresh)
+    if st.st_size == s["offset"] and st.st_mtime_ns == s["mtime"]:
+        return s
+    try:
+        with open(log_path, "rb") as fh:
+            if s["head"]:
+                fh.seek(0)
+                if fh.read(len(s["head"])) != s["head"]:
+                    fresh = _new_progress_state()
+                    fresh["inode"] = inode
+                    s.clear()
+                    s.update(fresh)
+            if not s["head"] and st.st_size > 0:
+                fh.seek(0)
+                s["head"] = fh.read(min(64, st.st_size))
+            if st.st_size == s["offset"]:
+                s["mtime"] = st.st_mtime_ns
+                return s
+            fh.seek(s["offset"])
+            chunk = fh.read()
+    except OSError:
+        return s
+    s["mtime"] = st.st_mtime_ns
+    if not chunk:
+        return s
+    s["offset"] += len(chunk)
+    buf = s["partial"] + chunk
+    parts = buf.split(b"\n")
+    s["partial"] = parts.pop()
+    for raw in parts:
+        line = raw.rstrip(b"\r").decode("utf-8", "replace").strip()
+        if line:
+            _apply_progress_line(s, line)
+    return s
 
 
 def _job_progress(job):
-    """从任务日志的阶段标记推导页面进度；只读日志，不改 job 状态。"""
+    """从任务日志的阶段标记推导页面进度；只读日志增量解析，不改 job 状态。"""
     status = job.get("status") or "queued"
     stages = [{"id": sid, "name": name, "state": "pending", "fill": 0.0}
               for sid, name, _w in BUILD_STAGES]
@@ -1877,59 +2191,31 @@ def _job_progress(job):
                 "stage_name": "排队中", "detail": "等待前一个构建完成",
                 "packages_done": 0, "substage": "", "stages": stages}
 
-    install_seen = finalize_seen = image_seen = burn_seen = False
-    ok_seen = False
-    packages_done = 0
-    current = ""
-    substage = ""
-    image_marks = 0
-    stage_idx = 0
     log_path = job.get("log")
-    if log_path and os.path.isfile(log_path):
-        try:
-            with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
-                for raw in fh:
-                    st = raw.rstrip("\r\n").strip()
-                    if st == "Installing packages...":
-                        if not install_seen:
-                            install_seen = True
-                            stage_idx = max(stage_idx, 1)
-                    elif install_seen and not finalize_seen and st == "Finalizing root filesystem...":
-                        finalize_seen = True
-                        stage_idx = max(stage_idx, 2)
-                    elif finalize_seen and not image_seen and st == "Building images...":
-                        image_seen = True
-                        stage_idx = max(stage_idx, 3)
-                    elif image_seen and not burn_seen and st.startswith("$ ") and "build_burn.py" in st:
-                        burn_seen = True
-                        stage_idx = max(stage_idx, 4)
-                    if st.startswith("OK "):
-                        ok_seen = True
-                    if install_seen and not finalize_seen:
-                        if st.startswith("Installing ") and " to root" in st:
-                            packages_done += 1
-                            m = re.match(r"^Installing (\S+)", st)
-                            current = "正在安装 " + (m.group(1) if m else st)
-                        elif st.startswith("Package ") and " installed in root is up to date" in st:
-                            packages_done += 1
-                            m = re.match(r"^Package (\S+)", st)
-                            current = "已是最新 " + (m.group(1) if m else st)
-                        elif st.startswith("Configuring ") and st.endswith("."):
-                            current = "正在配置 " + st[len("Configuring "):-1]
-                    if image_seen and not burn_seen:
-                        if st.startswith("Created filesystem with"):
-                            image_marks = max(image_marks, 1)
-                        elif st.startswith("+ dd ") and "root.ext4" in st:
-                            image_marks = max(image_marks, 2)
-                        elif st.startswith("Calculating checksums"):
-                            image_marks = max(image_marks, 3)
-                    m = re.match(r"^\[(\d)/5\]\s*(.+)$", st)
-                    if m and burn_seen:
-                        substage = "[%s/5] %s" % (m.group(1), m.group(2).strip())
-        except OSError:
-            pass
+    if log_path:
+        with _PROGRESS_LOCK:
+            cached = _PROGRESS_CACHE.get(log_path)
+            if cached is None:
+                if len(_PROGRESS_CACHE) >= _PROGRESS_CACHE_MAX:
+                    _PROGRESS_CACHE.pop(next(iter(_PROGRESS_CACHE)), None)
+                cached = _new_progress_state()
+                _PROGRESS_CACHE[log_path] = cached
+            _update_progress_state(log_path, cached)
+            snap = dict(cached)
+    else:
+        snap = _new_progress_state()
+
+    install_seen = snap["install_seen"]
+    finalize_seen = snap["finalize_seen"]
+    image_seen = snap["image_seen"]
+    burn_seen = snap["burn_seen"]
+    ok_seen = snap["ok_seen"]
+    packages_done = snap["packages_done"]
+    current = snap["current"]
+    substage = snap["substage"]
+    image_marks = snap["image_marks"]
+    stage_idx = snap["stage_idx"]
     if not burn_seen and job.get("stage") == "打包烧录包":
-        burn_seen = True
         stage_idx = max(stage_idx, 4)
 
     failed = status == "failed"

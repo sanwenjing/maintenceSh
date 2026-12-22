@@ -1,13 +1,13 @@
 # meson8b-builder（玩客云固件构建站，一个容器搞定）
 
-> 更新（2026-12-22）：当前镜像 `repo.local.com/meson8b-builder:0.13.25`，底座 `kwrt`。正文里部分内容是 0.4 时期的（本地 360 个 ipk 等已被内网镜像站取代），**最新经验见文末「0.13.x 经验补记」**；0.13.18 起新增功能套餐、专家模式和版本改动记录，0.13.19 起页面压成单张功能卡（傻瓜/专家模式切换）并把次要区域折叠，0.13.20 修复 LuCI 路由页三张表空白，0.13.21 主机名按网卡 MAC 自动唯一，0.13.22 移除首启 system reload 修复刷机后起不来，0.13.23 SMB 支持 Tailscale 且默认匿名可读写，0.13.24 修复无线 phy 漂移与看门狗重复动作并默认开启 Tailscale/LED，0.13.25 修复 LED 首启默认配置引号错误并补齐 interval=50，见文末。
+> 更新（2026-12-22）：当前镜像 `repo.local.com/meson8b-builder:0.13.26`，底座 `kwrt`。正文里部分内容是 0.4 时期的（本地 360 个 ipk 等已被内网镜像站取代），**最新经验见文末「0.13.x 经验补记」**；0.13.18 起新增功能套餐、专家模式和版本改动记录，0.13.19 起页面压成单张功能卡（傻瓜/专家模式切换）并把次要区域折叠，0.13.20 修复 LuCI 路由页三张表空白，0.13.21 主机名按网卡 MAC 自动唯一，0.13.22 移除首启 system reload 修复刷机后起不来，0.13.23 SMB 支持 Tailscale 且默认匿名可读写，0.13.24 修复无线 phy 漂移与看门狗重复动作并默认开启 Tailscale/LED，0.13.25 修复 LED 首启默认配置引号错误并补齐 interval=50，0.13.26 构建窗口改为浅色五阶段流程进度条（接口新增 `progress`），见文末。
 
 给「只想给玩客云刷个够用固件」这件事做的本地站点：浏览器勾选需要的功能，服务端用 OpenWrt
 ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.img.gz`，点一下下载，USB Burning Tool 直接导入烧进 eMMC。
 对标 openwrt.ai 的功能，但只服务一台设备（Thunder OneCloud / amlogic-meson8b），砍掉在线商店和
 上万种组合，保留真正的选择权（共享 / 打印 / 组网 / 无线网卡）。
 
-镜像 `repo.local.com/meson8b-builder:0.13.25`，容器 `meson8b-builder`，
+镜像 `repo.local.com/meson8b-builder:0.13.26`，容器 `meson8b-builder`，
 目录 `/root/git/maintenceSh/Docker/meson8b-builder/`，监听宿主 `8099`。
 
 0.4 相对 0.3 的三处实质改动（都是照着 openwrt.ai 的 kwrt 12.08 玩客云包对齐的）：
@@ -43,7 +43,7 @@ ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.i
 
 | 项 | 值 |
 |---|---|
-| 镜像 | `repo.local.com/meson8b-builder:0.13.25` |
+| 镜像 | `repo.local.com/meson8b-builder:0.13.26` |
 | 容器 | `meson8b-builder` |
 | 宿主端口 | `8099` → 容器 `8000` |
 | 网络 | bridge（`docker run`/compose 默认），无 privileged、无 docker.sock |
@@ -57,7 +57,7 @@ ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.i
 | GET | `/` | 配方页（勾选项、实际包列表实时预览） |
 | GET | `/healthz` | 探活：`status` / `imagebuilder` / `burn_ready` / `disk_free_gb` / `queue` |
 | POST | `/api/build` | body `{"items":["zerotier","wpad",…],"extra_packages":["aria2"],"custom":{"lan_ip":"<LAN_IP>","root_password":"<ROOT_PASSWORD>","wifi_ssid":"","wifi_key":""}}` → `{"id":"…","queue_pos":1}`；`extra_packages` 可选（专家模式包名，最多 120 个，服务端会校验包源与排除项）；缺包或参数不合法返回 400 |
-| GET | `/api/job/<id>` | 状态、耗时、产物列表，运行中附 `tail`（日志尾 4KB） |
+| GET | `/api/job/<id>` | 状态、耗时、产物列表，运行中附 `tail`（日志尾 4KB）；附 `progress`（`state`/`pct`/`stage_index`/`stage_name`/`detail`/`packages_done`/`substage`/`stages`，由日志实时推导） |
 | GET | `/api/jobs` | 全部任务摘要 |
 | GET | `/api/packages/search?q=aria2` | 页面鉴权后可用：搜索全量包索引（至少 2 个字符，返回前 60 个：name/desc/size/section） |
 | POST | `/api/packages/deps` | 页面鉴权后可用：body `{"packages":["aria2"],"existing":["luci",…]}`，返回依赖闭包预览 `resolved/extra/missing/total_kb`（仅预览，最终以 ImageBuilder 为准） |
@@ -88,11 +88,11 @@ ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.i
 
 ```bash
 cd /root/git/maintenceSh/Docker/meson8b-builder
-docker build --network host -t repo.local.com/meson8b-builder:0.13.25 .
+docker build --network host -t repo.local.com/meson8b-builder:0.13.26 .
 ./run.sh                       # 本机 docker 是 29.x + compose v1，走 docker run（见第 8 节）
 # 等价于：docker run -d --name meson8b-builder --restart unless-stopped \
 #   -p 8099:8000 -v /srv/meson8b-builder:/data --memory 6g --cpus 8 \
-#   repo.local.com/meson8b-builder:0.13.25
+#   repo.local.com/meson8b-builder:0.13.26
 ```
 
 - 看日志：`docker logs -f meson8b-builder`（Docker json-file 限制 `max-size=1m`、`max-file=1`，访问日志已关闭，健康检查不刷日志）
@@ -305,3 +305,9 @@ docker build --network host -t repo.local.com/meson8b-builder:0.13.25 .
 - **LED 首启默认失效的真实原因**：`92-led-defaults` 原先把 `uci -q set "system.$sec.sysfs='blue:status'"` 写在双引号里，POSIX shell 不会剥掉内层单引号，UCI 实际存成带字面单引号的 `'blue:status'`，`trigger` / `default` 同样；`/etc/init.d/led` 找不到 `/sys/class/leds/'blue:status'/brightness`，首启等于没生效。后来在 LuCI 手动改过，LuCI 写入干净值才恢复。
 - **0.13.25 修复**：`92-led-defaults` 改为写干净值（`sysfs=blue:status`、`trigger=none`、`interval=50`、`default=0`），并兼容 0.13.24 旧配置：识别 `blue:status` 与带字面单引号的旧值，剥掉值外层单引号、补齐缺失的 `interval=50`，用户自定义的 `trigger` / `interval` 保留；仅变化时 commit。已在 23.1 临时 UCI 目录验证无段、旧版带引号、缺 interval、自定义值四类场景，二次运行不变。
 - **通用坑**：shell 里 `uci set "pkg.sec.opt='value'"` 会把单引号当作值的一部分；应写 `uci set "pkg.sec.opt=value"` 或 `uci set pkg.sec.opt='value'`（单引号放双引号外）。验证 UCI 默认值脚本时要直接看 `uci show` 的值不带 `'\''`，不能只看文件里有没有那一行。
+
+### 0.13.26 经验补记（2026-12-22）
+
+- **构建进度不靠新事件通道，直接从 ImageBuilder 文本日志推导**：`_job_progress(job)` 只读 `job["log"]`、不改任务状态、不新增落盘字段；`/api/job/<id>` 每次轮询现算返回 `progress`。5 个阶段按稳定日志标记切分：`Installing packages...`（进入安装）、`Finalizing root filesystem...`（进入收尾）、`Building images...`（进入出盘）、`$ ... build_burn.py`（进入打包）、`OK ...`（校验完成），权重按典型成功日志（总 139.6s、540 个包处理记录、dd rootfs 约 13s）定为 8/54/12/16/10。
+- **阶段内进度估算必须可退化**：安装阶段按 `Installing ... to root` 与 `Package ... installed in root is up to date` 两行累计，除以 540 并封顶 0.97（早期 480 包或包数变化也不会停在 100% 前不动）；无包时给 0.05 起步。出盘阶段按 `Created filesystem with`、`+ dd ... root.ext4`、`Calculating checksums` 三个标记给 0.5/0.75/0.95；打包阶段按 `[n/5]` 给 0.12/0.32/0.52/0.72/0.90，见到 `OK ` 给 0.98。运行中总进度封顶 99%，只有 `status=done` 才给 100%；失败冻结在当前估算并标红当前阶段，`job["stage"]=="打包烧录包"` 作为日志缺失时进入第 5 阶段的兜底。
+- **前端实现要点**：`PAGE` 内嵌 `.bp-*` 浅色流程卡片 CSS 和 `bpPanel(j,state,withLog)` 渲染函数；5 张步骤卡（颜色 青 `#22d3ee` / 蓝 `#4f8cff` / 紫 `#a78bfa` / 橙 `#f5a524` / 绿 `#34d399`）+ 5 段按权重 `flex-grow` 的总进度条，已完成段由 `stage.fill` 决定点亮比例；日志区保持深色 `#0f172a` 高 230px，每次轮询滚到底。所有动态文本（包括日志 tail）必须走 `esc()`；`bpPanel` 只拼接固定结构和转义后的字符串，不把日志直接塞进 `innerHTML`。页面样式规范见 burn-img `references/web-style.md`。

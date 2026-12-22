@@ -1077,6 +1077,62 @@ details.fold.foldcard[open]>summary{margin-bottom:10px}
 .chg li{margin:3px 0}
 .chg .meta{color:var(--mut);font-size:12px;margin-top:4px}
 .chg .past{padding-top:10px;border-top:1px solid var(--line);margin-top:14px}
+.bp-panel{background:linear-gradient(180deg,#fbfdff 0%,#f5f8ff 100%);border:1px solid #dbe6fb;border-radius:12px;padding:18px 18px 16px;margin-top:10px}
+.bp-head{display:flex;justify-content:space-between;align-items:flex-end;margin-bottom:16px;gap:12px}
+.bp-title{display:flex;align-items:center;gap:8px;font-size:20px;font-weight:700;color:#172033;margin-bottom:5px;line-height:1.3}
+.bp-pulse{width:8px;height:8px;border-radius:50%;background:#2563eb;flex:0 0 auto}
+.bp-pulse.active{box-shadow:0 0 0 0 rgba(37,99,235,.35);animation:bpPulse 1.7s infinite}
+.bp-pulse.done{background:#059669}
+.bp-pulse.failed{background:#dc2626}
+.bp-pulse.queued{background:#94a3b8}
+@keyframes bpPulse{70%{box-shadow:0 0 0 7px rgba(37,99,235,0)}100%{box-shadow:0 0 0 0 rgba(37,99,235,0)}}
+.bp-sub{color:#6b7280;font-size:12.5px;line-height:1.5}
+.bp-sub code{font:12px/1.4 ui-monospace,Consolas,monospace;color:#315fc4;word-break:break-all}
+.bp-pctbox{text-align:right;flex:0 0 auto}
+.bp-pctbox strong{display:block;font:700 31px/1 ui-monospace,Consolas,monospace;color:#1d4ed8;letter-spacing:-1px}
+.bp-panel.is-done .bp-pctbox strong{color:#059669}
+.bp-panel.is-failed .bp-pctbox strong{color:#dc2626}
+.bp-panel.is-queued .bp-pctbox strong{color:#64748b}
+.bp-pctbox span{display:block;color:#7a879c;font-size:11.5px;margin-top:5px}
+.bp-steps{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;margin-bottom:13px}
+.bp-step{position:relative;border:1px solid #e2e8f2;border-radius:9px;padding:11px 10px 10px;background:#fff;min-height:78px;overflow:hidden}
+.bp-step .bp-num{font:600 10px/1 ui-monospace,Consolas,monospace;color:#94a3b8;margin-bottom:9px}
+.bp-step .bp-name{font-size:13px;font-weight:650;color:#64748b;line-height:1.35}
+.bp-step .bp-state{font-size:11px;color:#94a3b8;margin-top:5px;line-height:1.35}
+.bp-line{position:absolute;left:9px;right:9px;bottom:8px;height:3px;border-radius:99px;background:#e8eef7;overflow:hidden}
+.bp-line i{display:block;height:100%;width:0;border-radius:99px;background:var(--c,#94a3b8);transition:width .4s ease}
+.bp-step.bp-s0{--c:#22d3ee;--soft:#ecfbff;--bd:#bdeef4;--tx:#0e7490}
+.bp-step.bp-s1{--c:#4f8cff;--soft:#eff5ff;--bd:#9fc4f8;--tx:#1d4ed8}
+.bp-step.bp-s2{--c:#a78bfa;--soft:#f5f3ff;--bd:#ddd6fe;--tx:#6d28d9}
+.bp-step.bp-s3{--c:#f5a524;--soft:#fffbeb;--bd:#fde68a;--tx:#b45309}
+.bp-step.bp-s4{--c:#34d399;--soft:#ecfdf5;--bd:#a7f3d0;--tx:#047857}
+.bp-step.done{border-color:var(--bd);background:linear-gradient(180deg,#fff,var(--soft))}
+.bp-step.done .bp-num,.bp-step.done .bp-name,.bp-step.done .bp-state{color:var(--tx)}
+.bp-step.active{border-color:var(--bd);background:#fff;box-shadow:0 4px 14px rgba(37,99,235,.12)}
+.bp-step.active .bp-num,.bp-step.active .bp-name{color:var(--tx)}
+.bp-step.active .bp-state{color:var(--tx);opacity:.82}
+.bp-step.active .bp-line i{position:relative;overflow:hidden}
+.bp-step.active .bp-line i:after{content:"";position:absolute;inset:0;background:linear-gradient(100deg,transparent 25%,rgba(255,255,255,.7) 50%,transparent 75%);animation:bpShine 1.6s linear infinite}
+@keyframes bpShine{from{transform:translateX(-100%)}to{transform:translateX(100%)}}
+.bp-step.failed{border-color:#fca5a5;background:#fef2f2}
+.bp-step.failed .bp-num,.bp-step.failed .bp-name,.bp-step.failed .bp-state{color:#b91c1c}
+.bp-step.failed .bp-line i{background:#ef4444}
+.bp-totalbar{display:flex;gap:4px;height:9px;margin:2px 0 14px}
+.bp-totalbar>div{flex-basis:0;min-width:20px;border-radius:99px;background:#e6edf7;overflow:hidden}
+.bp-totalbar i{display:block;height:100%;width:0;border-radius:99px;transition:width .4s ease}
+.bp-t1{flex-grow:8}.bp-t2{flex-grow:54}.bp-t3{flex-grow:12}.bp-t4{flex-grow:16}.bp-t5{flex-grow:10}
+.bp-t1 i{background:#22d3ee}.bp-t2 i{background:#4f8cff}.bp-t3 i{background:#a78bfa}.bp-t4 i{background:#f5a524}.bp-t5 i{background:#34d399}
+.bp-info{display:grid;grid-template-columns:1.45fr 1fr .7fr;gap:9px;margin-bottom:13px}
+.bp-ibox{background:#fff;border:1px solid #e3ebf6;border-radius:9px;padding:9px 11px;min-width:0}
+.bp-ibox label{display:block;color:#8491a5;font-size:10.5px;margin-bottom:3px}
+.bp-ibox b{display:block;font-size:12.5px;color:#22314a;font-weight:650;line-height:1.45;word-break:break-all}
+.bp-ibox b code{font:11.5px/1.35 ui-monospace,Consolas,monospace;color:#2b5ec9}
+.bp-log{background:#0f172a;border-radius:9px;overflow:hidden;border:1px solid #1e2b45}
+.bp-logtop{display:flex;justify-content:space-between;padding:7px 11px;background:#131e35;color:#92a5c6;font-size:11px;border-bottom:1px solid #1e2b45}
+.bp-log pre{margin:0;padding:11px 12px;height:230px;max-height:230px;overflow:auto;border-radius:0;background:#0f172a;color:#c9d8ef;font:11.8px/1.65 ui-monospace,Consolas,monospace}
+.bp-files{margin-top:14px;padding-top:14px;border-top:1px solid #e5e7eb}
+@media(max-width:720px){.bp-steps{grid-template-columns:repeat(2,minmax(0,1fr))}.bp-info{grid-template-columns:1fr}.bp-head{align-items:flex-start}.bp-title{font-size:18px}.bp-pctbox strong{font-size:26px}}
+@media(prefers-reduced-motion:reduce){.bp-pulse.active,.bp-step.active .bp-line i:after{animation:none}.bp-line i,.bp-totalbar i{transition:none}}
 </style></head><body>
 <header><div class="hd"><h1>玩客云固件构建站 <span class="verwrap"><button type="button" class="ver" id="verbtn" aria-haspopup="dialog" aria-label="查看版本改动"><span>__VER__</span></button><span class="verpop" id="verpop">__VER_POP__</span></span></h1>
 __NAV____TOOLS_LINK__</div>
@@ -1516,23 +1572,77 @@ document.getElementById('f').addEventListener('submit', async ev=>{
   document.getElementById('st').textContent='已排队，位置 '+j.queue_pos;
   poll();
 });
+function bpFallback(){
+  return {state:'active',pct:0,stage_index:0,stage_name:'编译中',detail:'正在准备构建',packages_done:0,substage:'',
+    stages:['准备构建','安装软件包','收尾 rootfs','生成磁盘镜像','打包并校验'].map((name,i)=>({name,state:i===0?'active':'pending',fill:0}))};
+}
+function bpPanel(j, state, withLog){
+  const p = j.progress || bpFallback();
+  const st = state || p.state || 'active';
+  const stages = p.stages || [];
+  const total = stages.length || 5;
+  const idx = p.stage_index || 0;
+  const pct = st==='done' ? 100 : Math.max(0, Math.min(99, Math.round(p.pct || 0)));
+  const title = st==='done' ? '构建完成' : st==='failed' ? `构建失败 · ${p.stage_name || ''}` : st==='queued' ? '排队中' : `正在${p.stage_name || '构建'}`;
+  let sub = '';
+  if(st==='done') sub='5 个阶段全部完成 · 共 ' + (j.seconds == null ? '—' : j.seconds) + ' 秒';
+  else if(st==='failed') sub=`第 ${idx+1} / ${total} 阶段失败` + (j.rc!=null?` · rc=${j.rc}`:'');
+  else if(st==='queued') sub='等待前一个构建完成';
+  else sub=`第 ${idx+1} / ${total} 阶段 · ${p.detail || '正在构建'} · 首次装包约 2–4 分钟`;
+  let mid = `第 ${idx+1} / ${total} 阶段`;
+  if(st==='done') mid='全部 5 个阶段完成';
+  else if(st==='failed') mid=`停在「${p.stage_name || '构建'}」阶段`;
+  else if(idx===1 && p.packages_done) mid=`已处理 ${p.packages_done} 个包`;
+  else if(idx===4 && p.substage) mid=p.substage;
+  let cur = p.detail || (st==='done' ? '镜像与烧录包已生成' : st==='queued' ? '等待前一个构建完成' : '正在准备构建');
+  if(st==='failed') cur = j.error || p.detail || j.detail || '构建失败';
+  const used = st==='done' ? (j.seconds == null ? '—' : j.seconds) : (j.elapsed == null ? '—' : j.elapsed);
+  const steps = stages.map((s,i)=>{
+    let tx = s.state==='done' ? '✓ 已完成' : s.state==='failed' ? '失败' : s.state==='active' ? ((i===1 && p.packages_done) ? `进行中 · ${p.packages_done} 个包` : '进行中') : '等待';
+    const fill = Math.max(0,Math.min(100,Math.round((s.fill||0)*100)));
+    return `<div class="bp-step bp-s${i} ${esc(s.state||'pending')}"><div class="bp-num">0${i+1}</div><div class="bp-name">${esc(s.name)}</div><div class="bp-state">${esc(tx)}</div><div class="bp-line"><i style="width:${fill}%"></i></div></div>`;
+  }).join('');
+  const bar = stages.map((s,i)=>{
+    const fill=Math.max(0,Math.min(100,Math.round((s.fill||0)*100)));
+    return `<div class="bp-t${i+1}"><i style="width:${fill}%"></i></div>`;
+  }).join('');
+  const log = (withLog && j.tail) ? `<div class="bp-log"><div class="bp-logtop"><span>实时日志</span><span>自动滚动</span></div><pre id="bpLogPre">${esc(j.tail)}</pre></div>` : '';
+  return `<div class="bp-panel is-${esc(st)}">
+    <div class="bp-head">
+      <div><div class="bp-title"><span class="bp-pulse ${esc(st)}"></span>${esc(title)}</div><div class="bp-sub">${esc(sub)}</div></div>
+      <div class="bp-pctbox"><strong>${pct}%</strong><span>${st==='done'?'用时':'已用'} ${esc(String(used))}s</span></div>
+    </div>
+    <div class="bp-steps">${steps}</div>
+    <div class="bp-totalbar">${bar}</div>
+    <div class="bp-info">
+      <div class="bp-ibox"><label>当前处理</label><b>${esc(cur)}</b></div>
+      <div class="bp-ibox"><label>阶段进度</label><b>${esc(mid)}</b></div>
+      <div class="bp-ibox"><label>构建用时</label><b>${esc(String(used))} 秒</b></div>
+    </div>
+    ${log}
+  </div>`;
+}
 async function poll(){
   const r = await fetch('/api/job/'+jid); const j = await r.json();
   const el = document.getElementById('jbody');
-  if(j.status==='queued'){ el.innerHTML='<p class="mut">排队中…</p>'; }
+  if(j.status==='queued'){
+    el.innerHTML=bpPanel(j,'queued',false);
+  }
   else if(j.status==='running'){
-    el.innerHTML=`<p class="mut">编译中，已用 ${j.elapsed}s。首次装包约 2–4 分钟。</p><pre>${esc(j.tail||'')}</pre>`;
+    el.innerHTML=bpPanel(j,'active',true);
+    const pre=document.getElementById('bpLogPre'); if(pre) pre.scrollTop=pre.scrollHeight;
   } else if(j.status==='done'){
-    const links = j.files.map(f=>`<p><a href="/out/${jid}/${f.name}">${f.name}</a> <span class="mut">${(f.size/1048576).toFixed(1)} MB</span>${f.sha256?`<br><span class="mut" style="font-family:ui-monospace,monospace;font-size:11.5px">sha256 ${f.sha256}</span>`:''}</p>`).join('');
-    el.innerHTML=`<p>✅ 完成，用时 ${j.seconds}s</p>${links}<p class="mut">刷机：拆机短接进 USB Burning Tool，选这个 <code>*_burn.img.gz</code> 烧 eMMC；刷之前先备份原机 eMMC。</p>`;
+    const links = (j.files||[]).map(f=>`<p><a href="/out/${jid}/${f.name}">${f.name}</a> <span class="mut">${(f.size/1048576).toFixed(1)} MB</span>${f.sha256?`<br><span class="mut" style="font-family:ui-monospace,monospace;font-size:11.5px">sha256 ${f.sha256}</span>`:''}</p>`).join('');
+    el.innerHTML=bpPanel(j,'done',false)+`<div class="bp-files">${links}<p class="mut" style="margin-bottom:0">刷机：拆机短接进 USB Burning Tool，选这个 <code>*_burn.img.gz</code> 烧 eMMC；刷之前先备份原机 eMMC。</p></div>`;
     document.getElementById('st').textContent='完成'; document.getElementById('go').disabled=false;
     openModal('✅ 构建完成', `<p>用时 ${j.seconds} 秒，镜像已经生成好了。</p>${links}<p class="mut" style="margin-top:12px">刷机：拆机短接进 USB Burning Tool，选 <code>*_burn.img.gz</code> 烧 eMMC。刷之前先备份原机 eMMC。</p>`);
     document.getElementById('jobcard').scrollIntoView({behavior:'smooth',block:'center'});
     return;
   } else {
-    el.innerHTML=`<p>❌ 失败（rc=${j.rc}）</p><pre>${esc(j.tail||'')}</pre>`;
+    el.innerHTML=bpPanel(j,'failed',true);
+    const pre=document.getElementById('bpLogPre'); if(pre) pre.scrollTop=pre.scrollHeight;
     document.getElementById('st').textContent='失败'; document.getElementById('go').disabled=false;
-    openModal('❌ 构建失败', `<p>返回码 rc=${j.rc}。日志留在页面下面的构建卡片里，复制最后几十行给我就能看。</p>`);
+    openModal('❌ 构建失败', `<p>${esc(j.error || ('返回码 rc=' + j.rc))}。日志留在页面下面的构建卡片里，复制最后几十行给我就能看。</p>`);
     return;
   }
   setTimeout(poll, 2500);
@@ -1738,6 +1848,130 @@ _FLASH = {}
 KEEP_PKGS = 3
 DISK_MIN_GB = 4.0
 DISK_SOFT_GB = 8.0
+
+
+BUILD_STAGES = (
+    ("prepare", "准备构建", 8),
+    ("install", "安装软件包", 54),
+    ("finalize", "收尾 rootfs", 12),
+    ("image", "生成磁盘镜像", 16),
+    ("package", "打包并校验", 10),
+)
+BUILD_INSTALL_EXPECTED = 540.0
+
+
+def _job_progress(job):
+    """从任务日志的阶段标记推导页面进度；只读日志，不改 job 状态。"""
+    status = job.get("status") or "queued"
+    stages = [{"id": sid, "name": name, "state": "pending", "fill": 0.0}
+              for sid, name, _w in BUILD_STAGES]
+    if status == "done":
+        for s in stages:
+            s["state"] = "done"
+            s["fill"] = 1.0
+        return {"state": "done", "pct": 100, "stage_index": 4,
+                "stage_name": "完成", "detail": "5 个阶段全部完成",
+                "packages_done": 0, "substage": "", "stages": stages}
+    if status == "queued":
+        return {"state": "queued", "pct": 0, "stage_index": 0,
+                "stage_name": "排队中", "detail": "等待前一个构建完成",
+                "packages_done": 0, "substage": "", "stages": stages}
+
+    install_seen = finalize_seen = image_seen = burn_seen = False
+    ok_seen = False
+    packages_done = 0
+    current = ""
+    substage = ""
+    image_marks = 0
+    stage_idx = 0
+    log_path = job.get("log")
+    if log_path and os.path.isfile(log_path):
+        try:
+            with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+                for raw in fh:
+                    st = raw.rstrip("\r\n").strip()
+                    if st == "Installing packages...":
+                        if not install_seen:
+                            install_seen = True
+                            stage_idx = max(stage_idx, 1)
+                    elif install_seen and not finalize_seen and st == "Finalizing root filesystem...":
+                        finalize_seen = True
+                        stage_idx = max(stage_idx, 2)
+                    elif finalize_seen and not image_seen and st == "Building images...":
+                        image_seen = True
+                        stage_idx = max(stage_idx, 3)
+                    elif image_seen and not burn_seen and st.startswith("$ ") and "build_burn.py" in st:
+                        burn_seen = True
+                        stage_idx = max(stage_idx, 4)
+                    if st.startswith("OK "):
+                        ok_seen = True
+                    if install_seen and not finalize_seen:
+                        if st.startswith("Installing ") and " to root" in st:
+                            packages_done += 1
+                            m = re.match(r"^Installing (\S+)", st)
+                            current = "正在安装 " + (m.group(1) if m else st)
+                        elif st.startswith("Package ") and " installed in root is up to date" in st:
+                            packages_done += 1
+                            m = re.match(r"^Package (\S+)", st)
+                            current = "已是最新 " + (m.group(1) if m else st)
+                        elif st.startswith("Configuring ") and st.endswith("."):
+                            current = "正在配置 " + st[len("Configuring "):-1]
+                    if image_seen and not burn_seen:
+                        if st.startswith("Created filesystem with"):
+                            image_marks = max(image_marks, 1)
+                        elif st.startswith("+ dd ") and "root.ext4" in st:
+                            image_marks = max(image_marks, 2)
+                        elif st.startswith("Calculating checksums"):
+                            image_marks = max(image_marks, 3)
+                    m = re.match(r"^\[(\d)/5\]\s*(.+)$", st)
+                    if m and burn_seen:
+                        substage = "[%s/5] %s" % (m.group(1), m.group(2).strip())
+        except OSError:
+            pass
+    if not burn_seen and job.get("stage") == "打包烧录包":
+        burn_seen = True
+        stage_idx = max(stage_idx, 4)
+
+    failed = status == "failed"
+    if stage_idx == 0:
+        active_fill = 0.35
+        detail = "生成定制文件层并读取包索引"
+    elif stage_idx == 1:
+        active_fill = min(0.97, packages_done / BUILD_INSTALL_EXPECTED) if packages_done else 0.05
+        detail = current or "正在安装软件包"
+    elif stage_idx == 2:
+        active_fill = 0.5
+        detail = "清理软链并启用系统服务"
+    elif stage_idx == 3:
+        active_fill = (0.25, 0.5, 0.75, 0.95)[max(0, min(3, image_marks))]
+        detail = "生成并写入磁盘镜像" + (" · 校验中" if image_marks >= 3 else "")
+    else:
+        m = re.search(r"^\[(\d)/5\]", substage)
+        sub_no = int(m.group(1)) if m else 0
+        active_fill = (0.05, 0.12, 0.32, 0.52, 0.72, 0.90)[max(0, min(5, sub_no))]
+        if ok_seen:
+            active_fill = 0.98
+        detail = substage or "拆盘、套模板、打包并校验"
+    if failed and active_fill < 0.05:
+        active_fill = 0.0
+
+    cum = [0]
+    for _sid, _name, w in BUILD_STAGES:
+        cum.append(cum[-1] + w)
+    pct = cum[stage_idx] + (cum[stage_idx + 1] - cum[stage_idx]) * active_fill
+    pct = max(0, min(99 if not failed else 100, int(round(pct))))
+
+    for i, s in enumerate(stages):
+        if i < stage_idx:
+            s["state"] = "done"
+            s["fill"] = 1.0
+        elif i == stage_idx:
+            s["state"] = "failed" if failed else "active"
+            s["fill"] = round(active_fill, 3)
+    return {"state": "failed" if failed else "active", "pct": pct,
+            "stage_index": stage_idx, "stage_name": BUILD_STAGES[stage_idx][1],
+            "detail": detail, "packages_done": packages_done,
+            "substage": substage, "stages": stages}
 
 
 def public_job(job):
@@ -2170,6 +2404,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not job:
                     return self._json(404, {"error": "no such job"})
                 out = public_job(job)
+                out["progress"] = _job_progress(job)
                 if job.get("status") == "running":
                     out["elapsed"] = round(time.time() - job["t0"], 1)
                 if job.get("log") and os.path.isfile(job["log"]):

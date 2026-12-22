@@ -1,0 +1,17 @@
+#!/bin/sh
+# 首启默认把状态灯 blue:status 设为 trigger=none（不闪烁、熄灭），对应 LuCI：
+#   LED 名称 blue:status / 触发器 none / 默认状态 0
+# 仅当 system 配置里还没有 blue:status 这一条 LED 时才新增；用户已有配置不覆盖。
+# 只写 UCI + commit，不调用运行期 init 脚本。
+[ -f /etc/config/system ] || touch /etc/config/system
+
+if ! uci -q show system 2>/dev/null | grep -q "\.sysfs='blue:status'"; then
+	sec=$(uci -q add system led)
+	if [ -n "$sec" ]; then
+		uci -q set "system.$sec.sysfs='blue:status'"
+		uci -q set "system.$sec.trigger='none'"
+		uci -q set "system.$sec.default='0'"
+		uci -q commit system
+	fi
+fi
+exit 0

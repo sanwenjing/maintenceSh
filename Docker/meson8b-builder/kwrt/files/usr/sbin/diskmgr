@@ -141,19 +141,43 @@ share_sections() {
 	uci show ksmbd 2>/dev/null | awk -F'[.=]' '$1=="ksmbd" && $3=="share" {print $2}' | sort -u
 }
 
+SHARE_CHANGED=0
+set_share_opt() {  # 只在目标值真的不同时写 UCI
+	local sec="$1" opt="$2" val="$3"
+	[ "$(uci -q get "ksmbd.$sec.$opt" 2>/dev/null)" = "$val" ] && return 0
+	uci -q set "ksmbd.$sec.$opt=$val"
+	SHARE_CHANGED=1
+}
+
+is_desired_share() {  # 已经是 diskmgr 管的 diskN 段，不要再删掉重建（否则每次 rescan 都算变更）
+	local s="$1" name="$2" path="$3" auto="$4"
+	[ -z "$auto" ] || return 1
+	case "$path" in
+		/mnt/disk*) ;;
+		*) return 1 ;;
+	esac
+	[ "$name" = "${path##*/}" ] && [ "$s" = "$name" ] || return 1
+	is_mounted "$path"
+}
+
 sync_shares() {
 	local s name path auto n mp ro
+	SHARE_CHANGED=0
 	for s in $(share_sections); do
 		name=$(uci -q get "ksmbd.$s.name" 2>/dev/null)
 		path=$(uci -q get "ksmbd.$s.path" 2>/dev/null)
 		auto=$(uci -q get "ksmbd.$s.auto_path" 2>/dev/null)
+		is_desired_share "$s" "$name" "$path" "$auto" && continue
 		case "$name" in
-			disk[0-9]*) uci -q delete "ksmbd.$s"; continue ;;
+			disk[0-9]*) uci -q delete "ksmbd.$s"; SHARE_CHANGED=1; continue ;;
 		esac
 		case "$path" in
-			/mnt/disk*|/mnt/mmcblk*|/mnt/sd*) uci -q delete "ksmbd.$s"; continue ;;
+			/mnt/disk*|/mnt/mmcblk*|/mnt/sd*) uci -q delete "ksmbd.$s"; SHARE_CHANGED=1; continue ;;
 		esac
-		[ -n "$auto" ] && uci -q delete "ksmbd.$s"
+		if [ -n "$auto" ]; then
+			uci -q delete "ksmbd.$s"
+			SHARE_CHANGED=1
+		fi
 	done
 	ro='no'
 	[ "$GUEST_RO" = "1" ] && ro='yes'
@@ -161,15 +185,19 @@ sync_shares() {
 		[ -d "$mp" ] || continue
 		is_mounted "$mp" || continue
 		n=${mp##*/}
-		uci -q set "ksmbd.$n=share"
-		uci -q set "ksmbd.$n.name=$n"
-		uci -q set "ksmbd.$n.path=$mp"
-		uci -q set "ksmbd.$n.browseable=yes"
-		uci -q set "ksmbd.$n.guest_ok=yes"
-		uci -q set "ksmbd.$n.read_only=$ro"
-		uci -q set "ksmbd.$n.create_mask=0666"
-		uci -q set "ksmbd.$n.dir_mask=0777"
+		uci show ksmbd 2>/dev/null | grep -qx "ksmbd.$n=share" || {
+			uci -q set "ksmbd.$n=share"
+			SHARE_CHANGED=1
+		}
+		set_share_opt "$n" name "$n"
+		set_share_opt "$n" path "$mp"
+		set_share_opt "$n" browseable yes
+		set_share_opt "$n" guest_ok yes
+		set_share_opt "$n" read_only "$ro"
+		set_share_opt "$n" create_mask 0666
+		set_share_opt "$n" dir_mask 0777
 	done
+	[ "$SHARE_CHANGED" = 1 ] || return 0
 	uci -q commit ksmbd
 	if [ -x /etc/init.d/ksmbd ]; then
 		/etc/init.d/ksmbd reload >/dev/null 2>&1 || /etc/init.d/ksmbd restart >/dev/null 2>&1

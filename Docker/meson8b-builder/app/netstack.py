@@ -127,17 +127,20 @@ apfix() {
 	[ -f /var/run/autoap.apfix ] && return 0
 	ls -d /sys/class/ieee80211/phy* >/dev/null 2>&1 || return 0
 	_need=0
-	ls -d /sys/class/net/wlan* >/dev/null 2>&1 || _need=1
+	# 接口名不再写死 wlan*：新版 mac80211 是 phyN-apM，用 iw dev 枚举实际无线接口
+	_ap_ifaces=$(iw dev 2>/dev/null | awk '$1=="Interface" {print $2}')
+	[ -n "$_ap_ifaces" ] || _need=1
 	if [ "$_need" = 0 ]; then
 		_bad=0
 		_ap=0
-		for i in $(ls /sys/class/net/ | grep '^wlan'); do
+		for i in $_ap_ifaces; do
 			t=$(iw dev "$i" info 2>/dev/null | awk '/^[ \t]*type /{print $2}')
 			[ "$t" = "AP" ] || continue
 			_ap=1
 			iw dev "$i" info 2>/dev/null | grep -q '^[ \t]*ssid ' || _bad=1
 		done
-		[ "$_ap" = 1 ] && [ "$_bad" = 1 ] && _need=1
+		[ "$_ap" = 1 ] || _need=1
+		[ "$_bad" = 1 ] && _need=1
 	fi
 	[ "$_need" = 1 ] || return 0
 	touch /var/run/autoap.apfix 2>/dev/null

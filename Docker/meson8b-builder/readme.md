@@ -1,13 +1,13 @@
 # meson8b-builder（玩客云固件构建站，一个容器搞定）
 
-> 更新（2026-12-22）：当前镜像 `repo.local.com/meson8b-builder:0.13.23`，底座 `kwrt`。正文里部分内容是 0.4 时期的（本地 360 个 ipk 等已被内网镜像站取代），**最新经验见文末「0.13.x 经验补记」**；0.13.18 起新增功能套餐、专家模式和版本改动记录，0.13.19 起页面压成单张功能卡（傻瓜/专家模式切换）并把次要区域折叠，0.13.20 修复 LuCI 路由页三张表空白，0.13.21 主机名按网卡 MAC 自动唯一，0.13.22 移除首启 system reload 修复刷机后起不来，0.13.23 SMB 支持 Tailscale 且默认匿名可读写，见文末。
+> 更新（2026-12-22）：当前镜像 `repo.local.com/meson8b-builder:0.13.24`，底座 `kwrt`。正文里部分内容是 0.4 时期的（本地 360 个 ipk 等已被内网镜像站取代），**最新经验见文末「0.13.x 经验补记」**；0.13.18 起新增功能套餐、专家模式和版本改动记录，0.13.19 起页面压成单张功能卡（傻瓜/专家模式切换）并把次要区域折叠，0.13.20 修复 LuCI 路由页三张表空白，0.13.21 主机名按网卡 MAC 自动唯一，0.13.22 移除首启 system reload 修复刷机后起不来，0.13.23 SMB 支持 Tailscale 且默认匿名可读写，0.13.24 修复无线 phy 漂移与看门狗重复动作并默认开启 Tailscale/LED，见文末。
 
 给「只想给玩客云刷个够用固件」这件事做的本地站点：浏览器勾选需要的功能，服务端用 OpenWrt
 ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.img.gz`，点一下下载，USB Burning Tool 直接导入烧进 eMMC。
 对标 openwrt.ai 的功能，但只服务一台设备（Thunder OneCloud / amlogic-meson8b），砍掉在线商店和
 上万种组合，保留真正的选择权（共享 / 打印 / 组网 / 无线网卡）。
 
-镜像 `repo.local.com/meson8b-builder:0.13.23`，容器 `meson8b-builder`，
+镜像 `repo.local.com/meson8b-builder:0.13.24`，容器 `meson8b-builder`，
 目录 `/root/git/maintenceSh/Docker/meson8b-builder/`，监听宿主 `8099`。
 
 0.4 相对 0.3 的三处实质改动（都是照着 openwrt.ai 的 kwrt 12.08 玩客云包对齐的）：
@@ -43,7 +43,7 @@ ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.i
 
 | 项 | 值 |
 |---|---|
-| 镜像 | `repo.local.com/meson8b-builder:0.13.23` |
+| 镜像 | `repo.local.com/meson8b-builder:0.13.24` |
 | 容器 | `meson8b-builder` |
 | 宿主端口 | `8099` → 容器 `8000` |
 | 网络 | bridge（`docker run`/compose 默认），无 privileged、无 docker.sock |
@@ -88,11 +88,11 @@ ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.i
 
 ```bash
 cd /root/git/maintenceSh/Docker/meson8b-builder
-docker build --network host -t repo.local.com/meson8b-builder:0.13.23 .
+docker build --network host -t repo.local.com/meson8b-builder:0.13.24 .
 ./run.sh                       # 本机 docker 是 29.x + compose v1，走 docker run（见第 8 节）
 # 等价于：docker run -d --name meson8b-builder --restart unless-stopped \
 #   -p 8099:8000 -v /srv/meson8b-builder:/data --memory 6g --cpus 8 \
-#   repo.local.com/meson8b-builder:0.13.23
+#   repo.local.com/meson8b-builder:0.13.24
 ```
 
 - 看日志：`docker logs -f meson8b-builder`（Docker json-file 限制 `max-size=1m`、`max-file=1`，访问日志已关闭，健康检查不刷日志）
@@ -250,7 +250,7 @@ docker build --network host -t repo.local.com/meson8b-builder:0.13.23 .
 - tether：`uci show network.tether`、`ip link`（usb0）、`logread | grep tether`
 - U 盘挂载：先看内核有没有认到盘（`cat /proc/partitions`、`ls /sys/bus/usb/devices`、`dmesg`），再看 `cat /proc/mounts | grep /mnt/disk` 和 `uci show ksmbd`。实测 sda1(ext4) → /mnt/disk1 + ksmbd 自动多一条 disk1 共享；没认到盘多半是没插好 / 供电 / hub，不是 diskmgr 的问题。
 - SD 卡挂载：`cat /proc/mounts | grep /mnt/disk`；`/proc/partitions` 应有 mmcblk0 + mmcblk0p1；不该再有 `/mnt/mmcblk1p1` 或 ksmbd 里的 mmcblk1p1 共享（那是 eMMC boot 分区）+ 插卡无 p1 时 diskmgr 会自动 `partx -u`（`logread -t diskmgr`）
-- 共享（0.13.11 起）：`uci show ksmbd` 应有 `ksmbd.diskN=share`（path=/mnt/diskN、guest_ok=yes、read_only=yes），`/var/etc/ksmbd/ksmbd.conf` 有 `[diskN]`；`logread -t diskmgr | tail` 最后一行「共享同步完成：'diskN'」不是空的；只有一个 globals 段
+- 共享（0.13.23 起）：`uci show ksmbd` 应有 `ksmbd.diskN=share`（path=/mnt/diskN、guest_ok=yes、read_only=no），`/var/etc/ksmbd/ksmbd.conf` 有 `[diskN]`；0.13.24 起 `diskmgr rescan` 只在配置真的变化时才 commit/reload，`logread -t diskmgr | tail` 不再每次刷「共享同步完成」；只有一个 globals 段
 - SD 卡认不出先看 dmesg：`Card stuck being busy` / `error -110 whilst initialising SD card` / `error -22 no support for card's volts` = 卡/卡座硬件层，`/sys/block` 里没 mmcblk0，脚本无解。别在设备上 unbind SD 控制器（`meson-mx-sdio` 的 bind 会卡 D 状态，只能断电重启）
 
 ### 版本足迹
@@ -290,3 +290,12 @@ docker build --network host -t repo.local.com/meson8b-builder:0.13.23 .
 ### 0.13.23 经验补记（2026-12-22）
 
 - 0.13.23：**SMB（ksmbd）共享支持 Tailscale 且默认匿名可读写**——① `94-ksmbd` 首启在 `network` 新增 netifd 接口 `tailscale`（`device='tailscale0'`、`proto='none'`、`auto='1'`，不配 IP/网关/DNS/路由、不接管 Tailscale 自身配置），`ksmbd.@globals[0].interface` 追加 `tailscale`（保留已有接口、空则 `lan tailscale`，只改 `@globals[0]`；同名 `network.tailscale` 配置不同不覆盖、记警告并跳过追加），并把已有 `disk*`/`/mnt/disk*` 共享迁移为匿名可读写（只写 UCI + commit，**不调用任何运行期 init / reload / diskmgr rescan**）。② `diskmgr` 默认 `GUEST_RO=${GUEST_RO:-0}`，同步出的共享写 `guest_ok=yes`、`read_only=no`、`browseable=yes`、`create_mask=0666`、`dir_mask=0777`；`mounted_ro` 检查 `/proc/mounts`，实际 `ro` 挂载只记一条日志警告不强行 remount。③ `tailscale-subnet-auto` 新增 `ksmbd_ensure` 与 `fw_ensure`/`sync_routes` 每 15 秒同轮执行：ksmbd 未安装/未启用跳过；等 `/sys/class/net/tailscale0`；确保 `network.tailscale` 与 `ksmbd interface` 含 `tailscale`，缺接口时 `network reload` 后台只做一次（marker）；等 `ubus call network.interface.tailscale status` 的 `up=true`；按 `/var/etc/ksmbd/ksmbd.conf` 是否含 `tailscale0` 与 `tailscale0` 的 `ifindex:IPv4`（`/tmp/tailscale-subnet-auto.ksmbd-ok` / `-tried`）决定是否 `/etc/init.d/ksmbd reload` 一次——重载失败同 ident 不再试（不每 15s 重启），成功/静默后清 tried，tailscale0 消失记 `absent` 以便重建后恢复一次。验收重点：`uci show network`、`uci show ksmbd`、`/var/etc/ksmbd/ksmbd.conf` 含 `interfaces = br-lan tailscale0` + `bind interfaces only = yes`、LAN 与 Tailscale IP 的 445 都能连通、两侧 `disk1`/`disk2` 可建改重命名删、重启 Tailscale ≤15s 自动重绑且日志无每 15s reload。相关排障与细节见 burn-img `references/storage-share.md`、`SKILL.md`、`references/ops.md`。
+
+### 0.13.24 经验补记（2026-12-22）
+
+- **USB 无线网卡重枚举导致 phy 编号变化（23.1 实机排查）**：`0bda:c811` / `rtw88_8821cu` 开机后两次 USB `status -104` 掉线并重新枚举，phy 从 `phy0` 变成 `phy2`；`/etc/config/wireless` 的 radio `path` 没变，所以旧 `wifi-reconcile` 只按 path 匹配得到 `CHANGED=0`，不重载；旧 hostapd 仍绑 `phy0`，持续报 `Failed to open phy phy0` / `Failed to set beacon parameters`，netifd 也还记着 `phy0-ap0`。运行期临时恢复顺序：`wifi reconf`（等价于 `ubus call network reload; ubus call network.wireless reconf`，`wifi reload` 只做前半段，不会重新配置 radio）然后再 `/etc/init.d/wpad restart` 清掉 hostapd 旧 phy 状态；`wifi status` 在坏状态下可能阻塞，别在脚本里无条件调。
+- **0.13.24 `wifi-reconcile` 修复**：① 新增 `phy_of_path`、`radio_ap_up`、`all_ap_up`、`runtime_phy_drift`：按 `path` 找当前 phy，用 `iw dev <if> info` 校验当前 phy 上有 `type AP` 且配置的 SSID 确实出现（不再只 `grep 'type AP'` 认任意空口）；发现 netifd/hostapd 仍指向旧 phy（ifname 前缀不是当前 phy，或 `/var/run/hostapd-phy*.conf` 对应 phy 已不存在）才判定漂移。② 漂移时先 `/etc/init.d/wpad restart`、清掉不存在的旧 phy 的 `/var/run/hostapd-phy*` 文件，再 `wifi reconf`，最多 2 轮、每轮等 15 秒，用 `/tmp/wifi-reconcile.phy-tried` 记录 `radio:old:phy` 防循环，恢复成功后清掉 marker。③ 配置真的变更（`CHANGED=1`）时也改用 `wifi reconf`。④ `99-wifi-reconcile` USB 钩子在系统没有任何 `/sys/class/ieee80211/phy*` 且 `wireless` 里也没有 `wifi-device` 时直接退出，避免纯有线设备被 USB 上网卡插拔带着跑对账。
+- **看门狗/热插拔脚本必须幂等**：`tether-up` 原来每 20 秒无条件 `ifup tether` 并打 `上游: ...`，23.1 日志里每 20 秒出现 `Interface 'tether' is setting up now`，ubus 的 uptime 只有几秒，同时 hostapd 约每 20 秒 `Reload all interfaces`（无线界面跟着抖）。0.13.24 起 `tether-up` 用 `ubus call network.interface.tether status` + `jsonfilter` 区分 `up / pending / down`：已 `up` 静默；`pending`（正在 DHCP）不再 `ifup`，只首次记一条；只有 `down` 才补拉且首次记录，状态写 `/var/run/tether-up.state`，日志只在状态变化时出现。`diskmgr` 的 `sync_shares` 同理：先判断 `is_desired_share` 保留已匹配的 `ksmbd.diskN`（原逻辑每轮先删 `disk*` 再重建，所以永远算变更），`set_share_opt` 逐项比较，只有 `SHARE_CHANGED=1` 才 `uci commit ksmbd` + `/etc/init.d/ksmbd reload` + 日志；block hotplug 触发的 `rescan` 不再每次重载 SMB。
+- **首启默认配置（只补缺失、不覆盖用户）**：新增 `92-led-defaults`（`system` 缺 `blue:status` 时加 `config led`：`trigger=none`、`default=0`）和 `93-tailscale-defaults`（`tailscale.settings` 缺键时写 `service_enabled=1`、`fw_mode=nftables`、`accept_routes=1`、`exit_node_allow_lan_access=1`、`nosnat=1`，其余 `advertise_exit_node/runwebclient/shields_up/ssh/disable_fw_config/enable_relay=0`、`dns_mode=disabled`；`service_enabled=1` 时只对 `/etc/init.d/tailscale`、`tailscale-settings` 做 `enable` 建软链）。两脚本都遵守 uci-defaults 铁律：只写 UCI + commit，不调 start/reload/restart。已有设备在 LuCI 改过的设置不会被升级首启覆盖。
+- **legacy 遗留**：`app/netstack.py` 里旧的 `AUTOAP_ENSURE` 健康检查写死 `/sys/class/net/wlan*`，在当前 `phyN-apM` 命名下永远判定"AP 未就绪"并触发破坏性重建；已改为 `iw dev` 枚举无线接口再按 `type AP` / `ssid` 校验（仅 legacy 分支使用，kwrt 不走这里）。
+- **经验**：以后给网络/存储加"看门狗"或 hotplug 重试逻辑，必须先写幂等判定和状态文件：配置/运行态已匹配就完全静默；重载动作只有确认目标状态缺失才做一次，并用 marker 防失败循环；不要用"每轮重建配置"代替"比较后修正"。

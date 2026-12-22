@@ -1,0 +1,52 @@
+#!/bin/sh
+# 首启（新刷机与保留配置升级后跑一次）：Tailscale 常规设置默认值。
+# 只补齐缺失项，用户已经设置过的值一律不覆盖；只写 UCI + commit + enable 软链，
+# 铁律：绝不调用 /etc/init.d/* start|reload|restart 等运行期操作（由正常开机流程应用）。
+# 映射（对应 LuCI 常规设置）：
+#   service_enabled=1 启用 Tailscale 服务
+#   fw_mode=nftables  防火墙模式
+#   accept_routes=1   接受路由
+#   exit_node_allow_lan_access=1 允许访问局域网
+#   nosnat=1          禁用 SNAT
+#   其余截图未勾选项保持 0 / dns_mode=disabled
+[ -f /etc/config/tailscale ] || touch /etc/config/tailscale
+
+TS_CHANGED=0
+if ! uci -q show tailscale 2>/dev/null | grep -q '^tailscale\.settings=settings$'; then
+	uci -q set tailscale.settings=settings
+	TS_CHANGED=1
+fi
+
+# 只有选项完全不存时才写默认值；已有值（包括 0）保留
+ts_default() {
+	local key="$1" val="$2"
+	if uci -q get "tailscale.settings.$key" >/dev/null 2>&1; then
+		return 0
+	fi
+	uci -q set "tailscale.settings.$key=$val"
+	TS_CHANGED=1
+}
+
+ts_default service_enabled 1
+ts_default fw_mode nftables
+ts_default accept_routes 1
+ts_default advertise_exit_node 0
+ts_default exit_node_allow_lan_access 1
+ts_default runwebclient 0
+ts_default nosnat 1
+ts_default shields_up 0
+ts_default ssh 0
+ts_default dns_mode disabled
+ts_default disable_fw_config 0
+ts_default enable_relay 0
+
+if [ "$TS_CHANGED" = 1 ]; then
+	uci -q commit tailscale
+fi
+
+# service_enabled=1 时确保开机自启软链存在；enable 只建软链，不启动服务
+if [ "$(uci -q get tailscale.settings.service_enabled 2>/dev/null)" = "1" ]; then
+	[ -x /etc/init.d/tailscale ] && /etc/init.d/tailscale enable >/dev/null 2>&1
+	[ -x /etc/init.d/tailscale-settings ] && /etc/init.d/tailscale-settings enable >/dev/null 2>&1
+fi
+exit 0

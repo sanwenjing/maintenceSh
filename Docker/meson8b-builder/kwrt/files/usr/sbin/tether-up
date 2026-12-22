@@ -8,12 +8,36 @@ case "$DEV" in
 	*) exit 0 ;;
 esac
 [ -e "/sys/class/net/$DEV/device" ] || exit 0
+STATE_FILE=/var/run/tether-up.state
 DRV=$(basename "$(readlink -f "/sys/class/net/$DEV/device/driver" 2>/dev/null)" 2>/dev/null)
 case "$DRV" in
 	rndis_host|cdc_ether|cdc_ncm|cdc_subset|r8152|ax88179_178a|asix|sr9700|rndis_wlan) ;;
 	*) exit 0 ;;
 esac
 
+tether_state() {  # 输出 up / pending / down
+	local st up="" pending="" dev=""
+	st=$(ubus call network.interface.tether status 2>/dev/null) || { echo down; return 0; }
+	if command -v jsonfilter >/dev/null 2>&1; then
+		up=$(printf '%s' "$st" | jsonfilter -e '@.up' 2>/dev/null)
+		pending=$(printf '%s' "$st" | jsonfilter -e '@.pending' 2>/dev/null)
+		dev=$(printf '%s' "$st" | jsonfilter -e '@.l3_device' 2>/dev/null)
+		[ -n "$dev" ] || dev=$(printf '%s' "$st" | jsonfilter -e '@.device' 2>/dev/null)
+	else
+		case "$st" in *'"up": true'*) up=true ;; esac
+		case "$st" in *'"pending": true'*) pending=true ;; esac
+		dev="$1"
+	fi
+	if [ "$up" = "true" ] && [ "$dev" = "$1" ]; then
+		echo up
+	elif [ "$pending" = "true" ]; then
+		echo pending
+	else
+		echo down
+	fi
+}
+
+CHANGED=0
 if [ "$(uci -q get network.tether.device)" != "$DEV" ] || [ -z "$(uci -q get network.tether)" ]; then
 	uci -q set network.tether=interface
 	uci -q set network.tether.proto='dhcp'
@@ -38,8 +62,40 @@ if [ "$(uci -q get network.tether.device)" != "$DEV" ] || [ -z "$(uci -q get net
 
 	/etc/init.d/network reload >/dev/null 2>&1
 	sleep 1
+	CHANGED=1
 fi
 
+CUR="$DEV|$DRV"
+LAST=$(cat "$STATE_FILE" 2>/dev/null)
+if [ "$CHANGED" = 1 ]; then
+	ifup tether >/dev/null 2>&1
+	logger -t tether "上游: $DEV ($DRV)"
+	echo "$CUR" > "$STATE_FILE"
+	exit 0
+fi
+
+STATE=$(tether_state "$DEV")
+case "$STATE" in
+	up)
+		if [ "$LAST" != "$CUR" ]; then
+			logger -t tether "上游已就绪: $DEV ($DRV)"
+			echo "$CUR" > "$STATE_FILE"
+		fi
+		exit 0
+		;;
+	pending)
+		# DHCP 进行中不要反复 ifup，否则会把接口打回重来
+		if [ "$LAST" != "pending|$CUR" ]; then
+			logger -t tether "上游获取地址中: $DEV ($DRV)"
+			echo "pending|$CUR" > "$STATE_FILE"
+		fi
+		exit 0
+		;;
+esac
+
 ifup tether >/dev/null 2>&1
-logger -t tether "上游: $DEV ($DRV)"
+if [ "$LAST" != "down|$CUR" ]; then
+	logger -t tether "上游未就绪，补拉: $DEV ($DRV)"
+	echo "down|$CUR" > "$STATE_FILE"
+fi
 exit 0

@@ -1,5 +1,18 @@
 [
   {
+    "version": "0.13.24",
+    "date": "2026-12-22",
+    "title": "修复无线 phy 漂移与看门狗重复动作，默认开启 Tailscale 和 LED 配置",
+    "changes": [
+      "wifi-reconcile：识别 USB 无线网卡重枚举后 phy0→phyN 但配置 path 未变的运行态漂移，按当前 phy 校验 AP 接口与 SSID，漂移时重启 wpad + wifi reconf 重建一次（marker 防重复，成功后清理），配置变更也改用 wifi reconf；USB hotplug 在无无线网卡且无 wireless radio 配置时跳过",
+      "tether-up：改为幂等，tether 已 up/pending 时不再每 20 秒 ifup 和打日志，只在配置变化、状态变化或失败补拉时记录，避免引发 hostapd/wpad 反复 reload",
+      "diskmgr：sync_shares 先比较目标 UCI 值，保留已匹配的 diskN 段，只有配置真的发生变化才 commit + reload ksmbd，无变化时静默",
+      "首启 93-tailscale-defaults：仅补齐缺失项，默认启用 Tailscale 服务、防火墙模式 nftables、接受路由、允许访问局域网、禁用 SNAT，其余复选框保持关闭；并确保 tailscale 与 tailscale-settings 开机自启软链（只 enable，不启动服务）",
+      "首启 92-led-defaults：system 配置缺少 blue:status 时新增 LED 段（trigger=none、default=0），已有配置不覆盖",
+      "legacy app/netstack.py 的 autoap 健康检查改用 iw dev 枚举实际无线接口（兼容 phyN-apM），不再写死 /sys/class/net/wlan*（当前 kwrt 镜像不使用该 legacy 路径）"
+    ]
+  },
+  {
     "version": "0.13.23",
     "date": "2026-12-22",
     "title": "SMB 共享支持 Tailscale 且默认可读写",

@@ -1,0 +1,25 @@
+{{define "content"}}
+<div class="card auth-card">
+  <div class="auth-head">
+    <div class="auth-logo">H</div>
+    <h1>初始化 Headnode</h1>
+    <p class="muted">首次启动，请为根管理员 <code>admin</code> 设置密码。</p>
+  </div>
+  <form method="post" action="/admin/setup" class="stack">
+    <div class="field">
+      <label>管理员账号</label>
+      <input value="admin" disabled>
+    </div>
+    <div class="field">
+      <label for="password">设置密码</label>
+      <input id="password" name="password" type="password" minlength="8" maxlength="256" required autocomplete="new-password" autofocus placeholder="至少 8 位">
+    </div>
+    <div class="field">
+      <label for="confirm">确认密码</label>
+      <input id="confirm" name="confirm" type="password" minlength="8" maxlength="256" required autocomplete="new-password" placeholder="再输入一次">
+    </div>
+    <button class="btn btn-primary btn-block" type="submit">设置密码并进入控制台</button>
+  </form>
+  <div class="notice-box small">密码使用 PBKDF2-HMAC-SHA256 加盐保存，不落明文。忘记密码时，只能使用容器启动输出里 5 分钟有效的一次性恢复码重置。</div>
+</div>
+{{end}}

@@ -1,0 +1,25 @@
+{{define "content"}}
+<div class="card auth-card">
+  <div class="auth-head">
+    <div class="auth-logo">H</div>
+    <h1>登录 Headnode</h1>
+    <p class="muted">管理私有 Tailscale 网络与设备</p>
+  </div>
+  {{if .Notice}}<div class="alert alert-info">{{.Notice}}</div>{{end}}
+  <form method="post" action="/admin/login" class="stack">
+    <div class="field">
+      <label for="username">用户名</label>
+      <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus placeholder="用户名">
+    </div>
+    <div class="field">
+      <label for="password">密码</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required placeholder="密码">
+    </div>
+    <button class="btn btn-primary btn-block" type="submit">登录</button>
+  </form>
+  <div class="auth-links">
+    <a href="/admin/recover">忘记管理员密码？使用恢复码</a>
+    {{if ne .RegistrationMode "closed"}}<a href="/admin/register">没有账号？{{if eq .RegistrationMode "approval"}}申请注册{{else}}注册{{end}}</a>{{end}}
+  </div>
+</div>
+{{end}}

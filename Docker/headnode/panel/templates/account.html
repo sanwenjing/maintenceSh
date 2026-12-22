@@ -1,0 +1,49 @@
+{{define "content"}}
+<div class="page-head">
+  <div>
+    <h1>账号</h1>
+    <p class="muted">修改密码与会话管理</p>
+  </div>
+</div>
+<div class="card">
+  <div class="card-header"><h2>当前账号</h2></div>
+  <div class="account-box">
+    <span class="avatar" style="width:40px;height:40px;font-size:16px">{{printf "%.1s" .User.Username}}</span>
+    <div>
+      <strong>{{.User.Username}}</strong>
+      <span class="badge badge-{{if .IsAdmin}}blue{{else}}gray{{end}}">{{if .IsAdmin}}根管理员{{else}}普通用户{{end}}</span>
+      <div class="muted small">创建于 {{fmttime .User.CreatedAt}}</div>
+    </div>
+  </div>
+</div>
+<div class="card">
+  <div class="card-header"><h2>修改密码</h2><span class="muted small">修改后其他设备上的会话会全部失效</span></div>
+  <form method="post" action="/admin/account/password" class="stack" style="max-width:440px">
+    <div class="field">
+      <label for="old_password">当前密码</label>
+      <input id="old_password" name="old_password" type="password" autocomplete="current-password" required>
+    </div>
+    <div class="field">
+      <label for="new_password">新密码</label>
+      <input id="new_password" name="new_password" type="password" minlength="8" maxlength="256" autocomplete="new-password" required placeholder="至少 8 位">
+    </div>
+    <div class="field">
+      <label for="confirm">确认新密码</label>
+      <input id="confirm" name="confirm" type="password" minlength="8" maxlength="256" autocomplete="new-password" required placeholder="再输入一次">
+    </div>
+    <div><button class="btn btn-primary" type="submit">更新密码</button></div>
+  </form>
+</div>
+<div class="card">
+  <div class="card-header"><h2>{{if .IsAdmin}}根管理员恢复{{else}}退出登录{{end}}</h2></div>
+  {{if .IsAdmin}}
+  <p class="muted">如果忘记根管理员密码，只能使用恢复码重置。恢复码只在容器启动、或执行 <code>docker exec headnode headnode-admin recovery</code> 时打印到输出中，5 分钟内有效且仅可使用一次。</p>
+  <div class="actions-row">
+    <a class="btn" href="/admin/recover">查看恢复码状态</a>
+    <form method="post" action="/admin/logout"><button class="btn btn-ghost" type="submit">退出登录</button></form>
+  </div>
+  {{else}}
+  <form method="post" action="/admin/logout"><button class="btn btn-ghost" type="submit">退出登录</button></form>
+  {{end}}
+</div>
+{{end}}

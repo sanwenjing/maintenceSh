@@ -1,0 +1,10 @@
+{{define "content"}}
+<div class="card {{if .AuthPage}}auth-card{{end}}">
+  <div class="{{if .AuthPage}}auth-head{{end}}">
+    <div class="{{if .AuthPage}}auth-logo{{end}}">!</div>
+    <h1>无法继续</h1>
+    <p class="muted">请根据上方提示修正后重试。</p>
+  </div>
+  {{if .User}}<a class="btn btn-primary" href="/admin/">返回控制台</a>{{else}}<a class="btn btn-primary" href="/admin/login">去登录</a>{{end}}
+</div>
+{{end}}

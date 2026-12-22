@@ -1,0 +1,37 @@
+# headnode 一键启动（All-in-one：Headscale + 内嵌 DERP + 管理面板）
+#
+#   cp env.example .env    # 按部署现场填写域名与公网地址
+#   docker compose up -d
+#   docker compose logs -f headnode
+#   docker compose down    # 数据在宿主机目录里，不会丢
+
+version: "2"
+
+services:
+  headnode:
+    image: repo.local.com/headnode:0.2
+    container_name: headnode
+    restart: unless-stopped
+    ports:
+      # 仅对外发布 STUN；Headscale 8080 与面板 8081 只在 headnode-net 内由反向代理访问
+      - "3478:3478/udp"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      HEADNODE_SERVER_URL: ${HEADNODE_SERVER_URL:-https://vpn.example.com}
+      HEADNODE_PUBLIC_IPV4: ${HEADNODE_PUBLIC_IPV4:-}
+      HEADNODE_PUBLIC_IPV6: ${HEADNODE_PUBLIC_IPV6:-}
+      HEADNODE_BASE_DOMAIN: ${HEADNODE_BASE_DOMAIN:-headnode.internal}
+      HEADNODE_TRUSTED_PROXIES: ${HEADNODE_TRUSTED_PROXIES:-172.30.88.0/24,127.0.0.1/32,::1/128}
+      HEADNODE_STUN_LISTEN_ADDR: ${HEADNODE_STUN_LISTEN_ADDR:-0.0.0.0:3478}
+    volumes:
+      - ${DATA_DIR:-/srv/headnode}:/var/lib/headscale
+    networks:
+      - headnode-net
+
+networks:
+  headnode-net:
+    name: headnode-net
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${HEADNODE_SUBNET:-172.30.88.0/24}

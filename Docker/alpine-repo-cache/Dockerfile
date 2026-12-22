@@ -1,4 +1,4 @@
-# alpine-repo-cache —— apk 仓库站（本地静态优先 + 白名单路径按需回源缓存）+ 内嵌管理 API
+# alpine-repo-cache —— 通用多包管理器按需缓存站（纯通道回源缓存）+ 内嵌管理 API
 # 底座 repo.local.com/alpine:v3.23，apk 只走内网源
 FROM repo.local.com/alpine:v3.23
 
@@ -14,12 +14,11 @@ RUN sed -i "s|https://dl-cdn.alpinelinux.org|http://repo.local.com:8080|g" /etc/
 COPY nginx.conf /etc/nginx/nginx.conf
 COPY mgr/repo_cache_mgr.py /opt/repo-cache/repo_cache_mgr.py
 
-RUN mkdir -p /data/repo /data/cache /data/config /run/nginx \
+RUN mkdir -p /data/cache /data/config /run/nginx \
     && printf '{"build_id":"%s","commit":"%s","time":"%s","tag":"%s"}\n' \
        "$BUILD_ID" "$BUILD_COMMIT" "$BUILD_TIME" "$BUILD_TAG" > /etc/repo-cache-build.json
 
 ENV TZ=Asia/Shanghai \
-    REPO_ROOT=/data/repo \
     CACHE_DIR=/data/cache \
     CONFIG_DIR=/data/config \
     PUBLIC_PORT=8080 \

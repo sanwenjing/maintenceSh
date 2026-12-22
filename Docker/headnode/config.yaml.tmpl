@@ -1,0 +1,67 @@
+# Rendered at container start into /var/lib/headscale/config.yaml.
+# Values come from environment variables at runtime; no production domain or
+# public address is baked into the image or repository.
+server_url: {{.ServerURL}}
+listen_addr: {{.ListenAddr}}
+metrics_listen_addr: {{.MetricsListenAddr}}
+grpc_listen_addr: {{.GRPCListenAddr}}
+grpc_allow_insecure: false
+trusted_proxies:
+{{- range .TrustedProxies }}
+  - {{ . }}
+{{- end }}
+noise:
+  private_key_path: {{.DataDir}}/noise_private.key
+prefixes:
+  v4: 100.64.0.0/10
+  v6: fd7a:115c:a1e0::/48
+  allocation: sequential
+derp:
+  server:
+    enabled: true
+    region_id: {{.DerpRegionID}}
+    region_code: {{.DerpRegionCode}}
+    region_name: {{.DerpRegionName}}
+    verify_clients: true
+    stun_listen_addr: "{{.STUNListenAddr}}"
+    private_key_path: {{.DataDir}}/derp_server_private.key
+    automatically_add_embedded_derp_region: true
+{{- if .PublicIPv4 }}
+    ipv4: "{{.PublicIPv4}}"
+{{- end }}
+{{- if .PublicIPv6 }}
+    ipv6: "{{.PublicIPv6}}"
+{{- end }}
+  urls: []
+  paths: []
+  auto_update_enabled: false
+  update_frequency: 24h
+database:
+  type: sqlite
+  sqlite:
+    path: {{.DataDir}}/db.sqlite
+    write_ahead_log: true
+    wal_autocheckpoint: 1000
+# Keep policy.path empty: no ACL file means Headscale's per-user
+# borders stay active, which is what isolates each network (one Headscale user).
+# Setting a policy with an empty "acls" section would allow all traffic.
+policy:
+  mode: file
+  path: ""
+dns:
+  magic_dns: true
+  base_domain: {{.BaseDomain}}
+  override_local_dns: true
+  nameservers:
+    global:
+      - 223.5.5.5
+      - 1.1.1.1
+    split: {}
+  search_domains: []
+  extra_records: []
+log:
+  level: info
+  format: text
+unix_socket: {{.DataDir}}/headscale.sock
+unix_socket_permission: "0770"
+disable_check_updates: true

@@ -123,6 +123,24 @@ func TestValidateRejects(t *testing.T) {
 	}
 }
 
+// 主机名和容器 hostname 不一致也照常上报，由后台决定（不本地拦截）
+func TestNewAgentReportsEvenIfHostnameDiffers(t *testing.T) {
+	t.Setenv("FRP_API_URL", "http://127.0.0.1:1/hostadd.php")
+	t.Setenv("FRP_API_KEY", "hk_test")
+	t.Setenv("FRP_HOSTNAME", "definitely-not-the-container-hostname")
+	t.Setenv("FRP_DATA_DIR", t.TempDir())
+	t.Setenv("FRP_TOKEN", "tok")
+	t.Setenv("FRP_SERVER_ADDR", "frp.example.com")
+	t.Setenv("FRP_HEARTBEAT", "60")
+	a, err := newAgent()
+	if err != nil {
+		t.Fatalf("newAgent: %v", err)
+	}
+	if a.api == nil {
+		t.Fatalf("hostname 不一致不应拦截上报：a.api 为 nil")
+	}
+}
+
 func TestQuoteTOML(t *testing.T) {
 	got := quoteTOML(`a"b\c`)
 	if got != `"a\"b\\c"` {

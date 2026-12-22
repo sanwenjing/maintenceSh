@@ -4,14 +4,17 @@
 #   1. 只认外接存储：USB 盘（/dev/sd* 分区）和 SD 卡（/sys/block/mmcblkX/device/type=SD 的分区）；
 #      绝不碰 eMMC（type=MMC，如 mmcblk1p1/mmcblk1p2）和 boot0/boot1
 #   2. 同一块盘按序列号记住编号，首次出现顺序分配 disk1、disk2…（重插不变号）
-#   3. 挂载点固定 /mnt/diskN，并同步成 ksmbd 的共享 diskN（默认匿名只读）
+#   3. 挂载点固定 /mnt/diskN，并同步成 ksmbd 的共享 diskN（默认匿名可读写）
 #   4. SD 卡插入时内核有时不建分区节点（没有 mmcblkXpN），这里补一次 partx -u
 MAP=/etc/diskmap.conf
-GUEST_RO=${GUEST_RO:-1}          # 1=匿名只读（默认），0=匿名可写
+GUEST_RO=${GUEST_RO:-0}          # 1=匿名只读，0=匿名可写（默认）
 
 log() { logger -t diskmgr "$*"; }
 is_mounted() {   # /proc/mounts 里有没有这个挂载点（本机 busybox 没有 mountpoint 命令）
 	awk -v m="$1" '$2==m {f=1} END {exit f ? 0 : 1}' /proc/mounts
+}
+mounted_ro() {   # /proc/mounts 里该挂载点的选项是否含 ro（文件系统脏了会自动只读挂载）
+	awk -v m="$1" '$2==m {n=split($4,a,","); for(i=1;i<=n;i++) if(a[i]=="ro") f=1} END {exit f ? 0 : 1}' /proc/mounts
 }
 [ -f "$MAP" ] || : > "$MAP"
 
@@ -180,6 +183,11 @@ rescan() {
 	prune_gone
 	for d in $(cand_parts); do
 		mount_one "$d" || true
+	done
+	for d in /mnt/disk*; do
+		[ -d "$d" ] || continue
+		is_mounted "$d" || continue
+		mounted_ro "$d" && log "$d 实际是只读挂载（ro），检查文件系统错误/脏位"
 	done
 	sync_shares
 }

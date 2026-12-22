@@ -1,11 +1,19 @@
 #!/bin/sh
 # tailscale-subnet-auto
 # Tailscale 登录后自动通告本机 LAN 子网并接收对端子网路由；
-# 同时自愈 fw4 的 tailscale zone（device tailscale0、masq、lan<->tailscale 放行）。
+# 同时自愈 fw4 的 tailscale zone（device tailscale0、masq、lan<->tailscale 放行），
+# 以及 ksmbd 对 tailscale0 的监听（补 netifd 接口 / ksmbd interface / tailscale0 重建后重绑）。
 # 用法：tailscale-subnet-auto [once|daemon]（默认 once）
 
 TAG=tailscale-subnet-auto
 log() { logger -t "$TAG" "$*"; }
+
+TS_NET=/sys/class/net/tailscale0
+KSMBD_CONF=/var/etc/ksmbd/ksmbd.conf
+KSMBD_STATE=/tmp/tailscale-subnet-auto.ksmbd-ok
+KSMBD_TRIED=/tmp/tailscale-subnet-auto.ksmbd-tried
+KSMBD_WARN=/tmp/tailscale-subnet-auto.ksmbd-warn
+NET_RELOAD_MARK=/tmp/tailscale-subnet-auto.net-reloaded
 
 # 本机 LAN 子网：fw4 里 name='lan' 的 zone 所包含的接口，取各接口的 IPv4 直连网段
 lan_cidrs() {
@@ -91,9 +99,110 @@ sync_routes() {
 	fi
 }
 
+warn_once() {   # $1=状态键 $2=告警文本；同样状态只记一次，避免每 15 秒刷日志
+	[ "$(cat "$KSMBD_WARN" 2>/dev/null)" = "$1" ] && return 0
+	echo "$1" > "$KSMBD_WARN"
+	log "警告：$2"
+}
+
+netifd_ts_up() {   # netifd 的 tailscale 接口已 up，smb_header 的 network_is_up 才会放行
+	local st
+	st=$(ubus call network.interface.tailscale status 2>/dev/null) || return 1
+	[ "$(echo "$st" | jsonfilter -e '@.up' 2>/dev/null)" = "true" ] || return 1
+	return 0
+}
+
+ksmbd_ensure() {
+	local p d iface iface_new cur_if cur_ip ident ok_if tried_if
+	# 1) ksmbd 未安装或未启用：跳过
+	[ -f /etc/config/ksmbd ] || return 0
+	[ -x /etc/init.d/ksmbd ] || return 0
+	[ "$(uci -q get ksmbd.@globals[0].enabled 2>/dev/null)" = "1" ] || return 0
+
+	# 2) 等 tailscale0 出现；不在时记 absent，下次出现才重新允许一次重载
+	if [ ! -e "$TS_NET" ]; then
+		[ "$(cat "$KSMBD_STATE" 2>/dev/null)" = "absent" ] || echo absent > "$KSMBD_STATE"
+		rm -f "$KSMBD_TRIED" "$KSMBD_WARN"
+		return 0
+	fi
+
+	# 3) netifd 接口 tailscale：同名但配置不同不覆盖，告警一次并跳过
+	if uci -q get network.tailscale >/dev/null 2>&1; then
+		p=$(uci -q get network.tailscale.proto 2>/dev/null)
+		d=$(uci -q get network.tailscale.device 2>/dev/null)
+		if [ "$p" != "none" ] || [ "$d" != "tailscale0" ]; then
+			warn_once "iface:${p}:${d}" "network.tailscale 已存在但配置不是 proto=none/device=tailscale0（proto=${p:-空} device=${d:-空}），跳过"
+			return 0
+		fi
+		rm -f "$KSMBD_WARN"
+	else
+		uci -q set network.tailscale=interface
+		uci -q set network.tailscale.device='tailscale0'
+		uci -q set network.tailscale.proto='none'
+		uci -q set network.tailscale.auto='1'
+		uci -q commit network
+		log "已补 network.tailscale（proto=none, device=tailscale0, auto=1）"
+		# network reload 只做一次（防循环，且只在补接口这一次）；首启已由 94-ksmbd 配好，不会走到这里
+		if [ "$(cat "$NET_RELOAD_MARK" 2>/dev/null)" != "1" ]; then
+			echo 1 > "$NET_RELOAD_MARK"
+			log "运行期新增 network.tailscale：执行一次 network reload（只做这一次）"
+			(/etc/init.d/network reload >/dev/null 2>&1 &)
+		fi
+		return 0
+	fi
+
+	# 4) 等 netifd 接口 up 再处理 ksmbd；否则 reload 后 smb_header 仍解析不到 tailscale0
+	if ! netifd_ts_up; then
+		return 0
+	fi
+
+	# 5) ksmbd.@globals[0].interface 包含 tailscale，保留 lan 及其他已有接口名
+	iface=$(uci -q get ksmbd.@globals[0].interface 2>/dev/null)
+	case " ${iface} " in
+		*" tailscale "*)
+			;;
+		*)
+			if [ -n "$iface" ]; then
+				iface_new="$iface tailscale"
+			else
+				iface_new="lan tailscale"
+			fi
+			uci -q set ksmbd.@globals[0].interface="$iface_new"
+			uci -q commit ksmbd
+			log "ksmbd interface 已加入 tailscale（${iface:-空} -> $iface_new）"
+			;;
+	esac
+
+	# 6) ksmbd.conf 是否已包含 tailscale0；用 ifindex:IP 识别 tailscale0 重建（防掉线后配置还在但监听已丢）
+	cur_if=$(cat "$TS_NET/ifindex" 2>/dev/null)
+	[ -n "$cur_if" ] || cur_if="?"
+	cur_ip=$(ip -4 addr show dev tailscale0 2>/dev/null | awk '/inet / {sub(/\/.*/, "", $2); print $2; exit}')
+	ident="${cur_if}:${cur_ip:-noip}"
+	ok_if=$(cat "$KSMBD_STATE" 2>/dev/null)
+	tried_if=$(cat "$KSMBD_TRIED" 2>/dev/null)
+
+	if grep -q 'tailscale0' "$KSMBD_CONF" 2>/dev/null; then
+		if [ -z "$ok_if" ] || [ "$ok_if" = "$ident" ]; then
+			[ "$ok_if" = "$ident" ] || echo "$ident" > "$KSMBD_STATE"
+			rm -f "$KSMBD_TRIED"
+			return 0
+		fi
+	fi
+
+	# 同一个 tailscale0 状态只尝试一次 reload；ksmbd 起不来时不会每 15 秒无限重启
+	if [ "$tried_if" = "$ident" ]; then
+		return 0
+	fi
+	echo "$ident" > "$KSMBD_TRIED"
+	echo "$ident" > "$KSMBD_STATE"
+	log "ksmbd.conf 未包含 tailscale0（或 tailscale0 已重建，$ident），执行一次 ksmbd reload"
+	/etc/init.d/ksmbd reload >/dev/null 2>&1
+}
+
 run_once() {
 	fw_ensure
 	sync_routes
+	ksmbd_ensure
 }
 
 case "${1:-once}" in

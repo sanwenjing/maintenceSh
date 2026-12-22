@@ -1,15 +1,75 @@
 #!/bin/sh
-# 首启：文件共享开箱可用
+# 首启（新刷机与保留配置升级后跑一次）：文件共享默认值 + Tailscale netifd 接口 + 旧共享迁移
+# 铁律：本脚本在 S10boot 的 uci-defaults 阶段执行，只写 UCI + commit，绝不调用
+#       /etc/init.d/* reload|restart|start、diskmgr rescan 等运行期操作（0.13.9 / 0.13.21 教训）。
 # 说明：
 #  - 只改 @globals[0]（底座原来那一节）。千万不要 `uci set ksmbd.globals=globals` 新建同名段——
 #    多出一节会让 LuCI「网络共享」页把「常规设置 / 编辑模板」渲染成两套（0.13.10 踩过）。
 #    （万一旧配置里已经有那个多余段，这里顺手删掉。）
 #  - 「自动共享」autoshare 保持勾选=1（用户要求）。anon_mount 已由 zz-storage 关掉，/mnt 下只有
 #    diskmgr 挂的 diskN，ksmbd 自动共享按 name/path 匹配到 diskmgr 建的 diskN 后不会再重复建。
+#  - network.tailscale 只让 netifd 认识 tailscale0（proto none，不配 IP/网关/DNS/路由），不接管
+#    Tailscale 自己的网络配置；同名接口已存在且配置不同就不覆盖，交给 ksmbd_ensure 告警并跳过。
+#  - disk* 共享迁移为匿名可读写只写 UCI；挂载与 ksmbd reload 交给 S96diskmgr 与 ksmbd_ensure。
+[ -f /etc/config/ksmbd ] || exit 0
+
+# 1) netifd 接口 tailscale（默认配置；新刷机在 netifd 启动前就位）
+ts_ok=1
+if ! uci -q get network.tailscale >/dev/null 2>&1; then
+	uci -q set network.tailscale=interface
+	uci -q set network.tailscale.device='tailscale0'
+	uci -q set network.tailscale.proto='none'
+	uci -q set network.tailscale.auto='1'
+	uci -q commit network
+else
+	_p=$(uci -q get network.tailscale.proto 2>/dev/null)
+	_d=$(uci -q get network.tailscale.device 2>/dev/null)
+	if [ "$_p" != "none" ] || [ "$_d" != "tailscale0" ]; then
+		ts_ok=0
+		logger -t buildstation "network.tailscale 已存在但配置不同（proto=${_p:-空} device=${_d:-空}），保留原配置并跳过" 2>/dev/null || true
+	fi
+fi
+
+# 2) ksmbd 全局：只改 @globals[0]，interface 追加 tailscale，保留已有其他接口名
 uci -q delete ksmbd.globals
 uci -q set ksmbd.@globals[0].enabled='1'
 uci -q set ksmbd.@globals[0].autoshare='1'
+if [ "$ts_ok" = 1 ]; then
+	iface=$(uci -q get ksmbd.@globals[0].interface 2>/dev/null)
+	case " ${iface} " in
+		*" tailscale "*)
+			;;
+		*)
+			if [ -n "$iface" ]; then
+				uci -q set ksmbd.@globals[0].interface="$iface tailscale"
+			else
+				uci -q set ksmbd.@globals[0].interface='lan tailscale'
+			fi
+			;;
+	esac
+fi
+
+# 3) 旧共享迁移：已有 disk* 配置改为匿名可读写（只写 UCI + commit，不 reload）
+for s in $(uci -q show ksmbd 2>/dev/null | awk -F'[.=]' '$1=="ksmbd" && $3=="share" {print $2}' | sort -u); do
+	name=$(uci -q get "ksmbd.$s.name" 2>/dev/null)
+	path=$(uci -q get "ksmbd.$s.path" 2>/dev/null)
+	case "$name" in
+		disk[0-9]*) ;;
+		*)
+			case "$path" in
+				/mnt/disk*) ;;
+				*) continue ;;
+			esac
+			;;
+	esac
+	uci -q set "ksmbd.$s.browseable=yes"
+	uci -q set "ksmbd.$s.guest_ok=yes"
+	uci -q set "ksmbd.$s.read_only=no"
+	uci -q set "ksmbd.$s.create_mask=0666"
+	uci -q set "ksmbd.$s.dir_mask=0777"
+done
 uci -q commit ksmbd
+
 mkdir -p /mnt
 [ -x /etc/init.d/ksmbd ] && /etc/init.d/ksmbd enable >/dev/null 2>&1
 [ -x /etc/init.d/diskmgr ] && /etc/init.d/diskmgr enable >/dev/null 2>&1

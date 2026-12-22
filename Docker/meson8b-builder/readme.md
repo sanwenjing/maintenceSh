@@ -1,13 +1,13 @@
 # meson8b-builder（玩客云固件构建站，一个容器搞定）
 
-> 更新（2026-12-21）：当前镜像 `repo.local.com/meson8b-builder:0.13.22`，底座 `kwrt`。正文里部分内容是 0.4 时期的（本地 360 个 ipk 等已被内网镜像站取代），**最新经验见文末「0.13.x 经验补记」**；0.13.18 起新增功能套餐、专家模式和版本改动记录，0.13.19 起页面压成单张功能卡（傻瓜/专家模式切换）并把次要区域折叠，0.13.20 修复 LuCI 路由页三张表空白，0.13.21 主机名按网卡 MAC 自动唯一，0.13.22 移除首启 system reload 修复刷机后起不来，见文末。
+> 更新（2026-12-22）：当前镜像 `repo.local.com/meson8b-builder:0.13.23`，底座 `kwrt`。正文里部分内容是 0.4 时期的（本地 360 个 ipk 等已被内网镜像站取代），**最新经验见文末「0.13.x 经验补记」**；0.13.18 起新增功能套餐、专家模式和版本改动记录，0.13.19 起页面压成单张功能卡（傻瓜/专家模式切换）并把次要区域折叠，0.13.20 修复 LuCI 路由页三张表空白，0.13.21 主机名按网卡 MAC 自动唯一，0.13.22 移除首启 system reload 修复刷机后起不来，0.13.23 SMB 支持 Tailscale 且默认匿名可读写，见文末。
 
 给「只想给玩客云刷个够用固件」这件事做的本地站点：浏览器勾选需要的功能，服务端用 OpenWrt
 ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.img.gz`，点一下下载，USB Burning Tool 直接导入烧进 eMMC。
 对标 openwrt.ai 的功能，但只服务一台设备（Thunder OneCloud / amlogic-meson8b），砍掉在线商店和
 上万种组合，保留真正的选择权（共享 / 打印 / 组网 / 无线网卡）。
 
-镜像 `repo.local.com/meson8b-builder:0.13.22`，容器 `meson8b-builder`，
+镜像 `repo.local.com/meson8b-builder:0.13.23`，容器 `meson8b-builder`，
 目录 `/root/git/maintenceSh/Docker/meson8b-builder/`，监听宿主 `8099`。
 
 0.4 相对 0.3 的三处实质改动（都是照着 openwrt.ai 的 kwrt 12.08 玩客云包对齐的）：
@@ -43,7 +43,7 @@ ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.i
 
 | 项 | 值 |
 |---|---|
-| 镜像 | `repo.local.com/meson8b-builder:0.13.22` |
+| 镜像 | `repo.local.com/meson8b-builder:0.13.23` |
 | 容器 | `meson8b-builder` |
 | 宿主端口 | `8099` → 容器 `8000` |
 | 网络 | bridge（`docker run`/compose 默认），无 privileged、无 docker.sock |
@@ -88,11 +88,11 @@ ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.i
 
 ```bash
 cd /root/git/maintenceSh/Docker/meson8b-builder
-docker build --network host -t repo.local.com/meson8b-builder:0.13.22 .
+docker build --network host -t repo.local.com/meson8b-builder:0.13.23 .
 ./run.sh                       # 本机 docker 是 29.x + compose v1，走 docker run（见第 8 节）
 # 等价于：docker run -d --name meson8b-builder --restart unless-stopped \
 #   -p 8099:8000 -v /srv/meson8b-builder:/data --memory 6g --cpus 8 \
-#   repo.local.com/meson8b-builder:0.13.22
+#   repo.local.com/meson8b-builder:0.13.23
 ```
 
 - 看日志：`docker logs -f meson8b-builder`（Docker json-file 限制 `max-size=1m`、`max-file=1`，访问日志已关闭，健康检查不刷日志）
@@ -286,3 +286,7 @@ docker build --network host -t repo.local.com/meson8b-builder:0.13.22 .
 - 0.13.20：文件层新增 `/sbin/ip` 包装脚本，优先 `exec /usr/libexec/ip-full "$@"`（回退 `ip-tiny` / BusyBox）。底座同时装了 BusyBox `ip` 与 `ip-full` 时，`/sbin/ip` 原本指向 BusyBox，但 LuCI 路由页走 `routesj.js` 需要 `/sbin/ip -4 -j ...` 的 JSON 输出，BusyBox 不认 `-j`，三张表因此显示「没有可用的条目」；文件层用普通脚本覆盖原软链，新出包镜像开箱修复。
 - 0.13.21：主机名按网卡 MAC 自动唯一——首启脚本用「品牌/主机名前缀-网卡MAC后6位」写 `system.@system[0].hostname`（留空前缀=OpenWrt，例如 `OpenWrt-A1B2C3`；MAC 取 `eth0`，缺失时回退 `br-lan`，再缺就只用前缀）；`kwrt` 的 `92-buildstation-defaults`（`server.py::_hostname_lines`）与 legacy 的 `98-brand-defaults`（`brand.py`）同步更新。字段改名为「品牌 / 主机名前缀」，页面提示与任务摘要同步说明；首启脚本只跑一次，之后在 LuCI 改过的主机名不会被覆盖。**该版首启脚本额外调用了 `/etc/init.d/system reload`，导致刷机后红灯一直闪、设备起不来，已由 0.13.22 修复。**
 - 0.13.22：**首启 uci-defaults 阶段禁止调用运行期 init 脚本**——0.13.21 在 `92-buildstation-defaults` / `98-brand-defaults` 里加了 `/etc/init.d/system reload`，而 uci-defaults 在 S10boot 阶段由 `/etc/init.d/boot` 逐个 source，此时 S10system 还没启动；调用 reload 会进入 procd 锁/配置校验/hwclock 的运行期路径，设备表现为红灯一直闪、无网络（和 0.13.9 在 uci-defaults 里调 `diskmgr rescan` 同型）。修复：删掉 reload 那一行，只保留 `uci set hostname` + `uci commit system`，随后正常开机的 S10system 会把主机名写到 `/proc/sys/kernel/hostname`；以后首启脚本只写 UCI/文件，确需立即生效就直接写 `/proc/sys` 或 `/sys`，不要调用 `/etc/init.d/* reload|restart|start` 或其它运行期服务操作。
+
+### 0.13.23 经验补记（2026-12-22）
+
+- 0.13.23：**SMB（ksmbd）共享支持 Tailscale 且默认匿名可读写**——① `94-ksmbd` 首启在 `network` 新增 netifd 接口 `tailscale`（`device='tailscale0'`、`proto='none'`、`auto='1'`，不配 IP/网关/DNS/路由、不接管 Tailscale 自身配置），`ksmbd.@globals[0].interface` 追加 `tailscale`（保留已有接口、空则 `lan tailscale`，只改 `@globals[0]`；同名 `network.tailscale` 配置不同不覆盖、记警告并跳过追加），并把已有 `disk*`/`/mnt/disk*` 共享迁移为匿名可读写（只写 UCI + commit，**不调用任何运行期 init / reload / diskmgr rescan**）。② `diskmgr` 默认 `GUEST_RO=${GUEST_RO:-0}`，同步出的共享写 `guest_ok=yes`、`read_only=no`、`browseable=yes`、`create_mask=0666`、`dir_mask=0777`；`mounted_ro` 检查 `/proc/mounts`，实际 `ro` 挂载只记一条日志警告不强行 remount。③ `tailscale-subnet-auto` 新增 `ksmbd_ensure` 与 `fw_ensure`/`sync_routes` 每 15 秒同轮执行：ksmbd 未安装/未启用跳过；等 `/sys/class/net/tailscale0`；确保 `network.tailscale` 与 `ksmbd interface` 含 `tailscale`，缺接口时 `network reload` 后台只做一次（marker）；等 `ubus call network.interface.tailscale status` 的 `up=true`；按 `/var/etc/ksmbd/ksmbd.conf` 是否含 `tailscale0` 与 `tailscale0` 的 `ifindex:IPv4`（`/tmp/tailscale-subnet-auto.ksmbd-ok` / `-tried`）决定是否 `/etc/init.d/ksmbd reload` 一次——重载失败同 ident 不再试（不每 15s 重启），成功/静默后清 tried，tailscale0 消失记 `absent` 以便重建后恢复一次。验收重点：`uci show network`、`uci show ksmbd`、`/var/etc/ksmbd/ksmbd.conf` 含 `interfaces = br-lan tailscale0` + `bind interfaces only = yes`、LAN 与 Tailscale IP 的 445 都能连通、两侧 `disk1`/`disk2` 可建改重命名删、重启 Tailscale ≤15s 自动重绑且日志无每 15s reload。相关排障与细节见 burn-img `references/storage-share.md`、`SKILL.md`、`references/ops.md`。

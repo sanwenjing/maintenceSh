@@ -2,7 +2,7 @@ version: "3.7"
 
 services:
   meson8b-builder:
-    image: repo.local.com/meson8b-builder:0.3
+    image: repo.local.com/meson8b-builder:0.13.28
     build:
       context: .
       args:
@@ -14,11 +14,14 @@ services:
     ports:
       - "8099:8000"
     volumes:
-      # IB（337MB）+ 包源 + 产物都在宿主上，镜像里一个字节都不放，换版本不用重打镜像
+      # 运行数据（IB、缓存、产物、任务日志）都在宿主上，换版本不用搬迁
       - /srv/meson8b-builder:/data
     environment:
       DATA_DIR: /data
       PORT: "8000"
+      STACK: "${STACK:-kwrt}"
+      KWRT_REPO_BASE: "${KWRT_REPO_BASE:-http://repo.local.com:8080/kwrt}"
+      KWRT_KERNEL: "${KWRT_KERNEL:-6.12.121}"
     logging:
       driver: json-file
       options:

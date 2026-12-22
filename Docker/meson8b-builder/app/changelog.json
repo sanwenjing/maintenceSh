@@ -1,5 +1,15 @@
 [
   {
+    "version": "0.13.28",
+    "date": "2026-12-23",
+    "title": "KWRT 包源改为环境变量配置并移除本地 offline 兜底源",
+    "changes": [
+      "容器启动按环境变量 KWRT_REPO_BASE（默认 http://repo.local.com:8080/kwrt）与 KWRT_KERNEL（默认 6.12.121）生成 /data/kwrt/repositories.conf 的 7 条 kwrt_* 源和 imagebuilder 本地源，换源只需改 compose / run.sh 的环境变量",
+      "移除 entrypoint 的 offline 源追加与 dl 索引重建：/data/kwrt/dl 只保留为 opkg 下载缓存，不再作为包源；包源配置变化时自动清理 /data/onlineidx/kwrt_*.txt 缺包预检缓存",
+      "docker-compose.yml 与 run.sh 补充 STACK、KWRT_REPO_BASE、KWRT_KERNEL 环境变量，并将默认镜像版本更新到 0.13.28"
+    ]
+  },
+  {
     "version": "0.13.27",
     "date": "2026-12-22",
     "title": "构建进度面板流畅度优化：平滑读秒、局部更新、日志不抢滚动、增量进度解析",

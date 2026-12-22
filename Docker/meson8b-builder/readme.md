@@ -1,13 +1,13 @@
 # meson8b-builder（玩客云固件构建站，一个容器搞定）
 
-> 更新（2026-12-22）：当前镜像 `repo.local.com/meson8b-builder:0.13.27`，底座 `kwrt`。正文里部分内容是 0.4 时期的（本地 360 个 ipk 等已被内网镜像站取代），**最新经验见文末「0.13.x 经验补记」**；0.13.18 起新增功能套餐、专家模式和版本改动记录，0.13.19 起页面压成单张功能卡（傻瓜/专家模式切换）并把次要区域折叠，0.13.20 修复 LuCI 路由页三张表空白，0.13.21 主机名按网卡 MAC 自动唯一，0.13.22 移除首启 system reload 修复刷机后起不来，0.13.23 SMB 支持 Tailscale 且默认匿名可读写，0.13.24 修复无线 phy 漂移与看门狗重复动作并默认开启 Tailscale/LED，0.13.25 修复 LED 首启默认配置引号错误并补齐 interval=50，0.13.26 构建窗口改为浅色五阶段流程进度条（接口新增 `progress`），0.13.27 进度面板改为持久 DOM 局部更新 + 本地平滑读秒 + 日志不抢滚动 + 后端增量进度解析，见文末。
+> 更新（2026-12-23）：当前镜像 `repo.local.com/meson8b-builder:0.13.28`，底座 `kwrt`。正文里部分内容是 0.4 时期的（本地 360 个 ipk 等已被内网镜像站取代），**最新经验见文末「0.13.x 经验补记」**；0.13.18 起新增功能套餐、专家模式和版本改动记录，0.13.19 起页面压成单张功能卡（傻瓜/专家模式切换）并把次要区域折叠，0.13.20 修复 LuCI 路由页三张表空白，0.13.21 主机名按网卡 MAC 自动唯一，0.13.22 移除首启 system reload 修复刷机后起不来，0.13.23 SMB 支持 Tailscale 且默认匿名可读写，0.13.24 修复无线 phy 漂移与看门狗重复动作并默认开启 Tailscale/LED，0.13.25 修复 LED 首启默认配置引号错误并补齐 interval=50，0.13.26 构建窗口改为浅色五阶段流程进度条（接口新增 `progress`），0.13.27 进度面板改为持久 DOM 局部更新 + 本地平滑读秒 + 日志不抢滚动 + 后端增量进度解析，0.13.28 KWRT 包源改由环境变量生成并移除本地 offline 兜底源，见文末。
 
 给「只想给玩客云刷个够用固件」这件事做的本地站点：浏览器勾选需要的功能，服务端用 OpenWrt
 ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.img.gz`，点一下下载，USB Burning Tool 直接导入烧进 eMMC。
 对标 openwrt.ai 的功能，但只服务一台设备（Thunder OneCloud / amlogic-meson8b），砍掉在线商店和
 上万种组合，保留真正的选择权（共享 / 打印 / 组网 / 无线网卡）。
 
-镜像 `repo.local.com/meson8b-builder:0.13.27`，容器 `meson8b-builder`，
+镜像 `repo.local.com/meson8b-builder:0.13.28`，容器 `meson8b-builder`，
 目录 `/root/git/maintenceSh/Docker/meson8b-builder/`，监听宿主 `8099`。
 
 0.4 相对 0.3 的三处实质改动（都是照着 openwrt.ai 的 kwrt 12.08 玩客云包对齐的）：
@@ -43,7 +43,7 @@ ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.i
 
 | 项 | 值 |
 |---|---|
-| 镜像 | `repo.local.com/meson8b-builder:0.13.27` |
+| 镜像 | `repo.local.com/meson8b-builder:0.13.28` |
 | 容器 | `meson8b-builder` |
 | 宿主端口 | `8099` → 容器 `8000` |
 | 网络 | bridge（`docker run`/compose 默认），无 privileged、无 docker.sock |
@@ -88,11 +88,13 @@ ImageBuilder 现场拼出裸盘镜像，再套 Amlogic v2 模板打成 `*_burn.i
 
 ```bash
 cd /root/git/maintenceSh/Docker/meson8b-builder
-docker build --network host -t repo.local.com/meson8b-builder:0.13.27 .
+docker build --network host -t repo.local.com/meson8b-builder:0.13.28 .
 ./run.sh                       # 本机 docker 是 29.x + compose v1，走 docker run（见第 8 节）
 # 等价于：docker run -d --name meson8b-builder --restart unless-stopped \
 #   -p 8099:8000 -v /srv/meson8b-builder:/data --memory 6g --cpus 8 \
-#   repo.local.com/meson8b-builder:0.13.27
+#   -e DATA_DIR=/data -e PORT=8000 -e STACK=kwrt \
+#   -e KWRT_REPO_BASE=http://repo.local.com:8080/kwrt -e KWRT_KERNEL=6.12.121 \
+#   repo.local.com/meson8b-builder:0.13.28
 ```
 
 - 看日志：`docker logs -f meson8b-builder`（Docker json-file 限制 `max-size=1m`、`max-file=1`，访问日志已关闭，健康检查不刷日志）
@@ -115,12 +117,16 @@ docker build --network host -t repo.local.com/meson8b-builder:0.13.27 .
 
 | key | 默认 | 作用 |
 |---|---|---|
-| `DATA_DIR` | `/data` | 数据根，`ib/`、`out/`、`jobs/`、`tmp/` 都在它下面 |
+| `DATA_DIR` | `/data` | 数据根，`ib/`、`kwrt/`、`kwrt-files/`、`template/`、`out/`、`jobs/`、`tmp/` 都在它下面 |
 | `PORT` | `8000` | 容器内监听端口 |
+| `STACK` | `kwrt`（`run.sh` / compose） | 底座选择：`kwrt` 或 `legacy`；`server.py` 自身缺省是 `legacy`，所以启动时必须传 |
+| `KWRT_REPO_BASE` | `http://repo.local.com:8080/kwrt` | KWRT 包缓存站根地址；启动时生成 7 条 `src kwrt_*`（core/base/packages/luci/routing/video/kiddin9）写入 `/data/kwrt/repositories.conf` |
+| `KWRT_KERNEL` | `6.12.121` | KWRT 内核版本，拼进 `kwrt_core` 的 `targets/amlogic/meson8b/<版本>` 路径 |
 | `BUILD_ID` / `BUILD_COMMIT` / `BUILD_TIME` | `dev` / `unknown` / `unknown` | 构建元信息，`/healthz` 可见 |
 | `SOURCE_DATE_EPOCH` | `1735689600` | 产物可复现用的固定时间戳（见第 8 节） |
 
-无密钥、无外部账号、不联外网。
+无密钥、无外部账号；KWRT 包源只走内网缓存站（默认 `repo.local.com:8080/kwrt`），不直连上游。
+`/data/kwrt/repositories.conf` 每次启动由 entrypoint 按环境变量重写，改源请改 compose / run.sh，不要手改宿主配置；源配置变化会自动清掉 `/data/onlineidx/kwrt_*.txt` 预检缓存。`/data/kwrt/dl` 只作为 opkg 下载缓存，不再作为 `offline` 包源。
 
 ## 踩过的坑
 
@@ -319,3 +325,10 @@ docker build --network host -t repo.local.com/meson8b-builder:0.13.27 .
 - **后端 0.13.27 修复**：`/api/job/<id>` 的 `progress` 改为 `_PROGRESS_CACHE` 增量解析，只在锁内读取新增字节；每任务缓存 offset/partial/阶段计数；用 inode、`st_size < offset`、mtime 和文件开头 64 字节指纹识别日志被截断或重写（任务日志 10MB 封顶是**同 inode 原地截断**，只看 inode 和 size 不够）；半截行留在 `partial`，补齐换行后再解析。接口字段与 0.13.26 完全兼容。
 - **通用经验**：轮询式进度 UI 不要每轮重建 DOM——持久骨架 + 局部字段更新，本地高频时钟负责读秒、网络只负责低频校准；日志类滚动区默认吸底，但用户上翻时不得抢滚动；日志增量解析必须同时考虑 inode、文件大小回退、同 inode 原地截断/重写与跨轮询半行；收尾阶段和后台标签页要单独管理轮询节奏（加快 / 暂停 / 恢复立即刷新）。
 - **验证**：Python 增量样本/截断/重写/半行测试通过；`node --check` 通过；无头 Chrome CDP 实测轮询前后面板/步骤卡/pre 节点为同一对象，360ms 内本地读秒 30.2s→30.5s，上滚后 scrollTop 保持且提示暂停，done/failed 复用同面板并正确显示 100% / 冻结读秒 / 文件区，收尾阶段轮询间隔 1000ms。0.13.27 镜像与线上部署验收见 burn-img `references/ops.md`。
+
+### 0.13.28 经验补记（2026-12-23）
+
+- **移除 offline 源的原因**：内网包缓存站（`repo.local.com:8080/kwrt`）已覆盖全部 7 条 `kwrt_*` 源，`/data/kwrt/dl` 只是 opkg 下载缓存却曾被 entrypoint 追加成 `src offline file:/data/kwrt/dl`。盘点 dl 里 119 个 ipk（97 个包名，123MB）全部能在缓存站索引中找到，没有独占包，且含大量旧版本（如 `ksmbd-server r1` 与 `r2`、两版 `luci`/`tailscale`）；当包源还会和页面缺包预检口径不一致（预检只统计 `http` 源）。
+- **0.13.28 改动**：entrypoint 删除 4.5 追加 offline 与 4.6 给 dl 重建索引两段；改为由 `KWRT_REPO_BASE`（默认 `http://repo.local.com:8080/kwrt`，去尾部 `/`，校验 `http(s)://` 且无空白）与 `KWRT_KERNEL`（默认 `6.12.121`，校验安全字符）生成 7 条 `kwrt_*` + `src imagebuilder file:packages` 写入 `/data/kwrt/repositories.conf`；生成前后用 `cmp` 比较，源配置变化时清理 `/data/onlineidx/kwrt_*.txt` 与 `small_flash.txt` 预检缓存；`DATA_DIR` 在 entrypoint 中也开始生效。`/data/kwrt/dl` 目录与 Makefile 的 `opkg --cache dl` 保留，仅清理旧 `dl/Packages`、`dl/Packages.gz`、`dl/offline`。`docker-compose.yml` 与 `run.sh` 补齐 `STACK`、`KWRT_REPO_BASE`、`KWRT_KERNEL` 并更新默认镜像 tag。
+- **取舍**：去掉 offline 后构建强依赖缓存站索引与缓存可用，不再有“断网靠本地 dl 拼包”的兜底；缓存站需要持久化与可用性保障。`repositories.conf` 每次启动按环境变量重写，宿主手改会被覆盖，改源统一改 compose / run.sh。
+- **验证**：`sh -n entrypoint.sh`、`bash -n run.sh`、`json.load(changelog.json)` 通过；隔离目录测试确认默认生成 8 条 `src`（7 条 kwrt + imagebuilder）、无 `offline`、源变化清掉 `kwrt_*.txt` 但保留无关文件、源不变不清缓存、非法 `KWRT_REPO_BASE`/`KWRT_KERNEL` 启动报错退出；compose config 解析出 `STACK=kwrt` / `KWRT_REPO_BASE` / `KWRT_KERNEL`。镜像与线上部署验收见 burn-img `references/ops.md`。

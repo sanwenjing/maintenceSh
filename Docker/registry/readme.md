@@ -63,14 +63,14 @@
 
 | 宿主机 | 容器内 | 读写 | 内容 |
 |---|---|---|---|
-| `${DATA_DIR}/registry`（默认 `/srv/registry-admin/registry`） | `/var/lib/registry` | 读写 | registry 镜像层 / manifests（官方 distribution 存储布局） |
-| `${DATA_DIR}/admin`（默认 `/srv/registry-admin/admin`） | `/var/lib/registry-admin` | 读写 | `users.json`、`sessions.json`、`tokens.json`、`audit.jsonl`、`site.json`（全站设置/邮件配置，0600）、`signing.key`（0600）/`signing.crt`（token 签名，registry 的 rootcertbundle 指向它）、`projects/<项目>/…`、`deploy-profiles/<id>.json` |
+| `${REGISTRY_HOST_DIR:-/srv/registry-admin/registry}` | `/var/lib/registry` | 读写 | registry 镜像层 / manifests（官方 distribution 存储布局）；已有数据目录可直接指向原路径 |
+| `${ADMIN_HOST_DIR:-/srv/registry-admin/admin}` | `/var/lib/registry-admin` | 读写 | `users.json`、`sessions.json`、`tokens.json`、`audit.jsonl`、`site.json`（全站设置/邮件配置，0600）、`signing.key`（0600）/`signing.crt`（token 签名，registry 的 rootcertbundle 指向它）、`projects/<项目>/…`、`deploy-profiles/<id>.json` |
 | 镜像内 `/etc/distribution/config.yml`、`config-readonly.yml` | 同左 | 启动时生成 | 管理进程按环境变量生成的两份 registry 配置（常规 / 只读） |
 
 ## 启动
 
 ```bash
-docker compose up -d
+docker compose up -d          # 旧环境可用 docker-compose up -d（compose 文件保留 version: "2"）
 docker compose logs -f
 # 日志里找「管理员恢复码」：docker logs registry-admin | grep 恢复码
 curl -s http://127.0.0.1:8080/api/v1/healthz        # 探活（应 HTTP 200 且 ok:true）
@@ -93,7 +93,8 @@ docker push <registry_addr>/<repo>:<tag>              # 必须登录
 |---|---|---|
 | `PUBLIC_BASE_URL` | `http://127.0.0.1:8080` | 管理端对外地址：Docker token auth 的 realm、部署命令的 curl 地址。**必须改成浏览器/目标机真能访问的地址** |
 | `PUBLIC_REGISTRY_ADDR` | 空 | registry 对外「主机:端口」，只用于页面显示 pull 命令；空则前端用当前主机名:5000 |
-| `DATA_DIR` | `/srv/registry-admin` | 宿主机数据根（registry 数据 + 管理数据） |
+| `REGISTRY_HOST_DIR` | `/srv/registry-admin/registry` | 宿主机上的 registry 数据目录（挂到 `/var/lib/registry`）；沿用已有 registry 数据时指向原目录 |
+| `ADMIN_HOST_DIR` | `/srv/registry-admin/admin` | 宿主机上的管理数据目录（挂到 `/var/lib/registry-admin`） |
 | `REGISTRY_PORT` / `ADMIN_PORT` | 5000 / 8080 | 宿主机端口映射 |
 | `MIN_FREE_MB` | 300 | 磁盘剩余低于此值时 healthz 503（容器 unhealthy） |
 | `ALLOW_ANON_DEPLOY` | 1 | 是否允许未登录生成部署命令（0=必须登录） |

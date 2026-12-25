@@ -7,6 +7,9 @@
 # 首次启动后在日志里找「管理员恢复码」（docker logs registry-admin | grep 恢复码），
 # 浏览器打开 ADMIN 端口完成 admin 初始密码设置。
 
+# docker-compose 1.29.2 等旧版只认带 version 的写法，保留 version: "2" 兼容新旧 compose
+version: "2"
+
 services:
   registry:
     image: repo.local.com/registry-admin:0.1
@@ -25,8 +28,8 @@ services:
       ALLOW_ANON_DEPLOY: ${ALLOW_ANON_DEPLOY:-1}
       TOKEN_TTL: ${TOKEN_TTL:-300}
     volumes:
-      - ${DATA_DIR:-/srv/registry-admin}/registry:/var/lib/registry
-      - ${DATA_DIR:-/srv/registry-admin}/admin:/var/lib/registry-admin
+      - ${REGISTRY_HOST_DIR:-/srv/registry-admin/registry}:/var/lib/registry
+      - ${ADMIN_HOST_DIR:-/srv/registry-admin/admin}:/var/lib/registry-admin
     logging:
       driver: json-file
       options:

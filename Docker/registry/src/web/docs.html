@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>API 文档 · Registry Admin</title>
+<style>
+:root { --fg:#1f2328; --muted:#656d76; --border:#d0d7de; --bg:#f6f8fa; --accent:#0969da; }
+* { box-sizing:border-box; }
+body { margin:0; font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; color:var(--fg); background:#fff; min-height:100vh; display:flex; flex-direction:column; }
+a { color:var(--accent); text-decoration:none; } a:hover { text-decoration:underline; }
+header { flex:none; background:#24292f; color:#fff; padding:12px 24px; display:flex; gap:18px; align-items:center; }
+header a { color:#e6edf3; } header b { color:#fff; }
+.wrap { flex:1; width:100%; display:flex; max-width:1200px; margin:0 auto; }
+nav.toc { width:230px; padding:20px 12px 60px 20px; position:sticky; top:0; align-self:flex-start; max-height:100vh; overflow:auto; font-size:13px; }
+nav.toc a { display:block; padding:2px 0; color:#424a53; }
+nav.toc .t { font-weight:600; margin-top:10px; color:var(--fg); }
+main { flex:1; padding:20px 28px 60px; min-width:0; }
+footer.site-foot { flex:none; border-top:1px solid var(--border); background:#f6f8fa; color:var(--muted); font-size:12.5px; padding:12px 20px 16px; }
+footer.site-foot .foot-inner { max-width:1180px; margin:0 auto; display:flex; flex-direction:column; gap:4px; align-items:center; text-align:center; }
+footer.site-foot .foot-line { display:flex; flex-wrap:wrap; gap:3px 8px; justify-content:center; align-items:center; line-height:1.7; }
+footer.site-foot .foot-line a { color:var(--muted); }
+footer.site-foot .foot-line a:hover { color:var(--accent); }
+footer.site-foot .foot-sep { color:#c4ccd4; }
+.foot-dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:#1a7f37; margin-right:5px; vertical-align:middle; }
+.foot-dot.gc { background:#9a6700; } .foot-dot.bad { background:#cf222e; }
+h1 { font-size:24px; margin:8px 0 6px; }
+h2 { font-size:19px; margin:34px 0 10px; padding-bottom:6px; border-bottom:1px solid var(--border); }
+h3 { font-size:15.5px; margin:22px 0 6px; }
+code { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:12.5px; background:#eff1f3; padding:1px 5px; border-radius:4px; }
+pre { background:#f6f8fa; border:1px solid var(--border); border-radius:6px; padding:10px 12px; overflow:auto; font-size:12.5px; line-height:1.5; }
+pre code { background:none; padding:0; }
+table { width:100%; border-collapse:collapse; margin:8px 0 14px; font-size:13px; }
+th, td { border:1px solid var(--border); padding:5px 9px; text-align:left; vertical-align:top; }
+th { background:var(--bg); white-space:nowrap; }
+.ep { display:inline-block; font-family:ui-monospace,Consolas,monospace; font-size:12px; font-weight:700; padding:1px 7px; border-radius:4px; color:#fff; margin-right:6px; }
+.get { background:#1a7f37; } .post { background:#0969da; } .put { background:#9a6700; } .del { background:#cf222e; }
+.muted { color:var(--muted); }
+.note { background:#ddf4ff; border:1px solid #54aeff66; border-radius:6px; padding:8px 12px; margin:10px 0; }
+.warn { background:#fff8c5; border:1px solid #d4a72c66; border-radius:6px; padding:8px 12px; margin:10px 0; }
+@media (max-width:820px){ nav.toc{display:none;} main{padding:16px;} }
+</style>
+</head>
+<body>
+<header><b>📦 Registry Admin · API 文档</b><a href="/">← 返回首页</a><span class="muted" style="color:#9da7b3">免登录可看 · 与镜像内程序同版本</span></header>
+<div class="wrap">
+<nav class="toc">
+  <div class="t">开始</div>
+  <a href="#overview">1. 概览与认证</a>
+  <a href="#quick">2. 五分钟上手</a>
+  <a href="#common">3. 通用约定</a>
+  <div class="t">接口</div>
+  <a href="#auth">4. 登录 / 用户自身</a>
+  <a href="#public">5. 公开站（免登录）</a>
+  <a href="#deploy">6. 部署命令</a>
+  <a href="#registry">7. 镜像仓库管理</a>
+  <a href="#projects">8. 项目文件</a>
+  <a href="#users">9. 用户管理</a>
+  <a href="#tokens">10. API 令牌</a>
+  <a href="#audit">11. 审计</a>
+  <a href="#docker">12. Docker 拉取与推送</a>
+  <a href="#site">13. 全站设置（页脚 / 注册 / 邮件）</a>
+  <a href="#regmail">14. 注册与邮箱找回</a>
+  <a href="#discover">15. 发现页 / 点赞 / 拉取统计</a>
+  <a href="#errors">16. 错误码速查</a>
+</nav>
+<main>
+<h1>Registry Admin API 文档</h1>
+<p class="muted">本镜像 = 官方 Docker Registry（:5000） + 管理服务（:8080，本文档所在端口）。管理服务提供仓库/标签管理、真正的垃圾回收（释放磁盘）、项目文件（compose / Dockerfile / env.example / readme.md）、部署命令生成、公开项目站、多用户与令牌。</p>
+
+<h2 id="overview">1. 概览与认证</h2>
+<p>Base URL：<code>http://&lt;本服务地址&gt;:8080</code>（下文用 <code>$BASE</code> 表示，例如 <code>http://127.0.0.1:8080</code>）。所有 JSON 接口都在 <code>/api/v1/</code> 下。</p>
+<table>
+<tr><th>调用方</th><th>怎么证明身份</th><th>能做什么</th></tr>
+<tr><td>匿名</td><td>不带凭据</td><td>看公开首页 / 公开项目详情与文件、<code>/docs</code>、全站公开信息 <code>GET /api/v1/site</code>（页脚数据）、生成部署命令（若未关闭匿名部署）、<code>docker pull</code>（匿名只读拉取）；开放注册时用邮箱验证码自助注册；SMTP 就绪时用邮箱验证码找回密码</td></tr>
+<tr><td>普通用户 <code>user</code></td><td>登录后的会话 Cookie（网页）或 API 令牌 <code>Authorization: Bearer rak_…</code></td><td>只读查看仓库 / 项目、生成部署命令、管理自己的令牌和密码、绑定 / 修改自己的邮箱（邮箱验证码）</td></tr>
+<tr><td>管理员 <code>admin</code></td><td>同上（管理员账号用户名固定为 <code>admin</code>）</td><td>以上全部 + 删除 tag / GC / 上传或删除项目文件 / 用户管理（含代设邮箱）/ 审计 / 全站设置（站点信息、备案号、开放注册、邮件服务）</td></tr>
+<tr><td>Docker 客户端</td><td><code>docker login</code>（账号密码 = 管理台账号密码，或 API 令牌当密码）</td><td>匿名只能 pull；登录后可 push / pull（<code>delete</code> 权限不发 Doker 客户端）</td></tr>
+</table>
+<div class="note">API 令牌：<code>POST /api/v1/tokens</code> 创建，明文形如 <code>rak_…</code>，<b>只在创建响应里出现一次</b>，服务端只存 sha256。scope 为 <code>full</code>（跟随用户角色）或 <code>read</code>（只读，不能调用任何写接口，也不能 push）。有效期 30 / 90 / 180 天，到期是算出来的（<code>state: expired</code>）。</div>
+
+<h2 id="quick">2. 五分钟上手</h2>
+<pre><code># 0) 服务是否活着、版本
+curl -s $BASE/api/v1/ping
+
+# 1) 首次初始化 admin 密码（只在没有任何管理员时可用；之后返回 409）
+curl -s -X POST $BASE/api/v1/auth/setup -H 'Content-Type: application/json' -d '{"password":"至少8位密码"}'
+
+# 2) 用账号密码换一个 API 令牌（网页登录也可）
+curl -s -c cj -X POST $BASE/api/v1/auth/login -H 'Content-Type: application/json' -d '{"username":"admin","password":"至少8位密码"}'
+curl -s -b cj -X POST $BASE/api/v1/tokens -H 'Content-Type: application/json' -d '{"name":"ci","scope":"full","expires_days":90}'
+
+# 3) 之后都用令牌（把 rak_xxx 换成上一步返回的 token）
+export TK=rak_xxx
+curl -s -H "Authorization: Bearer $TK" $BASE/api/v1/repos
+
+# 4) 传一个项目文件（原样字节，PUT）
+curl -s -X PUT -H "Authorization: Bearer $TK" --data-binary @docker-compose.yml \
+  $BASE/api/v1/projects/fs-pbx/files/amd64/docker-compose.yml
+
+# 5) 生成部署命令（arch 可选 amd64/armv7/arm64 或 auto）
+curl -s -X POST $BASE/api/v1/projects/fs-pbx/deploy-command -H "Authorization: Bearer $TK" \
+  -H 'Content-Type: application/json' -d '{"arch":"amd64","values":{"APP_PORT":"8080"}}'
+# → {"ok":true,"data":{"command":"curl -fsSL http://…/d/3f2a… | sh", …}}</code></pre>
+
+<h2 id="common">3. 通用约定</h2>
+<ul>
+<li><b>信封</b>：成功 <code>{"ok":true,"data": …}</code>；失败 <code>{"ok":false,"error":{"code":"…","message":"…","details":…}}</code>（<code>details</code> 可选，如 readme 校验错误列表、限速的 retry_after_sec）。</li>
+<li><b>HTTP 状态码是真实语义</b>：<code>200/201/202</code> 成功，<code>400</code> 参数/校验失败，<code>401</code> 未登录或凭据无效，<code>403</code> 已登录但无权限，<code>404</code> 不存在，<code>409</code> 状态冲突（已初始化、GC 进行中、令牌未作废等），<code>429</code> 被限速，<code>502</code> 上游 registry 出错，<code>503</code> 服务不健康（磁盘不足等）。</li>
+<li><b>分页</b>：列表接口用 <code>limit</code> / <code>offset</code>，响应带 <code>total</code>（如 <code>/api/v1/audit</code>）。</li>
+<li><b>时间</b>：RFC3339 带时区偏移（如 <code>2026-12-25T10:00:00+08:00</code>）。</li>
+<li><b>写操作（Cookie 会话）</b>：需要带 <code>X-Requested-With</code> 或同源 <code>Origin</code>/<code>Referer</code>（防 CSRF）；用 Bearer 令牌则不需要。</li>
+<li><b>只加不改</b>：字段只会新增，不会改名/删除；读接口忽略不认识的参数。</li>
+<li>文件下载类接口（<code>/files/…</code>、<code>/d/{id}</code>）直接返回原文，不套信封。</li>
+</ul>
+
+<h2 id="auth">4. 登录 / 用户自身</h2>
+<table>
+<tr><th>方法与路径</th><th>权限</th><th>说明</th></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/ping</code></td><td>匿名</td><td>名称 / 版本 / commit / 构建时间 / 运行时配置摘要</td></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/healthz</code></td><td>匿名</td><td>健康检查：registry 可达、磁盘剩余 ≥ MIN_FREE_MB、token 签名器就绪。不健康返回 503</td></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/auth/state</code></td><td>匿名</td><td><code>{"setup_required":bool,"user":{"username","role","email","email_verified"}|null}</code></td></tr>
+<tr><td><span class="ep post">POST</span><code>/api/v1/auth/setup</code></td><td>仅未初始化时</td><td>body <code>{"password":"…"}</code>（≥8 位），创建 admin 并直接登录（写 Cookie）。已初始化返回 409 <code>setup_done</code></td></tr>
+<tr><td><span class="ep post">POST</span><code>/api/v1/auth/login</code></td><td>匿名</td><td><code>{"username","password"}</code> → 写 <code>ra_session</code> Cookie（HttpOnly、SameSite=Lax、12h 滑动）。连续失败 5 次起锁 60s，翻倍，上限 30min（429）</td></tr>
+<tr><td><span class="ep post">POST</span><code>/api/v1/auth/logout</code></td><td>匿名</td><td>销毁当前会话</td></tr>
+<tr><td><span class="ep post">POST</span><code>/api/v1/auth/change-password</code></td><td>登录用户/令牌</td><td><code>{"old_password","new_password"}</code>；校验旧密码，作废该用户的其它会话</td></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/auth/recover-info</code></td><td>匿名</td><td><code>{"window_open":bool,"remaining_seconds":n,"started_at","expires_at"}</code>：本次启动的恢复码是否还在 5 分钟窗口内</td></tr>
+<tr><td><span class="ep post">POST</span><code>/api/v1/auth/recover</code></td><td>匿名（需恢复码）</td><td><code>{"code","new_password"}</code>。恢复码只打印在容器日志（<code>docker logs registry-admin | grep 恢复码</code>），每次启动新生成、旧码作废、5 分钟有效、用一次即废、只能重置 admin 密码。先打开 /recover 页 → 重启容器 → 看日志 → 回填</td></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/me</code></td><td>登录用户/令牌</td><td>当前身份：<code>user</code>（含 <code>email</code> / <code>email_verified</code>）、<code>kind</code>(session/token)、令牌信息</td></tr>
+</table>
+
+<h2 id="public">5. 公开站（免登录）</h2>
+<p>公开站展示<b>所有可公开内容</b>：README 校验通过且 visibility≠internal 的<b>有文档项目</b>，加上 registry 里有但还没上传文档的<b>仅镜像仓库</b>（自动生成卡片与详情页）。网页路由：<code>/</code> 首页（统一卡片、搜索、类型/架构/状态筛选、排序：最近更新/最多拉取/最多点赞/名称）、<code>/p/{名称}</code> 统一详情页（有文档项目：说明/文件/镜像/部署；仅镜像仓库：镜像元数据/拉取命令，管理员多一个「管理 / 补充文档」页签）、<code>/docs</code> 本文档、<code>/login</code>、<code>/register</code>（开放注册时）、<code>/forgot</code>（邮件服务就绪时）、<code>/recover</code>；管理员登录后在同一站内出现「仓库 / 用户 / 令牌 / 审计 / 全站设置」入口，没有单独的 /admin。<b>每一页底部都有统一页脚</b>（版本、底层 registry 版本、公开统计、服务状态点、API 文档链接与站点信息；admin 登录后额外显示磁盘剩余与上次 GC），由 <code>GET /api/v1/site</code> 填充，见第 13 节。</p>
+<table>
+<tr><th>方法与路径</th><th>说明</th></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/site</code></td><td>页脚 / 站点公开信息（免登录）：站点名称、备案号、版权、提示、反馈方式、<code>registration_open</code>、<code>email_domains</code>、<code>smtp_ready</code>、<code>build</code>、<code>registry_version</code>、<code>registry_addr</code>、<code>stats{projects,repos,tags,storage_bytes}</code>、<code>status(ok|gc|degraded)</code>；带 admin 会话/令牌时额外返回 <code>admin{disk_free_bytes,disk_total_bytes,min_free_mb,gc{state,finished_at,freed_bytes},uptime_seconds}</code>。详见第 13 节</td></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/public/projects?q=</code></td><td>公开卡片列表（项目 + 仅镜像仓库统一实体，详见第 15 节）：<code>name,title,summary,tags,archs,version,status,license,maintainer,updated_at,deployable,deployable_archs,published,kind,has_repo,tag_count,size,latest_tag,latest_digest,repo_updated_at,repo_archs,pulls,stars,starred,last_pull_at</code>。<code>q</code> 匹配 name/title/summary/tags/latest_tag/repo_archs/所有 tag</td></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/public/projects/{name}</code></td><td>详情：<code>project</code>(同上 + readme_ok/readme_errors)、<code>kind</code>(project|repo)、<code>readme</code>(正文，已去掉 front matter 供页面渲染；仅镜像仓库为空)、<code>files</code>([{scope,path,size,sha256}])、<code>archs</code>([{name,has_compose,has_env,deployable,files}])、<code>env_schemas</code>({arch:[{key,default,comment}]})、<code>images</code>(registry 里同名仓库的 TagInfo 数组，含 platforms/archs/image 元数据)、<code>deployable_archs</code>、<code>registry_addr</code>、<code>engagement{pulls,stars,starred,last_pull_at}</code>。管理员登录后可读未发布项目</td></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/public/projects/{name}/files/{scope}/{path}</code></td><td>下载公开项目的某个文件（原文；<code>text/*</code>）。<code>{path}</code> 可含 <code>/</code></td></tr>
+<tr><td><span class="ep post">POST</span><code>/api/v1/public/projects/{name}/deploy-command</code></td><td>匿名可调（<code>ALLOW_ANON_DEPLOY=0</code> 时需登录）。见第 6 节</td></tr>
+<tr><td><span class="ep post">POST</span><code>/api/v1/public/projects/{name}/star</code></td><td>登录用户点赞 / 取消点赞（会话需 CSRF，令牌需 full）。body <code>{"starred":true|false}</code> → <code>{"name","starred","stars"}</code>。见第 15 节</td></tr>
+<tr><td><span class="ep get">GET</span><code>/d/{id}</code></td><td>取部署脚本原文（<code>text/x-shellscript</code>），<code>curl -fsSL …/d/{id} | sh</code></td></tr>
+</table>
+
+<h2 id="deploy">6. 部署命令</h2>
+<p>管理端<b>不</b> SSH 到目标机：只生成一条带随机 id 的命令，目标机执行即可。</p>
+<pre><code>POST /api/v1/public/projects/{name}/deploy-command      # 匿名可调（未关闭匿名部署时）
+POST /api/v1/projects/{name}/deploy-command             # 登录用户 / 令牌
+Content-Type: application/json
+
+{"arch":"amd64", "values":{"APP_PORT":"9090"}}
+# arch 可省略或 "auto"：脚本运行时按 uname -m 识别架构（x86_64→amd64, armv7l→armv7, aarch64→arm64），选 auto 时脚本内嵌所有可部署架构
+# values 的 key 必须来自所选架构的 env.example；缺省用默认值
+→ 200 {"ok":true,"data":{"id":"…","project":"fs-pbx","arch":"amd64",
+        "command":"curl -fsSL http://<host>:8080/d/<id> | sh","script_url":"http://<host>:8080/d/<id>"}}</code></pre>
+<p>脚本行为：检查 <code>uname -m</code>（固定架构不匹配会警告并 5 秒后继续）→ <code>mkdir -p ${DEPLOY_DIR:-/srv/&lt;项目&gt;}</code> → 备份已有 <code>.env</code> → 用 base64 写入 common + 该架构全部文件及渲染好的 <code>.env</code> → <code>docker compose pull &amp;&amp; docker compose up -d</code>（兼容旧 <code>docker-compose</code>）。目标机需要能拉取镜像（私有推送的镜像要先 <code>docker login</code>）。</p>
+<p>部署档案（生成过的命令）存在服务端：<span class="ep get">GET</span><code>/api/v1/deploy-profiles</code>（admin）列出，<span class="ep del">DELETE</span><code>/api/v1/deploy-profiles/{id}</code>（admin）删除（删除后 <code>/d/{id}</code> 404）。<code>/d/{id}</code> 本身不需要登录，谁拿到命令都能部署，请当作凭据保管。</p>
+
+<h2 id="registry">7. 镜像仓库管理</h2>
+<p>都是登录用户可读、admin 可写。仓库名即 registry 的 repository（如 <code>fs-pbx</code>）。</p>
+<table>
+<tr><th>方法与路径</th><th>权限</th><th>说明</th></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/overview</code></td><td>用户</td><td><code>repos, tags, storage_bytes, disk_free_bytes, disk_total_bytes, min_free_mb, gc(状态), registry_alive, build</code></td></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/repos</code></td><td>用户</td><td><code>[{name, tag_count, size}]</code></td></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/tags?repo=NAME</code></td><td>用户</td><td><code>[{tag, digest, media_type, size, layers, child_count, shared_with[], created, platforms[{os,architecture,variant,digest,size}], archs[], image{created,architecture,os,variant,exposed_ports[],env[],entrypoint[],cmd[],working_dir,user}}]</code>。<code>shared_with</code> = 同一 digest 的其它 tag；<code>platforms</code> 多架构 manifest list 各子平台；<code>image</code> 为镜像 config 解析的元数据</td></tr>
+<tr><td><span class="ep post">POST</span><code>/api/v1/delete</code></td><td>admin</td><td>删除 tag（见下）。GC 只读窗口期间返回 409 <code>readonly</code></td></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/gc</code></td><td>用户</td><td>GC 状态：<code>state(idle|running|done|error), phase, started_at, finished_at, duration_ms, before_bytes, after_bytes, freed_bytes, summary, output_tail, error, runs, delete_untagged</code></td></tr>
+<tr><td><span class="ep post">POST</span><code>/api/v1/gc</code></td><td>admin</td><td>body <code>{"delete_untagged":false}</code>（可省略）。异步启动，202 返回 <code>{"started":true}</code>；已在跑返回 409 <code>conflict</code>。轮询 <code>GET /api/v1/gc</code></td></tr>
+</table>
+<h3>删除语义（重要）</h3>
+<pre><code>POST /api/v1/delete
+{"items":[{"repo":"fs-pbx","tags":["1.0","dev"]}], "dry_run":false, "gc":true, "delete_untagged":false}
+→ {"ok":true,"data":{"dry_run":false,
+    "results":[{"repo":"fs-pbx","tag":"1.0","digest":"sha256:…","action":"untagged","remaining_tags":["latest"]}, …],
+    "estimate_freed_bytes":0, "gc_started":true}}</code></pre>
+<ul>
+<li>同一 digest 被多个 tag 指向：<b>只勾选其中一部分 = 只 untag</b>（取 manifest 原文 → 删 digest → 用剩余 tag 逐个 PUT 回去，镜像和层保留，其余 tag 照常可拉，<code>action:"untagged"</code>）；<b>全部 tag 都勾选才删 manifest</b>（<code>action:"deleted_manifest"</code>）。</li>
+<li>删 manifest 只断引用，<b>不释放磁盘</b>；真正释放要跑 GC：</li>
+<li><code>dry_run:true</code> 只返回每个 tag 的处置（<code>untag</code> / <code>delete_manifest</code>）和预计可回收字节 <code>estimate_freed_bytes</code>（全局 blob 引用表模拟 mark-sweep），不改任何东西。</li>
+<li><code>gc:true</code> 且本次真的删了 manifest 时，立刻启动 GC（异步，<code>gc_started:true</code>）。GC 流程：量 storage 目录大小 → 把 registry 子进程切换为只读配置（<code>storage.maintenance.readonly.enabled: true</code>，期间所有 push/删除会被 registry 拒绝，管理端删除接口返回 409）→ 等 <code>/v2/</code> 就绪 → 执行 <code>/bin/registry garbage-collect [--delete-untagged] &lt;只读配置&gt;</code> → 切回可写配置 → 等就绪 → 统计前后字节数差为 <code>freed_bytes</code>。官方没有在线 GC，这是唯一的正确做法。</li>
+<li><code>delete_untagged</code> 默认 false；勾选后 GC 额外清理“没有任何 tag/manifest 引用”的残留 manifest（危险一点，谨慎）。</li>
+</ul>
+
+<h2 id="projects">8. 项目文件</h2>
+<p>每个项目 = 一套部署文件，按 <code>&lt;scope&gt;/&lt;path&gt;</code> 存放：<code>common/</code> 放公共文件（<code>readme.md</code> 等），<code>&lt;架构&gt;/</code> 放该架构文件（<code>docker-compose.yml</code>、<code>env.example</code>、<code>Dockerfile</code>、任意配套文件），架构名如 <code>amd64</code>、<code>armv7</code>、<code>arm64</code>。约束：单文件 ≤ 2MB、项目总计 ≤ 10MB / ≤ 100 个文件、只接受普通文件、路径段 <code>[A-Za-z0-9._@+-]</code>（不能以 <code>.</code> 开头）、<b>禁止 <code>.env</code></b>（用 <code>env.example</code> 作模板）、拒绝 <code>..</code> 与绝对路径。</p>
+<table>
+<tr><th>方法与路径</th><th>权限</th><th>说明</th></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/projects</code></td><td>admin</td><td>所有项目（含未发布、未通过校验的），结构同 PublicProject，多个 <code>readme_errors/readme_warnings</code></td></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/projects/{name}/files</code></td><td>admin</td><td><code>[{scope,path,size,sha256,uploader,uploaded_at}]</code></td></tr>
+<tr><td><span class="ep put">PUT</span><code>/api/v1/projects/{name}/files/{scope}/{path}</code></td><td>admin</td><td>body = 文件原样字节（不是 multipart，也不是 JSON）。幂等；不存在则自动建项目 / 架构目录。返回 <code>{"file":{…}}</code>。<b>若为 <code>common/readme.md</code>：先校验，不过返回 400 <code>readme_invalid</code> + <code>details:[{line,field,message}]</code> 且不保存</b>；通过返回 <code>{"file":…,"readme":{ok,meta,warnings}}</code></td></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/projects/{name}/files/{scope}/{path}</code></td><td>admin</td><td>下载原文</td></tr>
+<tr><td><span class="ep del">DELETE</span><code>/api/v1/projects/{name}/files/{scope}/{path}</code></td><td>admin</td><td>删除单个文件</td></tr>
+<tr><td><span class="ep post">POST</span><code>/api/v1/projects/{name}/import</code></td><td>admin</td><td>body = tar.gz 原样字节。包内路径 <code>&lt;scope&gt;/&lt;file&gt;</code>（如 <code>common/readme.md</code>、<code>amd64/docker-compose.yml</code>）；整包带 <code>&lt;项目名&gt;/</code> 目录一起打也兼容（自动剥掉第一层）。整包先全部校验再写；含 <code>common/readme.md</code> 时校验不过整包拒绝（400 <code>readme_invalid</code>）。返回 <code>{"imported":n,"files":[…]}</code></td></tr>
+</table>
+<p>上传示例：</p>
+<pre><code># 单文件
+curl -s -X PUT -H "Authorization: Bearer $TK" --data-binary @readme.md \
+  "$BASE/api/v1/projects/fs-pbx/files/common/readme.md"
+curl -s -X PUT -H "Authorization: Bearer $TK" --data-binary @docker-compose.yml \
+  "$BASE/api/v1/projects/fs-pbx/files/amd64/docker-compose.yml"
+# 整包
+tar -czf pkg.tar.gz -C ./project common amd64
+curl -s -X POST -H "Authorization: Bearer $TK" --data-binary @pkg.tar.gz \
+  "$BASE/api/v1/projects/fs-pbx/import"</code></pre>
+
+<h3>readme.md 格式规范（<code>common/readme.md</code>，UTF-8，≤ 64KB）</h3>
+<p>开头是 <code>---</code> 包裹的 front matter（每行 <code>key: value</code>，不支持行内注释），随后是正文，必须含 5 个非空 <code>##</code> 章节。</p>
+<table>
+<tr><th>front matter 字段</th><th>必填</th><th>规则</th></tr>
+<tr><td><code>format</code></td><td>是</td><td>固定 <code>1</code></td></tr>
+<tr><td><code>title</code></td><td>是</td><td>≤ 40 字，首页卡片标题</td></tr>
+<tr><td><code>summary</code></td><td>是</td><td>≤ 80 字，一句话简介</td></tr>
+<tr><td><code>archs</code></td><td>是</td><td>列表如 <code>[amd64, arm64]</code>，每一项都必须已有对应的架构目录文件</td></tr>
+<tr><td><code>license</code></td><td>是</td><td>SPDX 标识（<code>MIT</code> <code>Apache-2.0</code> <code>BSD-2-Clause</code> <code>BSD-3-Clause</code> <code>GPL-2.0</code> <code>GPL-3.0</code> <code>LGPL-2.1</code> <code>LGPL-3.0</code> <code>AGPL-3.0</code> <code>MPL-2.0</code> <code>Unlicense</code> <code>CC0-1.0</code>）或 <code>internal</code>（内部项目）</td></tr>
+<tr><td><code>tags</code></td><td>否</td><td>列表，≤ 5 个，每个 ≤ 16 字</td></tr>
+<tr><td><code>version</code></td><td>否</td><td>推荐镜像 tag；registry 同名仓库里没有该 tag 时只警告</td></tr>
+<tr><td><code>status</code></td><td>否</td><td><code>stable</code>(默认) / <code>beta</code> / <code>deprecated</code></td></tr>
+<tr><td><code>visibility</code></td><td>否</td><td><code>public</code>(默认) / <code>internal</code>（上公开首页但不被公开列出）</td></tr>
+<tr><td><code>maintainer</code></td><td>否</td><td>≤ 40 字</td></tr>
+<tr><td><code>source</code></td><td>否</td><td>≤ 120 字，源码地址</td></tr>
+</table>
+<p>必须章节（<code>## 标题</code>，顺序不限，内容非空）：<code>项目介绍</code>、<code>端口</code>、<code>数据与挂载</code>、<code>环境变量</code>、<code>部署说明</code>。可选：<code>镜像与架构</code>、<code>注意事项</code>。Markdown 只渲染标题/段落/列表/表格/代码块/链接（内嵌 HTML 被转义，不执行脚本）。<b>校验通过即自动上公开首页。</b></p>
+<details><summary>readme.md 模板</summary><pre><code>---
+format: 1
+title: 示例项目
+summary: 一句话说明这个项目是干什么的
+archs: [amd64]
+license: internal
+tags: [示例]
+version: 1.0.0
+status: stable
+visibility: public
+maintainer: 维护人
+---
+
+## 项目介绍
+……
+## 端口
+……
+## 数据与挂载
+……
+## 环境变量
+见 env.example ……
+## 部署说明
+……</code></pre></details>
+
+<h2 id="users">9. 用户管理（admin）</h2>
+<table>
+<tr><th>方法与路径</th><th>说明</th></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/users</code></td><td><code>[{username,role,disabled,email,email_verified,created_at,updated_at}]</code></td></tr>
+<tr><td><span class="ep post">POST</span><code>/api/v1/users</code></td><td><code>{"username":"ops","password":"≥8位","email":"可选"}</code>。用户名：小写字母开头，<code>[a-z0-9_-]</code>，2~32 位；角色固定 <code>user</code>（admin 唯一）；<code>email</code> 可选，填了会校验格式和唯一性并标记已验证 → 201（重复邮箱返回 400 <code>email_taken</code>）</td></tr>
+<tr><td><span class="ep post">POST</span><code>/api/v1/users/{u}/reset-password</code></td><td><code>{"password":"…"}</code>，同时作废该用户所有会话</td></tr>
+<tr><td><span class="ep post">POST</span><code>/api/v1/users/{u}/status</code></td><td><code>{"disabled":true|false}</code>；禁用后立即踢掉会话、令牌失效；不能禁用 admin</td></tr>
+<tr><td><span class="ep post">POST</span><code>/api/v1/users/{u}/email</code></td><td><code>{"email":"a@b.com"}</code>：admin 直接代设某用户邮箱（无需验证码，标记已验证）；<code>{"email":""}</code> 清空邮箱；邮箱与其他用户冲突返回 400 <code>email_taken</code>。审计 <code>user_email_set</code></td></tr>
+<tr><td><span class="ep del">DELETE</span><code>/api/v1/users/{u}</code></td><td>删除用户及其会话、令牌；不能删 admin</td></tr>
+</table>
+
+<h2 id="tokens">10. API 令牌</h2>
+<table>
+<tr><th>方法与路径</th><th>权限</th><th>说明</th></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/tokens</code></td><td>用户（admin 看全部）</td><td><code>[{id,name,user,prefix,scope,created_at,expires_at,revoked_at,last_used_at,expired,state}]</code>，<code>state</code>: active / expired / revoked</td></tr>
+<tr><td><span class="ep post">POST</span><code>/api/v1/tokens</code></td><td>用户</td><td><code>{"name":"ci","scope":"full|read","expires_days":30|90|180}</code>（默认 full / 90）→ 201 <code>{"token":"rak_…","record":{…}}</code>，<b>token 明文只此一次</b></td></tr>
+<tr><td><span class="ep post">POST</span><code>/api/v1/tokens/{id}/revoke</code></td><td>本人或 admin</td><td>作废（保留记录）</td></tr>
+<tr><td><span class="ep del">DELETE</span><code>/api/v1/tokens/{id}</code></td><td>本人或 admin</td><td>只对<b>已作废</b>的令牌开放（否则 409）</td></tr>
+</table>
+<p>令牌权限 = 用户角色 ∩ 令牌 scope（read 令牌不能调写接口、不能 push）。账号禁用 / 改密 / 删用户后其令牌立即失效（已签发的 docker token 最多再活 TOKEN_TTL 秒，默认 300）。</p>
+
+<h2 id="audit">11. 审计</h2>
+<p><span class="ep get">GET</span><code>/api/v1/audit?limit=100&amp;offset=0</code>（admin）→ <code>{"items":[{time,actor_type,actor_id,ip,action,result,detail}],"total","limit","offset"}</code>，最新在前。<code>actor_type</code>: human / key（令牌，actor_id 为令牌 id）/ recovery / anonymous。记录动作：auth_setup、login、change_password、recover、user_create/reset_password/status/delete、token_create/revoke/delete、delete_tags、gc_start、file_upload、file_delete、project_import、deploy_command、deploy_profile_delete、docker_login(失败)、<code>register</code>（自助注册）、<code>email_code</code>（发送邮箱验证码：detail 为 <code>register|reset|bind &lt;email&gt;</code>）、<code>password_reset_email</code>（邮箱找回密码成功）、<code>email_bind</code>（用户自己绑定/改邮箱）、<code>user_email_set</code>（admin 代设邮箱）、<code>site_update</code>（全站设置变更，detail 列出变更字段名，密码只记 <code>smtp.password(已更新)</code>）、<code>smtp_test</code>。不记密码 / 令牌明文 / 验证码。</p>
+
+<h2 id="docker">12. Docker 拉取与推送</h2>
+<p>registry 与元数据在同一端口体系：<code>5000</code> 是 Docker Registry HTTP API（<code>/v2/</code>），鉴权用 Bearer token：<code>realm=http://&lt;本服务&gt;:8080/auth/token</code>、<code>service=registry-admin</code>、<code>issuer=registry-admin</code>，签名公钥证书在数据目录（<code>signing.crt</code>，registry 配置 <code>rootcertbundle</code> 指向它）。</p>
+<table>
+<tr><th>场景</th><th>行为</th></tr>
+<tr><td><b>匿名 pull</b></td><td>直接 <code>docker pull &lt;registry_addr&gt;/&lt;repo&gt;:&lt;tag&gt;</code>，无需登录；token 端点对匿名只发 <code>pull</code> scope（不含 catalog，未登录看不到仓库清单）</td></tr>
+<tr><td><b>docker login</b></td><td><code>docker login &lt;registry_addr&gt;</code>：用户名密码 = 管理台账号密码（任意有效用户），或 用户名任意 + 密码 = API 令牌 <code>rak_…</code>（read 令牌只能拉）。登录失败同样限速</td></tr>
+<tr><td><b>push</b></td><td>必须登录且令牌 scope=full（匿名 / read 令牌的 token 里没有 push 权限，registry 返回 <code>denied: requested access to the resource is denied</code>）</td></tr>
+<tr><td><b>删除</b></td><td>Docker 客户端拿不到 delete 权限；删除只能走管理 API / 网页（<code>POST /api/v1/delete</code>）</td></tr>
+<tr><td><b>insecure registry</b></td><td>本服务是纯 HTTP（内网）：目标机 <code>/etc/docker/daemon.json</code> 需 <code>{"insecure-registries":["&lt;registry_addr&gt;"]}</code> 并重启 docker</td></tr>
+</table>
+<pre><code># 例：目标机
+docker pull registry.example:5000/fs-pbx:1.0            # 匿名可拉
+docker login registry.example:5000                       # 输账号密码或 rak_ 令牌
+docker tag fs-pbx:1.0 registry.example:5000/fs-pbx:1.0
+docker push registry.example:5000/fs-pbx:1.0</code></pre>
+<p>常见报错对照：<code>no basic auth credentials</code> → 没 login 就 push；<code>denied: requested access to the resource is denied</code> → 匿名/read 令牌不能 push 或账号被禁用；<code>Get "http://…/v2/": server gave HTTP response to HTTPS client</code> → 需要 insecure-registries；<code>401 Unauthorized</code> + <code>invalid username or password</code> → 账号密码 / 令牌错误或被限速。</p>
+
+<h2 id="site">13. 全站设置（页脚 / 注册 / 邮件服务）</h2>
+<p>管理员在网页顶栏「全站设置」（<code>/settings</code>，仅 admin）里维护，保存立即生效、无需重启容器。数据存在管理数据目录的 <code>site.json</code>（0600，原子写）。页面分三块：</p>
+<table>
+<tr><th>块</th><th>字段（JSON 键）</th><th>说明</th></tr>
+<tr><td rowspan="6">站点信息</td><td><code>site_name</code> ≤40 字</td><td>顶栏品牌字 + 浏览器标题；留空为 Registry</td></tr>
+<tr><td><code>icp</code> ≤64 字</td><td>工信部备案号，页脚显示并链接 <code>https://beian.miit.gov.cn/</code></td></tr>
+<tr><td><code>police_icp</code> ≤64 字</td><td>公安备案号，页脚显示；自动提取其中数字生成 <code>https://beian.mps.gov.cn/#/query/webSearch?code=&lt;数字&gt;</code> 链接（没数字则纯文本显示）</td></tr>
+<tr><td><code>copyright</code> ≤120 字</td><td>版权 / 主办单位，页脚显示</td></tr>
+<tr><td><code>notice</code> ≤200 字</td><td>合规提示，页脚显示</td></tr>
+<tr><td><code>contact</code> ≤120 字</td><td>反馈方式，页脚显示</td></tr>
+<tr><td>账号与注册</td><td><code>registration_open</code> bool（默认 false）<br><code>email_domains</code> string[]（可选，≤20 个）</td><td>开放注册总开关；邮箱域名白名单（小写、可带或不带 @、自动去重，空=不限；匹配规则 <code>domain==d</code> 或后缀 <code>.d</code>，即 <code>corp.com</code> 也放行 <code>mail.corp.com</code>）。<b>开启开放注册前必须先把邮件服务配完整</b>（<code>smtp_ready=true</code>），否则保存返回 400</td></tr>
+<tr><td rowspan="2">邮件服务</td><td><code>smtp{host,port,security,username,password,from_addr,from_name}</code></td><td><code>security</code>: <code>none|starttls|ssl</code>（默认 starttls）；<code>port</code> 留空按加密方式默认 25 / 587 / 465；<code>smtp_ready</code> = host 非空 && port 合法 && from_addr 是合法邮箱</td></tr>
+<tr><td><code>smtp.password</code></td><td><b>只写不读</b>：GET 返回 <code>password:""</code> + <code>password_set:bool</code>；PUT 时留空 = 保持不变。明文存 <code>site.json</code>（0600）</td></tr>
+</table>
+<p>所有文本字段单行（拒绝换行/控制字符）、去首尾空白。页脚内容（主站所有页面 + <code>/docs</code> 统一）：</p>
+<ul>
+<li>第一行：<code>registry-admin v版本 · commit · registry 底层版本 · ● 状态</code>；admin 登录后追加 <code>磁盘剩余 X · 上次 GC 时间（释放 Y）</code>（匿名不返回这些字段）。状态点：<code>ok</code> 正常（绿）/ <code>gc</code> 垃圾回收中、暂停推送（黄）/ <code>degraded</code> registry 不可达或磁盘剩余低于 MIN_FREE_MB（红）。</li>
+<li>第二行：<code>N 个项目 · R 个仓库 · T 个镜像 Tag · 占用 X · API 文档</code>，以及填了就显示、留空就隐藏的版权、工信部备案号（链接）、公安备案号（链接）、合规提示、反馈方式。</li>
+</ul>
+<table>
+<tr><th>方法与路径</th><th>权限</th><th>说明</th></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/site</code></td><td>匿名</td><td>公开字段 + 统计 + 状态（字段见第 5 节）。带 admin 会话 Cookie 或 admin 的 Bearer 令牌时额外返回 <code>admin{disk_free_bytes,disk_total_bytes,min_free_mb,gc{state,finished_at,freed_bytes},uptime_seconds}</code></td></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/site/admin</code></td><td>admin</td><td>管理视图：上述所有站点字段 + <code>registration_open</code>、<code>email_domains</code>、<code>smtp_ready</code>、<code>smtp{…,password:"",password_set}</code>、<code>build</code>、<code>registry_version</code></td></tr>
+<tr><td><span class="ep put">PUT</span><code>/api/v1/site/admin</code></td><td>admin</td><td>整体保存（body 字段同上；<code>smtp.password</code> 留空 = 保持不变；<code>smtp.port</code> 传 0 或省略按加密方式取默认端口）。校验失败 400 <code>bad_request</code>；<code>registration_open=true</code> 但 <code>smtp_ready=false</code> → 400。审计 <code>site_update</code></td></tr>
+<tr><td><span class="ep post">POST</span><code>/api/v1/site/test-mail</code></td><td>admin</td><td>body <code>{"to":"you@example.com"}</code>。用<b>已保存</b>的 SMTP 配置同步发一封测试邮件；成功 <code>{"sent":true,"to":…}</code>；发信失败 502 <code>mail_send_failed</code>（message 带具体 SMTP 错误，便于排障）；未配置完整 400。审计 <code>smtp_test</code></td></tr>
+</table>
+<pre><code># 配置站点信息 + 邮件服务 + 打开开放注册（示例）
+curl -s -X PUT -H "Authorization: Bearer $TK" -H 'Content-Type: application/json' $BASE/api/v1/site/admin -d '{
+  "site_name":"XX 团队镜像仓库","icp":"沪ICP备12345678号-1","police_icp":"沪公网安备 31010402001234号",
+  "copyright":"© 2026 XX 科技有限公司","notice":"内部系统 · 请勿上传涉密信息","contact":"ops@example.com",
+  "registration_open":true,"email_domains":["corp.com"],
+  "smtp":{"host":"smtp.example.com","port":587,"security":"starttls","username":"noreply@example.com","password":"授权码","from_addr":"noreply@example.com","from_name":"镜像仓库"}
+}'
+# 匿名看页脚数据
+curl -s $BASE/api/v1/site
+# 用已保存配置发测试邮件
+curl -s -X POST -H "Authorization: Bearer $TK" -H 'Content-Type: application/json' $BASE/api/v1/site/test-mail -d '{"to":"you@example.com"}'</code></pre>
+<p>邮件实现：纯 Go 标准库（<code>net/smtp</code> + <code>crypto/tls</code>），纯文本 UTF-8（base64），主题 / 发件人名用 RFC 2047 编码（如 <code>【站点名】注册验证码</code>）。<code>ssl</code> 直接 TLS 连接（10s 连接超时、30s 总超时）；<code>starttls</code> 要求服务器支持 STARTTLS 否则报错；<code>none</code> 明文直连（仅内网中继，仍支持 AUTH PLAIN）。<code>username</code> 留空则不认证。</p>
+
+<h2 id="regmail">14. 注册与邮箱找回（邮箱验证码）</h2>
+<p>三处用到邮箱验证码：<b>自助注册</b>（purpose <code>register</code>，匿名）、<b>忘记密码</b>（purpose <code>reset</code>，匿名）、<b>绑定 / 修改邮箱</b>（purpose <code>bind</code>，登录用户）。规则统一：</p>
+<ul>
+<li>6 位数字（crypto/rand）· <b>10 分钟有效</b> · 一次性（用后作废，重发覆盖旧码）· 常数时间比较 · 错 5 次作废 · 同用途同邮箱 <b>60 秒</b>冷却 · 同邮箱 5 封/小时 · 同 IP 20 封/小时（超限 429 <code>rate_limited</code> + <code>Retry-After</code> 头 + <code>details.retry_after_sec</code>）。</li>
+<li>验证码只存进程内存：<b>容器重启后全部失效</b>，重新发一次即可。</li>
+<li>发信失败返回 502 <code>mail_send_failed</code>，并回滚本次冷却与配额；SMTP 未配置完整返回 503 <code>mail_unavailable</code>。</li>
+<li>开放注册关闭时，注册相关接口返回 403 <code>forbidden</code>；邮箱域名不在白名单返回 400。审计不记验证码明文（<code>email_code</code> 只记用途与邮箱）。</li>
+<li>新注册用户角色固定 <code>user</code>（与 admin 建用户同权限），邮箱自动标记已验证。</li>
+<li><b>admin 不参与邮箱找回</b>（无论是否绑定邮箱都不会收到重置码；admin 忘了密码仍走容器日志恢复码 <code>/recover</code>）。</li>
+</ul>
+<table>
+<tr><th>方法与路径</th><th>权限</th><th>说明</th></tr>
+<tr><td><span class="ep post">POST</span><code>/api/v1/auth/register/send-code</code></td><td>匿名</td><td>body <code>{"email":"…"}</code>。校验：开放注册（否则 403 <code>forbidden</code>）/ 邮箱格式 / 域名白名单 / 邮箱未被注册（400 <code>email_taken</code>）/ SMTP 就绪（503 <code>mail_unavailable</code>）/ 限速（429）。返回 <code>{"sent":true,"expires_in":600,"cooldown":60}</code></td></tr>
+<tr><td><span class="ep post">POST</span><code>/api/v1/auth/register</code></td><td>匿名</td><td>body <code>{"username","email","code","password"}</code>。校验顺序：开放注册 → 用户名规则（同建用户，禁止 admin/anonymous）→ 密码 ≥8 位 → 邮箱格式与白名单 → 用户名已占 409 <code>conflict</code> → 邮箱已占 400 <code>email_taken</code> → 验证码（400 <code>invalid_code</code>）→ 建 <code>role:user</code> 账号并<b>自动登录</b>（写 <code>ra_session</code> Cookie）→ 201 <code>{"user":{username,role,email,email_verified:true}}</code>。按 IP 计连续失败并限速；审计 <code>register</code></td></tr>
+<tr><td><span class="ep post">POST</span><code>/api/v1/auth/forgot-password/send-code</code></td><td>匿名</td><td>body <code>{"email":"…"}</code>。SMTP 未就绪 503 <code>mail_unavailable</code>、格式错 400。其余情况<b>一律返回 200 同一句话</b> <code>{"sent":true,"message":"如果该邮箱已绑定账号，验证码已发送，10 分钟内有效"}</code>（防邮箱枚举）：只有邮箱存在、非 admin、未被禁用时才真的发信；不存在也记配额，限速表现一致</td></tr>
+<tr><td><span class="ep post">POST</span><code>/api/v1/auth/forgot-password/reset</code></td><td>匿名</td><td>body <code>{"email","code","new_password"}</code>。验证码错/过期 400 <code>invalid_code</code>（按 IP 计失败次数限速）；新密码需 ≥8 位。成功后：改密、<b>清空该用户全部登录会话</b>、<b>作废该用户所有有效 API 令牌</b>（<code>revoked_at</code>）、审计 <code>password_reset_email</code>（detail 记用户名与邮箱）→ <code>{"reset":true,"message":"密码已重置，请用新密码登录"}</code></td></tr>
+<tr><td><span class="ep post">POST</span><code>/api/v1/me/email/send-code</code></td><td>登录用户</td><td>body <code>{"email":"新邮箱"}</code>。给新邮箱发绑定验证码（purpose <code>bind</code>）。与当前邮箱相同 400；已被他人占用 400 <code>email_taken</code>；SMTP 未就绪 503 <code>mail_unavailable</code>。返回同注册发码</td></tr>
+<tr><td><span class="ep post">POST</span><code>/api/v1/me/email</code></td><td>登录用户</td><td>body <code>{"email":"新邮箱","code":"123456"}</code>。验证码错 400 <code>invalid_code</code>；成功后该用户 <code>email</code> 更新、<code>email_verified=true</code>，审计 <code>email_bind</code> → <code>{"email":…,"email_verified":true}</code>。<b>绑定邮箱时不做域名白名单限制</b>（白名单只约束注册）</td></tr>
+</table>
+<pre><code># 自助注册（开放后）
+curl -s -X POST -H 'Content-Type: application/json' $BASE/api/v1/auth/register/send-code -d '{"email":"alice@corp.com"}'
+curl -s -c cj -X POST -H 'Content-Type: application/json' $BASE/api/v1/auth/register -d '{"username":"alice","email":"alice@corp.com","code":"123456","password":"至少8位密码"}'
+
+# 忘记密码
+curl -s -X POST -H 'Content-Type: application/json' $BASE/api/v1/auth/forgot-password/send-code -d '{"email":"alice@corp.com"}'
+curl -s -X POST -H 'Content-Type: application/json' $BASE/api/v1/auth/forgot-password/reset -d '{"email":"alice@corp.com","code":"123456","new_password":"新密码至少8位"}'
+
+# 登录后绑定 / 修改邮箱（用会话 Cookie 或令牌）
+curl -s -b cj -X POST -H 'Content-Type: application/json' $BASE/api/v1/me/email/send-code -d '{"email":"alice2@corp.com"}'
+curl -s -b cj -X POST -H 'Content-Type: application/json' $BASE/api/v1/me/email -d '{"email":"alice2@corp.com","code":"123456"}'</code></pre>
+<p>网页入口：登录页在开放注册时出现「注册新账号」（<code>/register</code>：用户名、邮箱、验证码 60s 倒计时、密码，成功自动登录回首页）；SMTP 就绪时出现「忘记密码？」（<code>/forgot</code>：输邮箱 → 发码 → 验证码 + 新密码 → 成功后回登录页）。登录后顶栏「账号设置」弹窗可看邮箱与验证状态、绑定 / 修改邮箱（发码 + 填码）和改密码；admin 在「用户」页可给任意用户直接设 / 清邮箱。</p>
+
+<h2 id="discover">15. 发现页 / 点赞 / 拉取统计</h2>
+<p>首页把「有文档项目」和「仅镜像仓库」合并为同一套实体（<code>kind</code> 为 <code>project</code> 或 <code>repo</code>），同名项目与仓库自动关联：有 README 的显示文档 + 镜像 + 部署，裸仓库自动展示 tag、平台、镜像配置和 <code>docker pull</code> 命令。管理员可在裸仓库详情页的「管理 / 补充文档」上传 <code>common/readme.md</code> 等文件，通过校验后变成有文档项目，点赞 / 拉取统计保留。匿名看不到未发布 / 校验不过的项目文档，但同名镜像仓库仍会以裸仓库卡片展示（镜像本身允许匿名拉取）。删掉最后一个 tag 并 GC 后只剩目录的空仓库不公开展示；每次重建索引会清理既没有 tag 也不是项目的孤儿统计。</p>
+<table>
+<tr><th>字段 / 接口</th><th>说明</th></tr>
+<tr><td><code>engagement</code> / 实体字段</td><td><code>pulls</code>（拉取次数，近似值）、<code>stars</code>（点赞数）、<code>starred</code>（当前登录用户是否已点赞；匿名 false）、<code>last_pull_at</code>（最近一次拉取时间）。卡片列表里同名字段平铺在实体上。存在 <code>ADMIN_DATA_DIR/discovery.json</code>（0600，原子写），重启保留；仓库被删除 / GC 后（没有任何 tag 且不是项目）下次 scan 自动清掉孤儿统计，纯文档项目与仍有 tag 的仓库的统计/点赞保留</td></tr>
+<tr><td>拉取计数口径</td><td>签发 registry token 时，只统计<b>纯 pull 授权</b>（<code>repository:*:pull</code>）且按 <code>(repo, 客户端 IP, 5 分钟)</code> 去重，相当于一次拉取会话；<code>docker push</code> 申请的是 <code>pull,push</code> 令牌，不计入拉取。匿名与登录拉取都算；拿到 push 授权的令牌签发后管理端会清一次索引缓存，刚 push 完刷新页面就能看到新 tag。上线前的拉取无法追溯</td></tr>
+<tr><td>点赞</td><td>登录用户（会话 Cookie 或 full API 令牌）可点 / 取消，同一用户对同一名字最多 1 个赞；不记审计以免刷屏。匿名只读计数</td></tr>
+<tr><td><span class="ep post">POST</span><code>/api/v1/public/projects/{name}/star</code></td><td>权限：登录用户（会话需 <code>X-Requested-With</code> / 同源 Origin，CSRF；read 令牌 403）。body <code>{"starred":true}</code> 或 <code>false</code>（必填）。目标不存在或未发布且无同名仓库 → 404 <code>not_found</code>。返回 <code>{"name","starred","stars"}</code></td></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/public/projects</code> 排序</td><td>服务端只负责过滤和稳定返回；网页端排序：最近更新（默认，取项目 <code>updated_at</code> 与镜像 <code>repo_updated_at</code> 较大者）、最多拉取、最多点赞、名称。筛选：类型（有文档项目 / 仅镜像仓库）、架构、项目状态</td></tr>
+<tr><td>镜像元数据</td><td>由 registry manifest + 镜像 config blob 解析并缓存：<code>platforms[]</code>（OS / 架构 / variant / digest / size；多架构 manifest list 每个子平台一条）、<code>archs[]</code>、<code>image{created,architecture,os,variant,exposed_ports[],env[],entrypoint[],cmd[],working_dir,user}</code>。详情页展示 <code>docker pull --platform=… 主机/仓库:tag</code> 一键复制、暴露端口、入口命令、环境变量等</td></tr>
+</table>
+<pre><code># 匿名可看首页统一列表（含裸仓库）
+curl -s "$BASE/api/v1/public/projects?q=web"
+
+# 登录用户点赞（用会话 Cookie + CSRF 头；或 Bearer 令牌）
+curl -s -b cj -H 'X-Requested-With: fetch' -H 'Content-Type: application/json' \
+  -X POST $BASE/api/v1/public/projects/web/star -d '{"starred":true}'</code></pre>
+
+<h2 id="errors">16. 错误码速查</h2>
+<table>
+<tr><th>error.code</th><th>HTTP</th><th>含义 / 处理</th></tr>
+<tr><td><code>bad_request</code></td><td>400</td><td>参数、路径、JSON、大小限制等不合法；看 message</td></tr>
+<tr><td><code>invalid_credentials</code></td><td>401/400</td><td>用户名密码错误，或改密码时原密码不对</td></tr>
+<tr><td><code>invalid_code</code></td><td>401/400</td><td>恢复码错误 / 已用 / 过期；邮箱验证码错误 / 过期 / 试错过多 / 未先获取</td></tr>
+<tr><td><code>email_taken</code></td><td>400</td><td>邮箱已被注册或被其他用户占用（注册、绑定邮箱、admin 建用户 / 代设邮箱）</td></tr>
+<tr><td><code>mail_unavailable</code></td><td>503</td><td>邮件服务（SMTP）未配置完整，暂时无法发送验证码 / 找回密码</td></tr>
+<tr><td><code>mail_send_failed</code></td><td>502</td><td>连接 SMTP 或发信失败；测试邮件 message 带具体原因，验证码接口只给通用提示</td></tr>
+<tr><td><code>unauthorized</code></td><td>401</td><td>没登录 / 令牌无效、被作废、过期、用户被禁用</td></tr>
+<tr><td><code>forbidden</code></td><td>403</td><td>权限不够（需要 admin / 需要本人）、read 令牌写操作、CSRF 校验失败、开放注册未开启时调注册接口</td></tr>
+<tr><td><code>not_found</code></td><td>404</td><td>项目 / 文件 / 仓库 / 令牌 / 用户不存在，或项目未发布</td></tr>
+<tr><td><code>conflict</code></td><td>409</td><td>状态冲突：GC 正在跑（也见 <code>readonly</code>）、setup 已完成、令牌未作废不能删、不能删/禁用 admin</td></tr>
+<tr><td><code>readonly</code></td><td>409</td><td>GC 只读窗口进行中，请稍后重试</td></tr>
+<tr><td><code>rate_limited</code></td><td>429</td><td>登录 / 恢复码 / 注册 / 邮箱找回连续失败被锁，或邮箱验证码发送过于频繁（60s 冷却、5 封/小时/邮箱、20 封/小时/IP）。<code>details.retry_after_sec</code>，带 <code>Retry-After</code> 头</td></tr>
+<tr><td><code>setup_done</code></td><td>409</td><td>已初始化过 admin，改用登录 / 恢复码</td></tr>
+<tr><td><code>readme_invalid</code></td><td>400</td><td>readme 格式校验未通过，<code>details</code> 为 <code>[{line,field,message}]</code></td></tr>
+<tr><td><code>not_deployable</code></td><td>400</td><td>所选架构没有 docker-compose.yml（或项目没有任何可部署架构）</td></tr>
+<tr><td><code>registry_error</code></td><td>502</td><td>调 registry HTTP API 失败（看 message；可能 registry 正在切配置）</td></tr>
+<tr><td><code>internal</code></td><td>500</td><td>服务端内部错误</td></tr>
+</table>
+<p class="muted">注：本文档与镜像内程序同版本（<code>GET /api/v1/ping</code> 可看版本）。文档随程序内嵌，新增字段只加不改。</p>
+</main>
+</div>
+<footer class="site-foot"><div class="foot-inner" id="siteFoot"><div class="foot-line">Registry Admin</div></div></footer>
+<script>
+(function(){
+  function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+  function fmtBytes(n){ n=Number(n||0); if(n<1024) return n+' B'; var u=['KB','MB','GB','TB'], i=-1; do{ n/=1024; i++; }while(n>=1024&&i<u.length-1); return (n>=100?n.toFixed(0):n.toFixed(1))+' '+u[i]; }
+  function fmtTime(s){ if(!s) return ''; var d=new Date(s); if(isNaN(d.getTime())) return String(s); function p(x){return ('0'+x).slice(-2);} return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes()); }
+  function join(parts){ return parts.filter(Boolean).join(' <span class="foot-sep">·</span> '); }
+  fetch('/api/v1/site',{credentials:'same-origin'}).then(function(r){return r.json();}).then(function(j){
+    if(!j||!j.ok) return; var d=j.data; var el=document.getElementById('siteFoot'); if(!el) return;
+    var b=d.build||{}; var l1=[];
+    l1.push('registry-admin v'+esc(b.version||'?'));
+    if(b.commit&&b.commit!=='unknown') l1.push(esc(b.commit));
+    if(d.registry_version) l1.push('registry '+esc(d.registry_version));
+    var st=d.status||'ok'; var stTxt= st==='ok'?'正常':(st==='gc'?'垃圾回收中（暂停推送）':'异常');
+    l1.push('<span class="foot-dot'+(st==='gc'?' gc':(st==='ok'?'':' bad'))+'"></span>'+stTxt);
+    if(d.admin){ var g=d.admin.gc||{}; l1.push('磁盘剩余 '+esc(fmtBytes(d.admin.disk_free_bytes))); l1.push(g.finished_at?('上次 GC '+esc(fmtTime(g.finished_at))+'（释放 '+esc(fmtBytes(g.freed_bytes||0))+'）'):'尚未执行 GC'); }
+    var s=d.stats||{}; var l2=[]; var dn=s.projects||0, rn=s.repos||0;
+    if(rn>0&&dn>0) l2.push(rn+' 个仓库（'+dn+' 个有文档）'); else if(rn>0) l2.push(rn+' 个仓库'); else if(dn>0) l2.push(dn+' 个项目文档'); else l2.push('0 个仓库');
+    l2.push((s.tags||0)+' 个镜像 Tag'); l2.push('占用 '+esc(fmtBytes(s.storage_bytes||0)));
+    l2.push('<a href="/docs">API 文档</a>');
+    if(d.copyright) l2.push(esc(d.copyright));
+    if(d.icp) l2.push('<a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">'+esc(d.icp)+'</a>');
+    if(d.police_icp){ var m=String(d.police_icp).match(/\d+/); l2.push(m?('<a href="https://beian.mps.gov.cn/#/query/webSearch?code='+encodeURIComponent(m[0])+'" target="_blank" rel="noopener noreferrer">'+esc(d.police_icp)+'</a>'):esc(d.police_icp)); }
+    if(d.notice) l2.push(esc(d.notice)); if(d.contact) l2.push(esc(d.contact));
+    el.innerHTML='<div class="foot-line">'+join(l1)+'</div><div class="foot-line">'+join(l2)+'</div>';
+    var name=(d.site_name||'').trim();
+    var hb=document.querySelector('header b'); if(hb && name) hb.textContent='📦 '+name+' · API 文档';
+    if(name) document.title=name+' · API 文档';
+  }).catch(function(){});
+})();
+</script>
+</body>
+</html>

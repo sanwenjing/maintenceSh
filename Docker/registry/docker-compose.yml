@@ -1,0 +1,34 @@
+# registry-admin 一键启动（官方 registry:3 底座 + 管理 API / 网页 / GC / 项目公开站）
+#
+#   docker compose up -d
+#   docker compose logs -f
+#   docker compose down     # 数据在宿主机目录里，不会丢
+#
+# 首次启动后在日志里找「管理员恢复码」（docker logs registry-admin | grep 恢复码），
+# 浏览器打开 ADMIN 端口完成 admin 初始密码设置。
+
+services:
+  registry:
+    image: repo.local.com/registry-admin:0.1
+    container_name: registry-admin
+    restart: unless-stopped
+    ports:
+      - "${REGISTRY_BIND:-0.0.0.0}:${REGISTRY_PORT:-5000}:5000"
+      - "${ADMIN_BIND:-0.0.0.0}:${ADMIN_PORT:-8080}:8080"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      # 浏览器/目标机可访问到的管理端地址：用于 Docker token auth 的 realm 和生成的部署命令
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://127.0.0.1:8080}
+      # registry 对外地址（主机:端口），仅用于页面显示 docker pull 命令；留空则前端用当前主机名:5000
+      PUBLIC_REGISTRY_ADDR: ${PUBLIC_REGISTRY_ADDR:-}
+      MIN_FREE_MB: ${MIN_FREE_MB:-300}
+      ALLOW_ANON_DEPLOY: ${ALLOW_ANON_DEPLOY:-1}
+      TOKEN_TTL: ${TOKEN_TTL:-300}
+    volumes:
+      - ${DATA_DIR:-/srv/registry-admin}/registry:/var/lib/registry
+      - ${DATA_DIR:-/srv/registry-admin}/admin:/var/lib/registry-admin
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

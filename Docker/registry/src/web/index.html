@@ -107,6 +107,12 @@ tr.clickable:hover td { background:var(--bg); }
 .deploy-form .field { display:grid; grid-template-columns:180px 1fr; gap:2px 10px; align-items:center; }
 .deploy-form .fkey { font-family:ui-monospace,Consolas,monospace; font-size:12.5px; }
 .deploy-form .fcomment { grid-column:2; color:var(--muted); font-size:12px; }
+.deploy-form .radio-group { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:6px 10px; margin:4px 0 10px; }
+.deploy-form .radio-opt { display:flex; gap:6px; align-items:flex-start; margin:0; padding:8px 10px; border:1px solid var(--border); border-radius:6px; cursor:pointer; }
+.deploy-form .radio-opt input { margin-top:3px; }
+.deploy-form .radio-opt b { font-family:ui-monospace,Consolas,monospace; font-size:12.5px; }
+.deploy-form .radio-opt .muted { display:block; font-size:12px; }
+.cmdarea { width:100%; height:110px; font-family:ui-monospace,Consolas,monospace; font-size:12px; resize:vertical; }
 .formrow { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:6px 0; }
 .formrow.wrap input[type=file] { max-width:230px; }
 .cmdrow { display:flex; gap:8px; align-items:center; margin:8px 0; flex-wrap:wrap; }
@@ -145,6 +151,7 @@ let PJ = null;               // current project page state
 const RG = { overview:null, repos:[], expanded:{}, tags:{}, selected:{}, timer:null };
 const AU = { offset:0, limit:100, total:0 };
 let curTokens = [];
+let DEL_PJ = null;
 
 // ---------- 基础工具 ----------
 const $ = (sel) => document.querySelector(sel);
@@ -292,7 +299,7 @@ function renderHeader(){
   const u = S.user;
   let nav = '<a href="/" data-link>首页</a><a href="/docs">API 文档</a>';
   if (u) {
-    nav += '<a href="/registry" data-link>仓库</a>';
+    nav += '<a href="/my" data-link>我的项目</a><a href="/registry" data-link>仓库</a>';
     if (u.role === 'admin') nav += '<a href="/users" data-link>用户</a>';
     nav += '<a href="/tokens" data-link>令牌</a>';
     if (u.role === 'admin') nav += '<a href="/audit" data-link>审计</a><a href="/settings" data-link>全站设置</a>';
@@ -318,6 +325,7 @@ async function route(){
     if (path === '/') return await renderHome();
     if (path === '/login') return await renderLogin();
     if (path === '/register') return await renderRegister();
+    if (path === '/my') return await renderMyProjects();
     if (path === '/forgot') return await renderForgot();
     if (path === '/recover') return await renderRecover();
     if (path.startsWith('/p/')) return await renderProject(decodeURIComponent(path.slice(3)));
@@ -401,6 +409,20 @@ function maxTimeStr(a, b){ const ta = a ? new Date(a).getTime() : 0, tb = b ? ne
 function allArchs(p){ const set = new Set(); [...(p.archs || []), ...(p.repo_archs || []), ...(p.deployable_archs || [])].forEach(a => { if (a) set.add(a); }); return [...set].sort(); }
 function repoAddr(){ return (S.site && S.site.registry_addr) || (location.hostname + ':5000'); }
 function pullCmd(repo, tag){ return 'docker pull ' + repoAddr() + '/' + repo + (tag ? ':' + tag : ''); }
+// API 路径里的 {name} 是单个路径段：命名空间项目 alice/notes 编码为 alice%2Fnotes（Go ServeMux 的 PathValue 会解码回 alice/notes）
+function projPath(name){ return encodeURIComponent(String(name || '')); }
+// 浏览器页面 URL 保持可读的 /p/alice/notes
+function projectURL(name){ return '/p/' + String(name || '').split('/').map(encodeURIComponent).join('/'); }
+async function tryCopy(t){
+  try {
+    if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(t); return true; }
+  } catch(e){}
+  const ta = document.createElement('textarea'); ta.value = t; ta.style.position = 'fixed'; ta.style.opacity = '0'; document.body.appendChild(ta);
+  ta.focus(); ta.select();
+  let ok = false; try { ok = document.execCommand('copy'); } catch(e){}
+  document.body.removeChild(ta);
+  return ok;
+}
 function fallbackCopy(t){
   const ta = document.createElement('textarea'); ta.value = t; document.body.appendChild(ta); ta.select();
   try { document.execCommand('copy'); toast('已复制'); } catch(e){ toast('复制失败，请手动选中复制', true); }
@@ -558,7 +580,8 @@ async function renderHome(){
       '<option value="">全部状态</option><option value="stable">stable</option><option value="beta">beta</option><option value="deprecated">deprecated</option></select>' +
     '<select id="fsort" onchange="S.sort=this.value;renderHomeList()">' +
       '<option value="updated">最近更新</option><option value="pulls">最多拉取</option><option value="stars">最多点赞</option><option value="name">名称</option></select>' +
-    (S.user && S.user.role === 'admin' ? '<input id="newproj" placeholder="打开 / 新建项目名…" style="width:190px"><button class="btn" onclick="openNewProject()">打开</button>' : '') +
+    (S.user ? '<a class="btn" href="/my" data-link>我的项目 / 新建</a>' : '') +
+    (S.user && S.user.role === 'admin' ? '<input id="newproj" placeholder="打开项目名（如 web 或 alice/notes）…" style="width:230px"><button class="btn" onclick="openNewProject()">打开</button>' : '') +
     '</div><div id="homelist">加载中…</div>';
   const r = S.user && S.user.role === 'admin' ? await api('GET','/api/v1/projects') : await api('GET','/api/v1/public/projects');
   if (!r.ok) { $('#homelist').innerHTML = '<div class="box err">' + esc(r.error?.message || '加载失败') + '</div>'; return; }
@@ -569,7 +592,7 @@ async function renderHome(){
   if (fst) fst.value = S.filterStatus;
   renderHomeList();
 }
-function openNewProject(){ const n = ($('#newproj').value || '').trim().toLowerCase(); if (!n) return; go('/p/' + encodeURIComponent(n)); }
+function openNewProject(){ const n = ($('#newproj').value || '').trim().toLowerCase().replace(/^\/+|\/+$/g, ''); if (!n) return; go(projectURL(n)); }
 function renderHomeList(){
   const isAdmin = S.user && S.user.role === 'admin';
   const all = S.projects || [];
@@ -604,7 +627,7 @@ function renderHomeList(){
 }
 function projectCard(p){
   const isRepo = p.kind === 'repo';
-  const target = '/p/' + encodeURIComponent(p.name);
+  const target = projectURL(p.name);
   const deployTarget = target + '?tab=deploy';
   const archs = allArchs(p);
   const summary = isRepo
@@ -615,7 +638,7 @@ function projectCard(p){
   return '<div class="card" onclick="go(\'' + target + '\')">' +
     '<div class="card-top"><span class="ptitle">' + esc(p.title || p.name) + '</span>' +
       '<span>' + (isRepo ? '<span class="badge repo">仅镜像</span>' : '') + (p.published === false ? '<span class="badge warn">未发布</span>' : '') + '</span></div>' +
-    '<div class="pname">' + esc(p.name) + '</div>' +
+    '<div class="pname">' + esc(p.name) + (p.owner && p.owner !== 'admin' ? ' · owner ' + esc(p.owner) : '') + '</div>' +
     '<div class="psum">' + esc(summary) + '</div>' +
     '<div class="badges">' + archs.map(a => '<span class="badge arch">' + esc(a) + '</span>').join('') +
       (p.has_repo && p.latest_tag ? '<span class="badge">tag ' + esc(p.latest_tag) + '</span>' : '') +
@@ -641,18 +664,19 @@ function readmeTemplate(){
 }
 async function renderProject(name, tab){
   const app = $('#app');
-  const res = await api('GET','/api/v1/public/projects/' + encodeURIComponent(name));
+  const res = await api('GET','/api/v1/public/projects/' + projPath(name));
   if (!res.ok) {
-    if (S.user && S.user.role === 'admin' && res.status === 404) { return renderProjectMissing(name); }
+    if (S.user && res.status === 404 && (S.user.role === 'admin' || (S.user.role === 'user' && name.startsWith(S.user.username + '/')))) { return renderProjectMissing(name); }
     app.innerHTML = '<div class="box err">' + esc(res.error?.message || '项目不存在') + ' · <a href="/" data-link>返回首页</a></div>'; return;
   }
   const d = res.data, p = d.project;
   const isAdmin = S.user && S.user.role === 'admin';
+  const canManage = !!(S.user && (isAdmin || p.can_manage));
   const isRepo = (d.kind || p.kind) === 'repo';
   if (!tab) tab = new URLSearchParams(location.search).get('tab') || (isRepo ? 'images' : 'readme');
-  if (isRepo && tab !== 'images' && !(tab === 'admin' && isAdmin)) tab = 'images';
-  if (!isRepo && tab === 'admin' && !isAdmin) tab = 'readme';
-  PJ = { name: name, d: d, tab: tab, imgTag: null };
+  if (isRepo && tab !== 'images' && !(tab === 'admin' && canManage)) tab = 'images';
+  if (!isRepo && tab === 'admin' && !canManage) tab = 'readme';
+  PJ = { name: name, d: d, tab: tab, imgTag: null, deployRestart: 'unless-stopped', deployResult: null };
   const eng = d.engagement || {};
   const stars = eng.stars != null ? eng.stars : (p.stars || 0);
   const pulls = eng.pulls != null ? eng.pulls : (p.pulls || 0);
@@ -669,7 +693,7 @@ async function renderProject(name, tab){
   let html = '<div class="crumbs"><a href="/" data-link>← 项目与镜像</a></div>' +
     '<div class="phead"><h1>' + esc(p.title || p.name) + ' ' +
       (isRepo ? '<span class="badge repo">仅镜像</span>' : (p.published ? '' : '<span class="badge warn">未发布</span>')) + '</h1>' +
-    '<div class="pname">' + esc(p.name) + '</div>' +
+    '<div class="pname">' + esc(p.name) + (p.owner ? ' · owner ' + esc(p.owner) : '') + '</div>' +
     '<p class="psum">' + esc(summary) + '</p>' +
     '<div class="badges">' + archs.map(a => '<span class="badge arch">' + esc(a) + '</span>').join('') +
       (isRepo ? '' : (p.status ? '<span class="badge st-' + esc(p.status) + '">' + esc(p.status) + '</span>' : '') +
@@ -688,8 +712,8 @@ async function renderProject(name, tab){
     '</div>' +
     '<div class="tabs">' +
       (isRepo
-        ? tabBtn('images', '镜像') + (isAdmin ? tabBtn('admin', '管理 / 补充文档') : '')
-        : tabBtn('readme','说明') + tabBtn('files','文件') + tabBtn('images','镜像') + tabBtn('deploy','部署') + (isAdmin ? tabBtn('admin','管理') : '')) +
+        ? tabBtn('images', '镜像') + (canManage ? tabBtn('admin', '管理 / 补充文档') : '')
+        : tabBtn('readme','说明') + tabBtn('files','文件') + tabBtn('images','镜像') + tabBtn('deploy','部署') + (canManage ? tabBtn('admin','管理') : '')) +
     '</div><div id="tabbody" class="tabbody"></div>';
   app.innerHTML = html;
   renderProjectTab(tab);
@@ -698,7 +722,7 @@ async function toggleStar(){
   if (!S.user) { toast('登录后才能点赞'); return; }
   if (!PJ) return;
   const cur = !!PJ.d.project.starred;
-  const r = await api('POST', '/api/v1/public/projects/' + encodeURIComponent(PJ.name) + '/star', { starred: !cur });
+  const r = await api('POST', '/api/v1/public/projects/' + projPath(PJ.name) + '/star', { starred: !cur });
   if (!r.ok) { toast(r.error?.message || '操作失败', true); return; }
   await renderProject(PJ.name, PJ.tab);
   toast(r.data.starred ? '已点赞' : '已取消点赞');
@@ -710,26 +734,29 @@ function renderProjectTab(tab){
   document.querySelectorAll('.tabs .tab').forEach(el => el.classList.toggle('active', el.dataset.tab === tab));
   const el = $('#tabbody'); if (!el) return;
   const isAdmin = S.user && S.user.role === 'admin';
+  const canManage = !!(S.user && (isAdmin || (PJ.d && PJ.d.project && PJ.d.project.can_manage)));
   if (tab === 'readme') el.innerHTML = tabReadme();
   else if (tab === 'files') el.innerHTML = tabFiles();
   else if (tab === 'images') el.innerHTML = tabImages();
-  else if (tab === 'deploy') { el.innerHTML = tabDeploy(); renderDeployFields(); }
-  else if (tab === 'admin') el.innerHTML = isAdmin ? adminTabHtml() : loginPrompt('管理项目');
+  else if (tab === 'deploy') { el.innerHTML = tabDeploy(); renderDeployFields(); if (PJ.deployResult) renderDeployResultBox(PJ.deployResult); }
+  else if (tab === 'admin') el.innerHTML = canManage ? adminTabHtml() : loginPrompt('管理项目');
 }
 function tabReadme(){
   const d = PJ.d, p = d.project, isAdmin = S.user && S.user.role === 'admin';
+  const canManage = !!(S.user && (isAdmin || p.can_manage));
   let html = '';
-  if (isAdmin && !p.readme_ok) {
+  if (canManage && !p.readme_ok) {
     html += '<div class="box warn"><b>README 校验未通过（项目未发布）</b><ul>' + (p.readme_errors || []).map(e => '<li>' + (e.line ? '第 ' + e.line + ' 行：' : '') + esc(e.message) + '</li>').join('') + '</ul></div>';
   }
   if (d.readme) html += '<div class="md">' + mdToHtml(d.readme) + '</div>';
-  else html += '<div class="box">还没有 readme.md' + (isAdmin ? '，去「管理」页签上传。' : '') + '</div>';
-  if (isAdmin && (p.readme_warnings || []).length) html += '<div class="box"><b>提示（不影响发布）</b><ul>' + p.readme_warnings.map(e => '<li>' + esc(e.message) + '</li>').join('') + '</ul></div>';
+  else html += '<div class="box">还没有 readme.md' + (canManage ? '，去「管理」页签上传。' : '') + '</div>';
+  if (canManage && (p.readme_warnings || []).length) html += '<div class="box"><b>提示（不影响发布）</b><ul>' + p.readme_warnings.map(e => '<li>' + esc(e.message) + '</li>').join('') + '</ul></div>';
   return html;
 }
-function fileURL(scope, path){ return '/api/v1/public/projects/' + encodeURIComponent(PJ.name) + '/files/' + encodeURIComponent(scope) + '/' + path.split('/').map(encodeURIComponent).join('/'); }
+function fileURL(scope, path){ return '/api/v1/public/projects/' + projPath(PJ.name) + '/files/' + encodeURIComponent(scope) + '/' + path.split('/').map(encodeURIComponent).join('/'); }
 function tabFiles(){
   const d = PJ.d, isAdmin = S.user && S.user.role === 'admin';
+  const canManage = !!(S.user && (isAdmin || d.project.can_manage));
   const groups = {};
   (d.files || []).forEach(f => { (groups[f.scope] = groups[f.scope] || []).push(f); });
   const scopes = ['common'].concat(Object.keys(groups).filter(s => s !== 'common').sort());
@@ -737,16 +764,16 @@ function tabFiles(){
   for (const sc of scopes) {
     const list = groups[sc]; if (!list) continue;
     html += '<h3 class="scope-h">' + esc(sc) + (sc === 'common' ? ' <span class="muted small">公共文件</span>' : '') + '</h3>';
-    html += '<table class="tbl"><thead><tr><th>路径</th><th>大小</th><th>SHA256</th>' + (isAdmin ? '<th>上传</th><th></th>' : '') + '</tr></thead><tbody>';
+    html += '<table class="tbl"><thead><tr><th>路径</th><th>大小</th><th>SHA256</th>' + (canManage ? '<th>上传</th><th></th>' : '') + '</tr></thead><tbody>';
     for (const f of list) {
       const url = fileURL(f.scope, f.path);
       html += '<tr><td><a href="' + url + '" target="_blank">' + esc(f.path) + '</a></td><td>' + fmtBytes(f.size) + '</td><td class="mono">' + esc((f.sha256 || '').slice(0, 12)) + '</td>';
-      if (isAdmin) html += '<td class="muted small">' + esc(f.uploader || '') + ' ' + fmtTime(f.uploaded_at) + '</td><td style="white-space:nowrap"><button class="btn small" onclick="openEditor(\'' + esc(f.scope) + '\',\'' + esc(f.path) + '\')">编辑</button> <button class="btn small danger" onclick="deleteFile(\'' + esc(f.scope) + '\',\'' + esc(f.path) + '\')">删除</button></td>';
+      if (canManage) html += '<td class="muted small">' + esc(f.uploader || '') + ' ' + fmtTime(f.uploaded_at) + '</td><td style="white-space:nowrap"><button class="btn small" onclick="openEditor(\'' + esc(f.scope) + '\',\'' + esc(f.path) + '\')">编辑</button> <button class="btn small danger" onclick="deleteFile(\'' + esc(f.scope) + '\',\'' + esc(f.path) + '\')">删除</button></td>';
       html += '</tr>';
     }
     html += '</tbody></table>';
   }
-  if (!html) html = '<div class="box">还没有上传任何文件' + (isAdmin ? '，去「管理」页签上传。' : '') + '</div>';
+  if (!html) html = '<div class="box">还没有上传任何文件' + (canManage ? '，去「管理」页签上传。' : '') + '</div>';
   return html;
 }
 function platformText(pf){ const os = pf.os || 'linux', arch = pf.architecture || 'unknown'; return pf.variant ? (os + '/' + arch + '/' + pf.variant) : (os + '/' + arch); }
@@ -754,8 +781,9 @@ function shellJoin(arr){ return (arr || []).map(x => (/[\s"'$\\]/.test(x) ? JSON
 function tabImages(){
   const d = PJ.d, tags = d.images || [];
   const isAdmin = S.user && S.user.role === 'admin';
+  const canManage = !!(S.user && (isAdmin || d.project.can_manage));
   const addr = d.registry_addr || repoAddr();
-  if (!tags.length) return '<div class="box">registry 里还没有同名仓库 <code>' + esc(PJ.name) + '</code> 的镜像 tag。' + (isAdmin ? ' 先去「管理」页签补充文档，或把镜像 push 上来。' : '') + '</div>';
+  if (!tags.length) return '<div class="box">registry 里还没有同名仓库 <code>' + esc(PJ.name) + '</code> 的镜像 tag。' + (canManage ? ' 先去「管理」页签补充文档，或把镜像 push 上来。' : '') + '</div>';
   let cur = tags.find(t => t.tag === PJ.imgTag);
   if (!cur) { cur = tags.find(t => t.tag === 'latest') || tags[tags.length - 1]; PJ.imgTag = cur.tag; }
   let html = '<p class="muted small">拉取地址：<code>' + esc(addr) + '/' + esc(PJ.name) + ':&lt;tag&gt;</code> · 匿名可拉取；推送需先 <code>docker login ' + esc(addr) + '</code>（用管理台账号密码或 API 令牌）。</p>';
@@ -802,12 +830,23 @@ function tabImages(){
 function tabDeploy(){
   const d = PJ.d, archs = d.deployable_archs || [];
   if (!archs.length) return '<div class="box warn">这个项目还没有任何架构上传 <code>docker-compose.yml</code>，无法生成部署命令。</div>';
+  const rp = PJ.deployRestart || 'unless-stopped';
+  const policies = [
+    ['unless-stopped', '除非手动停止，否则自动重启（推荐）'],
+    ['always', '总是自动重启（包括手动停止后）'],
+    ['on-failure', '容器异常退出时自动重启'],
+    ['no', '不自动重启']
+  ];
   return '<div class="deploy-form">' +
-    '<label>目标架构 <select id="dp-arch" onchange="renderDeployFields()"><option value="auto">自动识别（脚本运行时 uname -m）</option>' + archs.map(a => '<option value="' + esc(a) + '">' + esc(a) + '</option>').join('') + '</select></label>' +
+    '<label>目标架构 <select id="dp-arch" onchange="onDeployArchChange()"><option value="auto">自动识别（脚本运行时 uname -m）</option>' + archs.map(a => '<option value="' + esc(a) + '">' + esc(a) + '</option>').join('') + '</select></label>' +
     '<div id="dp-fields"></div>' +
+    '<div style="margin:12px 0 4px"><b>容器重启策略</b> <span class="muted small">部署完成后用 <code>docker update --restart=…</code> 应用到本次启动的容器</span></div>' +
+    '<div class="radio-group">' + policies.map(([v, desc]) =>
+      '<label class="radio-opt"><input type="radio" name="dp-restart" value="' + v + '"' + (v === rp ? ' checked' : '') + ' onchange="PJ.deployRestart=this.value;clearDeployResult()"><span><b>' + v + '</b><span class="muted">' + desc + '</span></span></label>').join('') + '</div>' +
     '<button class="btn primary" onclick="genDeploy()">生成部署命令</button>' +
     '<div id="dp-result"></div>' +
-    '<p class="muted small">生成的命令形如 <code>curl -fsSL ' + esc(location.origin) + '/d/&lt;随机id&gt; | sh</code>：在目标主机执行会写文件到 <code>/srv/' + esc(PJ.name) + '</code>（可用 DEPLOY_DIR 覆盖）、备份旧 .env、执行 docker compose pull 和 up -d。配置（含可能的敏感值）只存在这次命令里，不要外传命令。</p></div>';
+    '<p class="muted small">生成的是<b>自包含部署命令</b>（默认自动复制，也可下载 <code>.sh</code>）：贴到目标主机执行会创建 <code>/srv/' + esc(PJ.name) + '</code> 项目目录并写入部署文件（可用 <code>DEPLOY_DIR</code> 覆盖）、备份旧 .env、执行 docker compose pull 和 up -d，最后把本次启动的容器重启策略设为所选值。命令与脚本不落盘、服务端不保存；命令携带填好的配置（可能含敏感值），不要外传。</p>' +
+    '<p class="muted small">提示：重启策略通过 <code>docker update</code> 写在容器上，不改项目 compose 文件；若之后手工执行 <code>docker compose up -d</code> 重建容器，会按 compose 里的 restart 配置重新生效。</p></div>';
 }
 function deploySchema(arch){
   const d = PJ.d, schemas = d.env_schemas || {};
@@ -816,6 +855,11 @@ function deploySchema(arch){
   for (const a of (d.deployable_archs || [])) (schemas[a] || []).forEach(f => { if (!seen.has(f.key)) { seen.add(f.key); out.push(f); } });
   return out;
 }
+function clearDeployResult(){
+  if (PJ) PJ.deployResult = null;
+  const r = document.getElementById('dp-result'); if (r) r.innerHTML = '';
+}
+function onDeployArchChange(){ clearDeployResult(); renderDeployFields(); }
 function renderDeployFields(){
   const archEl = $('#dp-arch'); if (!archEl) return;
   const schema = deploySchema(archEl.value);
@@ -827,21 +871,53 @@ function renderDeployFields(){
 }
 async function genDeploy(){
   const arch = $('#dp-arch').value;
+  const checked = document.querySelector('input[name="dp-restart"]:checked');
+  const restartPolicy = checked ? checked.value : (PJ.deployRestart || 'unless-stopped');
+  PJ.deployRestart = restartPolicy;
   const values = {};
   document.querySelectorAll('#dp-fields input[data-key]').forEach(inp => { if (inp.value !== '') values[inp.dataset.key] = inp.value; });
-  const r = await api('POST', '/api/v1/public/projects/' + encodeURIComponent(PJ.name) + '/deploy-command', { arch: arch, values: values });
+  const r = await api('POST', '/api/v1/public/projects/' + projPath(PJ.name) + '/deploy-command', { arch: arch, values: values, restart_policy: restartPolicy });
   if (!r.ok) { toast(r.error?.message || '生成失败', true); return; }
-  $('#dp-result').innerHTML = '<div class="box ok"><b>部署命令已生成</b>' +
-    '<div class="cmdrow"><code id="dp-cmd">' + esc(r.data.command) + '</code><button class="btn small" onclick="copyText(document.getElementById(\'dp-cmd\'))">复制</button></div>' +
-    '<p class="muted small">脚本地址：' + esc(r.data.script_url) + ' · 在目标主机执行，无需登录；先在目标机 <code>docker login</code> 才能拉取私有推送的镜像。</p></div>';
+  PJ.deployResult = r.data;
+  renderDeployResultBox(r.data);
+  const ok = await tryCopy(r.data.command || '');
+  const copiedEl = document.getElementById('dp-copied');
+  if (copiedEl) copiedEl.textContent = ok ? '已自动复制到剪贴板' : '自动复制未成功，请点「复制命令」';
+  toast(ok ? '部署命令已生成并复制' : '部署命令已生成，请点「复制命令」', !ok);
+}
+function renderDeployResultBox(data){
+  const box = $('#dp-result'); if (!box) return;
+  const cmd = data.command || '';
+  box.innerHTML = '<div class="box ok"><b>部署命令已生成</b> <span id="dp-copied" class="muted small"></span>' +
+    '<textarea id="dp-cmd" class="cmdarea" readonly spellcheck="false" onclick="this.select()">' + esc(cmd) + '</textarea>' +
+    '<div class="cmdrow"><button class="btn small primary" onclick="copyDeployCmd()">复制命令</button>' +
+    '<button class="btn small" onclick="downloadDeployScript()">下载 .sh（' + esc(data.filename || 'deploy.sh') + '）</button>' +
+    '<span class="muted small">脚本 ' + fmtBytes(data.size || 0) + ' · 架构 ' + esc(data.arch || '') + ' · 重启策略 <code>' + esc(data.restart_policy || '') + '</code></span></div>' +
+    '<p class="muted small">在目标主机直接粘贴执行即可（无需登录）；若目标机拉镜像需要登录，先执行 <code>docker login ' + esc(repoAddr()) + '</code>。服务端不保存这份命令/脚本，关掉页面后只能靠你自己保留的脚本。</p></div>';
+}
+async function copyDeployCmd(){
+  const ta = document.getElementById('dp-cmd');
+  const cmd = (PJ && PJ.deployResult && PJ.deployResult.command) || (ta ? ta.value : '');
+  const ok = await tryCopy(cmd);
+  toast(ok ? '部署命令已复制' : '复制失败，请手动选中复制', !ok);
+}
+function downloadDeployScript(){
+  if (!PJ || !PJ.deployResult) return;
+  const blob = new Blob([PJ.deployResult.script || ''], { type: 'text/x-shellscript;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = PJ.deployResult.filename || 'deploy.sh';
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  toast('已开始下载 ' + (PJ.deployResult.filename || 'deploy.sh'));
 }
 
 // ---------- 项目：管理员操作 ----------
 async function renderProjectMissing(name){
-  PJ = { name: name, d: null, tab: 'admin' };
+  PJ = { name: name, d: null, tab: 'admin', deployRestart: 'unless-stopped', deployResult: null };
   $('#app').innerHTML = '<div class="crumbs"><a href="/" data-link>← 项目</a></div>' +
     '<div class="phead"><h1>' + esc(name) + ' <span class="badge warn">尚未创建</span></h1>' +
-    '<p class="muted">这个项目还不存在。上传第一个文件后自动创建；建议顺序：先传各架构文件（docker-compose.yml / env.example…），再传 <code>common/readme.md</code>。</p></div>' +
+    '<p class="muted">这个项目还不存在。上传第一个文件后自动创建；建议顺序：先传各架构文件（docker-compose.yml / env.example…），再传 <code>common/readme.md</code>。普通用户项目须位于 <code>&lt;用户名&gt;/&lt;项目名&gt;</code> 命名空间下。</p></div>' +
     '<div class="tabbody">' + adminTabHtml() + '</div>';
 }
 function adminTabHtml(){
@@ -867,6 +943,11 @@ function adminTabHtml(){
     '<div class="formrow"><input type="file" id="imp-file" accept=".gz,.tgz,.tar.gz,application/gzip"><button class="btn" onclick="importTar()">导入</button></div>' +
     '<p class="muted small">包内路径直接用 <code>&lt;scope&gt;/&lt;文件&gt;</code>，例如 <code>common/readme.md</code>、<code>amd64/docker-compose.yml</code>、<code>amd64/env.example</code>。本地打包：<code>tar -czf pkg.tar.gz -C 项目目录 common amd64</code>。整包先全部校验再写入，readme 不合规则整包拒绝。</p></div>';
   html += '<div class="panel"><div class="panel-head"><b>README 格式模板</b></div><pre class="codeblock">' + esc(readmeTemplate()) + '</pre></div>';
+  if (d) {
+    html += '<div class="panel" style="border-color:#ff818266"><div class="panel-head"><b>删除项目</b></div>' +
+      '<p class="muted small">会删除整个项目目录 <code>projects/' + esc(PJ.name) + '/</code>（文档文件、compose/env 等）以及 registry 里同名仓库 <code>' + esc(PJ.name) + '</code> 的全部 tag / manifest，并触发 GC 释放磁盘；不会删除 compose 里引用的其他共享镜像。删除前会弹出预览确认。</p>' +
+      '<button class="btn danger" onclick="openDeleteProject()">删除项目…</button></div>';
+  }
   return html;
 }
 function uploadScope(){
@@ -881,7 +962,7 @@ async function uploadFile(){
   if (!scope) return toast('填一下新架构名', true);
   if (!f) return toast('先选择文件', true);
   const path = ($('#up-path').value || '').trim() || f.name;
-  const r = await api('PUT', '/api/v1/projects/' + encodeURIComponent(PJ.name) + '/files/' + encodeURIComponent(scope) + '/' + path.split('/').map(encodeURIComponent).join('/'), f);
+  const r = await api('PUT', '/api/v1/projects/' + projPath(PJ.name) + '/files/' + encodeURIComponent(scope) + '/' + path.split('/').map(encodeURIComponent).join('/'), f);
   if (!r.ok) {
     if (r.error && r.error.code === 'readme_invalid' && r.error.details) { toast('README 校验未通过：' + r.error.details.map(e => e.message).join('；'), true); }
     else toast(r.error?.message || '上传失败', true);
@@ -894,7 +975,7 @@ async function importTar(){
   if (!PJ) return;
   const f = $('#imp-file').files[0];
   if (!f) return toast('先选择 tar.gz 文件', true);
-  const r = await api('POST', '/api/v1/projects/' + encodeURIComponent(PJ.name) + '/import', f);
+  const r = await api('POST', '/api/v1/projects/' + projPath(PJ.name) + '/import', f);
   if (!r.ok) {
     if (r.error && r.error.code === 'readme_invalid' && r.error.details) toast('README 校验未通过（整包未导入）：' + r.error.details.map(e => e.message).join('；'), true);
     else toast(r.error?.message || '导入失败', true);
@@ -905,7 +986,7 @@ async function importTar(){
 }
 async function deleteFile(scope, path){
   if (!confirm('确定删除 ' + scope + '/' + path + ' ？')) return;
-  const r = await api('DELETE', '/api/v1/projects/' + encodeURIComponent(PJ.name) + '/files/' + encodeURIComponent(scope) + '/' + path.split('/').map(encodeURIComponent).join('/'));
+  const r = await api('DELETE', '/api/v1/projects/' + projPath(PJ.name) + '/files/' + encodeURIComponent(scope) + '/' + path.split('/').map(encodeURIComponent).join('/'));
   if (!r.ok) return toast(r.error?.message || '删除失败', true);
   toast('已删除 ' + scope + '/' + path);
   await renderProject(PJ.name, PJ.tab);
@@ -914,7 +995,7 @@ async function openEditor(scope, path, prefill){
   if (!PJ) return;
   let text = prefill;
   if (text === undefined) {
-    text = await apiText('/api/v1/projects/' + encodeURIComponent(PJ.name) + '/files/' + encodeURIComponent(scope) + '/' + path.split('/').map(encodeURIComponent).join('/'));
+    text = await apiText('/api/v1/projects/' + projPath(PJ.name) + '/files/' + encodeURIComponent(scope) + '/' + path.split('/').map(encodeURIComponent).join('/'));
     if (text === null) return toast('读取文件失败', true);
   }
   showModal('<div class="modal"><div class="modal-head"><b>编辑 ' + esc(scope) + '/' + esc(path) + '</b><button class="btn small" onclick="closeModal()">关闭</button></div>' +
@@ -923,7 +1004,7 @@ async function openEditor(scope, path, prefill){
 }
 async function saveEditor(scope, path){
   const text = $('#editor-text').value;
-  const r = await api('PUT', '/api/v1/projects/' + encodeURIComponent(PJ.name) + '/files/' + encodeURIComponent(scope) + '/' + path.split('/').map(encodeURIComponent).join('/'), text);
+  const r = await api('PUT', '/api/v1/projects/' + projPath(PJ.name) + '/files/' + encodeURIComponent(scope) + '/' + path.split('/').map(encodeURIComponent).join('/'), text);
   if (!r.ok) {
     let msg = r.error?.message || '保存失败';
     if (r.error && r.error.code === 'readme_invalid' && r.error.details) msg += '\n' + r.error.details.map(e => (e.line ? '第 ' + e.line + ' 行：' : '') + e.message).join('\n');
@@ -932,6 +1013,101 @@ async function saveEditor(scope, path){
   }
   closeModal(); toast('已保存 ' + scope + '/' + path);
   if (!PJ.d) { await renderProject(PJ.name, 'admin'); } else { await renderProject(PJ.name, PJ.tab); }
+}
+
+// ---------- 我的项目 / 删除项目 ----------
+async function renderMyProjects(){
+  const app = $('#app');
+  if (!S.user) { app.innerHTML = loginPrompt('我的项目'); return; }
+  app.innerHTML = '<div class="crumbs"><a href="/" data-link>← 项目与镜像</a></div>' +
+    '<div class="phead"><h1>我的项目</h1><p class="muted">普通用户的个人项目位于 <code>&lt;用户名&gt;/&lt;项目名&gt;</code> 命名空间，镜像地址 <code>' + esc(repoAddr()) + '/' + esc(S.user.username) + '/&lt;项目名&gt;:&lt;tag&gt;</code>；普通用户只能推送自己命名空间下的镜像，管理员可管理/删除所有项目。</p></div>' +
+    '<div class="panel"><div class="panel-head"><b>新建项目</b></div><div class="formrow">' +
+      '<span class="mono">' + esc(S.user.username) + '/</span><input id="my-new-name" placeholder="项目名（小写字母/数字/._-，2~48 位）" style="min-width:240px" onkeydown="if(event.key===\'Enter\')createMyProject()">' +
+      '<button class="btn primary" onclick="createMyProject()">新建空项目</button>' +
+      '<span class="muted small">创建后可上传 compose、env.example、readme.md；也可以直接打开一个尚不存在的自己的项目名，上传第一个文件时自动创建。</span>' +
+    '</div><div id="my-create-msg" class="err-msg"></div></div>' +
+    '<div id="my-list">加载中…</div>';
+  await loadMyProjects();
+}
+async function loadMyProjects(){
+  const el = $('#my-list'); if (!el) return;
+  const r = await api('GET', '/api/v1/my/projects');
+  if (!r.ok) { el.innerHTML = '<div class="box err">' + esc(r.error?.message || '加载失败') + '</div>'; return; }
+  const list = r.data.projects || [];
+  if (!list.length) {
+    el.innerHTML = '<div class="box">还没有自己的项目。可以上方新建空项目，或推一个 <code>' + esc(repoAddr()) + '/' + esc(S.user.username) + '/项目名:tag</code> 镜像。</div>';
+    return;
+  }
+  el.innerHTML = '<p class="muted small" style="margin:0 0 8px">共 ' + list.length + ' 个项目</p><div class="grid">' + list.map(myProjectCard).join('') + '</div>';
+}
+function myProjectCard(p){
+  const target = projectURL(p.name);
+  const archs = allArchs(p);
+  const state = p.kind === 'repo' ? '<span class="badge repo">仅镜像</span>' : (p.published ? '' : '<span class="badge warn">未发布</span>');
+  const summary = p.kind === 'repo' ? '仅镜像仓库' : (p.summary || (p.readme_errors && p.readme_errors[0] ? p.readme_errors[0].message : '（还没有 summary）'));
+  return '<div class="card" onclick="go(\'' + target + '\')">' +
+    '<div class="card-top"><span class="ptitle">' + esc(p.title || p.name) + '</span><span>' + state + '</span></div>' +
+    '<div class="pname">' + esc(p.name) + ' · owner ' + esc(p.owner || '') + '</div>' +
+    '<div class="psum">' + esc(summary) + '</div>' +
+    '<div class="badges">' + archs.map(a => '<span class="badge arch">' + esc(a) + '</span>').join('') +
+      (p.has_repo && p.latest_tag ? '<span class="badge">tag ' + esc(p.latest_tag) + '</span>' : '') +
+      (p.has_repo && p.tag_count ? '<span class="badge">' + p.tag_count + ' tags</span>' : '') + '</div>' +
+    '<div class="card-foot"><span class="muted small">更新 ' + fmtTime(maxTimeStr(p.updated_at, p.repo_updated_at)) + '</span>' +
+      '<span><a class="btn small" href="' + target + '" data-link onclick="event.stopPropagation()">打开 / 管理</a> ' +
+      '<button class="btn small danger" onclick="event.stopPropagation();openDeleteProjectByName(\'' + esc(p.name) + '\')">删除</button></span></div></div>';
+}
+async function createMyProject(){
+  const inp = $('#my-new-name'), msg = $('#my-create-msg');
+  if (!inp) return;
+  const raw = (inp.value || '').trim().toLowerCase();
+  if (!raw) { msg.textContent = '请填写项目名'; return; }
+  if (raw.includes('/')) { msg.textContent = '这里只填项目名，不需要带用户名前缀'; return; }
+  if (!/^[a-z0-9][a-z0-9._-]{1,47}$/.test(raw) || raw.includes('..')) { msg.textContent = '项目名需小写字母或数字开头，可含 . _ -，长度 2~48'; return; }
+  const full = S.user.username + '/' + raw;
+  const r = await api('POST', '/api/v1/projects', { name: full });
+  if (!r.ok) { msg.textContent = r.error?.message || '创建失败'; return; }
+  toast('已创建项目 ' + r.data.project);
+  go(projectURL(r.data.project) + '?tab=admin');
+}
+function openDeleteProject(){ if (PJ && PJ.name) openDeleteProjectByName(PJ.name); }
+async function openDeleteProjectByName(name){
+  const r = await api('GET', '/api/v1/projects/' + projPath(name) + '/delete-preview');
+  if (!r.ok) { toast(r.error?.message || '读取删除预览失败', true); return; }
+  const d = r.data, files = d.files || {}, image = d.image || {};
+  DEL_PJ = d.project;
+  const items = files.items || [], tags = image.tags || [];
+  const fileList = items.length
+    ? '<ul class="muted small" style="margin:4px 0;columns:2">' + items.map(f => '<li><code>' + esc(f.scope + '/' + f.path) + '</code> ' + fmtBytes(f.size) + '</li>').join('') + '</ul>'
+    : '<span class="muted">无文档文件</span>';
+  const tagList = tags.length
+    ? '<div class="chip-list">' + tags.map(t => '<span class="badge">' + esc(t) + '</span>').join('') + '</div>'
+    : '<span class="muted">没有 tag</span>';
+  showModal('<div class="modal" style="width:min(680px,100%)"><div class="modal-head"><b>删除项目 ' + esc(d.project) + '</b><button class="btn small" onclick="closeModal()">关闭</button></div>' +
+    '<div class="box warn"><b>此操作不可恢复</b><ul class="small" style="margin:6px 0 0">' +
+      '<li>项目目录 <code>projects/' + esc(d.project) + '/</code> 下 <b>' + (files.count || 0) + '</b> 个文档文件（' + fmtBytes(files.bytes || 0) + '）将删除</li>' +
+      '<li>同名镜像仓库 <code>' + esc(d.project) + '</code> 的 <b>' + (image.tag_count || 0) + '</b> 个 tag（' + fmtBytes(image.size_bytes || 0) + '）及全部 manifest 将删除，并触发 GC 释放磁盘</li>' +
+      '<li>不会删除 compose 里引用的其他共享镜像</li></ul></div>' +
+    '<div class="panel"><div class="panel-head"><b>项目文档</b><span class="muted small">owner: ' + esc(d.owner || '') + '</span></div>' + fileList + '</div>' +
+    '<div class="panel"><div class="panel-head"><b>关联镜像 tag</b></div>' + tagList + '</div>' +
+    (d.image_warning ? '<div class="box warn">' + esc(d.image_warning) + '</div>' : '') +
+    (d.gc_running ? '<div class="box err">垃圾回收进行中，暂时不能删除，请等 GC 结束后再试。</div>' : '') +
+    '<div class="modal-foot"><button class="btn" onclick="closeModal()">取消</button>' +
+      '<button class="btn danger" id="del-proj-btn" onclick="confirmDeleteProject()"' + (d.can_delete ? '' : ' disabled') + '>确认删除项目</button></div></div>');
+}
+async function confirmDeleteProject(){
+  if (!DEL_PJ) return;
+  const name = DEL_PJ;
+  const btn = $('#del-proj-btn'); if (btn) btn.disabled = true;
+  const r = await api('DELETE', '/api/v1/projects/' + projPath(name));
+  if (!r.ok) {
+    if (btn) btn.disabled = false;
+    toast(r.error?.message || '删除失败', true);
+    return;
+  }
+  closeModal(); DEL_PJ = null;
+  toast('已删除项目 ' + r.data.project + '：文档 ' + r.data.files_deleted + ' 个，镜像 tag ' + r.data.tags_deleted + ' 个' + (r.data.gc_started ? '，GC 已启动' : ''));
+  if (location.pathname === '/my') await loadMyProjects();
+  else go(S.user && S.user.role === 'user' ? '/my' : '/');
 }
 
 // ---------- 仓库管理 ----------
@@ -1117,7 +1293,7 @@ async function renderUsers(){
   const users = r.data.users || [];
   let html = '<h1>用户</h1><div class="panel"><b>新建普通用户</b>（用户名小写字母开头，2~32 位；密码至少 8 位；邮箱可选，填了之后可用于邮箱找回密码）' +
     '<div class="formrow"><input id="nu-name" placeholder="用户名"><input id="nu-pw" type="password" placeholder="初始密码"><input id="nu-email" type="email" placeholder="邮箱（可选）"><button class="btn primary" onclick="createUser()">创建</button></div>' +
-    '<p class="muted small">普通用户：可查看仓库 / 项目、生成部署命令、管理自己的 API 令牌与密码；删 tag、GC、改项目文件、管用户、全站设置仅 admin。开放注册（全站设置里开启）进来的用户也是普通用户。</p></div>' +
+    '<p class="muted small">普通用户：可查看仓库 / 项目、拉取镜像、生成部署命令、在「我的项目」里创建/上传/删除自己的 <code>&lt;用户名&gt;/&lt;项目名&gt;</code> 项目、只推送自己命名空间下的镜像、管理自己的 API 令牌与密码；删任意 tag、GC、管用户、全站设置仅 admin。管理员可管理并删除所有项目（删除项目会级联清理文档目录、同名镜像仓库全部 tag/manifest 并触发 GC）。开放注册（全站设置里开启）进来的用户也是普通用户。</p></div>' +
     '<table class="tbl"><thead><tr><th>用户名</th><th>角色</th><th>邮箱</th><th>状态</th><th>创建时间</th><th>更新时间</th><th>操作</th></tr></thead><tbody>';
   for (const u of users) {
     html += '<tr><td><b>' + esc(u.username) + '</b></td><td>' + esc(u.role) + '</td>' +
@@ -1180,7 +1356,7 @@ async function renderTokens(){
       '<select id="tk-scope"><option value="full">full · 跟随我的角色权限</option><option value="read">read · 只读</option></select>' +
       '<select id="tk-days"><option value="30">30 天</option><option value="90" selected>90 天</option><option value="180">180 天</option></select>' +
       '<button class="btn primary" onclick="createToken()">创建</button></div>' +
-    '<p class="muted small">用法：<code>curl -H "Authorization: Bearer rak_…" ' + esc(location.origin) + '/api/v1/me</code>；也可以把令牌当作 <code>docker login</code> 的密码（full 才能 push）。明文只在创建时显示一次。到期自动失效；作废后记录保留。</p></div>' +
+    '<p class="muted small">用法：<code>curl -H "Authorization: Bearer rak_…" ' + esc(location.origin) + '/api/v1/me</code>；也可以把令牌当作 <code>docker login</code> 的密码（full 才能在权限范围内 push：普通用户仅能推自己用户名命名空间 <code>&lt;用户名&gt;/...</code> 的镜像，admin 不限）。明文只在创建时显示一次。到期自动失效；作废后记录保留。</p></div>' +
     '<table class="tbl"><thead><tr><th>名称</th>' + (isAdmin ? '<th>用户</th>' : '') + '<th>前缀</th><th>范围</th><th>创建</th><th>到期</th><th>最近使用</th><th>状态</th><th>操作</th></tr></thead><tbody>';
   for (const t of curTokens) {
     html += '<tr><td><b>' + esc(t.name) + '</b><div class="muted small mono">' + esc(t.id) + '</div></td>' +
@@ -1261,7 +1437,7 @@ async function renderSettings(){
     '<label class="small" style="display:flex;gap:6px;align-items:center;margin:6px 0"><input type="checkbox" id="st-regopen"' + (d.registration_open ? ' checked' : '') + '> 开放注册（允许访客自己注册普通用户，注册需要邮箱验证码）</label>' +
     '<label class="small">邮箱域名白名单（可选，逗号或空格分隔，如 <code>corp.com, corp.cn</code>；留空 = 不限制；填写后也放行其子域名）' +
     '<input id="st-domains" style="width:100%;margin-top:4px" value="' + esc((d.email_domains || []).join(', ')) + '" placeholder="corp.com, corp.cn"></label>' +
-    '<p class="muted small">新注册用户为普通用户（role=user）：可浏览仓库 / 项目、拉取镜像、生成部署命令、管理自己的令牌与密码；删 tag、GC、改项目文件、管用户、全站设置仍仅 admin。开启开放注册前必须先完整配置下面的邮件服务。</p></div>' +
+    '<p class="muted small">新注册用户为普通用户（role=user）：可浏览仓库 / 项目、拉取镜像、生成部署命令、管理自己的 <code>&lt;用户名&gt;/&lt;项目名&gt;</code> 项目并只向自己命名空间推送镜像、管理自己的令牌与密码；删任意 tag、GC、管用户、全站设置仍仅 admin。开启开放注册前必须先完整配置下面的邮件服务。</p></div>' +
     '<div class="panel"><div class="panel-head"><b>邮件服务（SMTP）</b>' + (d.smtp_ready ? '<span class="badge ok">已就绪</span>' : '<span class="badge warn">未配置完整</span>') + '</div><div class="formgrid">' +
     stField('st-sm-host', 'SMTP 主机', '如 smtp.example.com', sm.host, 'smtp.example.com') +
     '<label class="small">端口 <span class="muted">（留空按加密方式自动：none=25 / starttls=587 / ssl=465）</span><input id="st-sm-port" type="number" min="1" max="65535" value="' + (sm.port || '') + '" style="width:100%;margin-top:4px"></label>' +

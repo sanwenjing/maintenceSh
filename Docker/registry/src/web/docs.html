@@ -73,8 +73,8 @@ th { background:var(--bg); white-space:nowrap; }
 <table>
 <tr><th>调用方</th><th>怎么证明身份</th><th>能做什么</th></tr>
 <tr><td>匿名</td><td>不带凭据</td><td>看公开首页 / 公开项目详情与文件、<code>/docs</code>、全站公开信息 <code>GET /api/v1/site</code>（页脚数据）、生成部署命令（若未关闭匿名部署）、<code>docker pull</code>（匿名只读拉取）；开放注册时用邮箱验证码自助注册；SMTP 就绪时用邮箱验证码找回密码</td></tr>
-<tr><td>普通用户 <code>user</code></td><td>登录后的会话 Cookie（网页）或 API 令牌 <code>Authorization: Bearer rak_…</code></td><td>只读查看仓库 / 项目、生成部署命令、管理自己的令牌和密码、绑定 / 修改自己的邮箱（邮箱验证码）</td></tr>
-<tr><td>管理员 <code>admin</code></td><td>同上（管理员账号用户名固定为 <code>admin</code>）</td><td>以上全部 + 删除 tag / GC / 上传或删除项目文件 / 用户管理（含代设邮箱）/ 审计 / 全站设置（站点信息、备案号、开放注册、邮件服务）</td></tr>
+<tr><td>普通用户 <code>user</code></td><td>登录后的会话 Cookie（网页）或 API 令牌 <code>Authorization: Bearer rak_…</code></td><td>只读查看仓库 / 项目、拉取镜像、生成部署命令、管理自己的令牌和密码、绑定 / 修改自己的邮箱（邮箱验证码）；可创建/上传/编辑/删除自己的项目（命名空间 <code>&lt;用户名&gt;/&lt;项目名&gt;</code>，目录 <code>projects/&lt;用户名&gt;/&lt;项目名&gt;/</code>），推送镜像仅限自己命名空间 <code>&lt;用户名&gt;/...</code></td></tr>
+<tr><td>管理员 <code>admin</code></td><td>同上（管理员账号用户名固定为 <code>admin</code>）</td><td>以上全部 + 管理并删除任意项目（含历史单段项目）、推送任意仓库镜像、删除 tag / GC / 用户管理（含代设邮箱）/ 审计 / 全站设置（站点信息、备案号、开放注册、邮件服务）</td></tr>
 <tr><td>Docker 客户端</td><td><code>docker login</code>（账号密码 = 管理台账号密码，或 API 令牌当密码）</td><td>匿名只能 pull；登录后可 push / pull（<code>delete</code> 权限不发 Doker 客户端）</td></tr>
 </table>
 <div class="note">API 令牌：<code>POST /api/v1/tokens</code> 创建，明文形如 <code>rak_…</code>，<b>只在创建响应里出现一次</b>，服务端只存 sha256。scope 为 <code>full</code>（跟随用户角色）或 <code>read</code>（只读，不能调用任何写接口，也不能 push）。有效期 30 / 90 / 180 天，到期是算出来的（<code>state: expired</code>）。</div>
@@ -100,8 +100,9 @@ curl -s -X PUT -H "Authorization: Bearer $TK" --data-binary @docker-compose.yml 
 
 # 5) 生成部署命令（arch 可选 amd64/armv7/arm64 或 auto）
 curl -s -X POST $BASE/api/v1/projects/fs-pbx/deploy-command -H "Authorization: Bearer $TK" \
-  -H 'Content-Type: application/json' -d '{"arch":"amd64","values":{"APP_PORT":"8080"}}'
-# → {"ok":true,"data":{"command":"curl -fsSL http://…/d/3f2a… | sh", …}}</code></pre>
+  -H 'Content-Type: application/json' -d '{"arch":"amd64","values":{"APP_PORT":"8080"},"restart_policy":"unless-stopped"}'
+# → {"ok":true,"data":{"project":"fs-pbx","arch":"amd64","restart_policy":"unless-stopped",
+#      "command":"printf '%s' '<base64脚本>' | base64 -d | sh","script":"#!/bin/sh\n…","filename":"fs-pbx-deploy.sh","size":…}}</code></pre>
 
 <h2 id="common">3. 通用约定</h2>
 <ul>
@@ -111,7 +112,7 @@ curl -s -X POST $BASE/api/v1/projects/fs-pbx/deploy-command -H "Authorization: B
 <li><b>时间</b>：RFC3339 带时区偏移（如 <code>2026-12-25T10:00:00+08:00</code>）。</li>
 <li><b>写操作（Cookie 会话）</b>：需要带 <code>X-Requested-With</code> 或同源 <code>Origin</code>/<code>Referer</code>（防 CSRF）；用 Bearer 令牌则不需要。</li>
 <li><b>只加不改</b>：字段只会新增，不会改名/删除；读接口忽略不认识的参数。</li>
-<li>文件下载类接口（<code>/files/…</code>、<code>/d/{id}</code>）直接返回原文，不套信封。</li>
+<li>文件下载类接口（<code>/files/…</code>）直接返回原文，不套信封。</li>
 </ul>
 
 <h2 id="auth">4. 登录 / 用户自身</h2>
@@ -130,31 +131,34 @@ curl -s -X POST $BASE/api/v1/projects/fs-pbx/deploy-command -H "Authorization: B
 </table>
 
 <h2 id="public">5. 公开站（免登录）</h2>
-<p>公开站展示<b>所有可公开内容</b>：README 校验通过且 visibility≠internal 的<b>有文档项目</b>，加上 registry 里有但还没上传文档的<b>仅镜像仓库</b>（自动生成卡片与详情页）。网页路由：<code>/</code> 首页（统一卡片、搜索、类型/架构/状态筛选、排序：最近更新/最多拉取/最多点赞/名称）、<code>/p/{名称}</code> 统一详情页（有文档项目：说明/文件/镜像/部署；仅镜像仓库：镜像元数据/拉取命令，管理员多一个「管理 / 补充文档」页签）、<code>/docs</code> 本文档、<code>/login</code>、<code>/register</code>（开放注册时）、<code>/forgot</code>（邮件服务就绪时）、<code>/recover</code>；管理员登录后在同一站内出现「仓库 / 用户 / 令牌 / 审计 / 全站设置」入口，没有单独的 /admin。<b>每一页底部都有统一页脚</b>（版本、底层 registry 版本、公开统计、服务状态点、API 文档链接与站点信息；admin 登录后额外显示磁盘剩余与上次 GC），由 <code>GET /api/v1/site</code> 填充，见第 13 节。</p>
+<p>公开站展示<b>所有可公开内容</b>：README 校验通过且 visibility≠internal 的<b>有文档项目</b>，加上 registry 里有但还没上传文档的<b>仅镜像仓库</b>（自动生成卡片与详情页）。网页路由：<code>/</code> 首页（统一卡片、搜索、类型/架构/状态筛选、排序：最近更新/最多拉取/最多点赞/名称）、<code>/p/{名称}</code> 统一详情页（名称可为单段 <code>web</code>，或命名空间 <code>alice/notes</code>；有文档项目：说明/文件/镜像/部署；仅镜像仓库：镜像元数据/拉取命令；所有者或管理员多一个「管理 / 补充文档」页签）、<code>/my</code> 我的项目（登录用户：新建/管理/删除自己的项目）、<code>/docs</code> 本文档、<code>/login</code>、<code>/register</code>（开放注册时）、<code>/forgot</code>（邮件服务就绪时）、<code>/recover</code>；管理员登录后在同一站内出现「仓库 / 用户 / 令牌 / 审计 / 全站设置」入口，没有单独的 /admin。<b>每一页底部都有统一页脚</b>（版本、底层 registry 版本、公开统计、服务状态点、API 文档链接与站点信息；admin 登录后额外显示磁盘剩余与上次 GC），由 <code>GET /api/v1/site</code> 填充，见第 13 节。</p>
 <table>
 <tr><th>方法与路径</th><th>说明</th></tr>
 <tr><td><span class="ep get">GET</span><code>/api/v1/site</code></td><td>页脚 / 站点公开信息（免登录）：站点名称、备案号、版权、提示、反馈方式、<code>registration_open</code>、<code>email_domains</code>、<code>smtp_ready</code>、<code>build</code>、<code>registry_version</code>、<code>registry_addr</code>、<code>stats{projects,repos,tags,storage_bytes}</code>、<code>status(ok|gc|degraded)</code>；带 admin 会话/令牌时额外返回 <code>admin{disk_free_bytes,disk_total_bytes,min_free_mb,gc{state,finished_at,freed_bytes},uptime_seconds}</code>。详见第 13 节</td></tr>
-<tr><td><span class="ep get">GET</span><code>/api/v1/public/projects?q=</code></td><td>公开卡片列表（项目 + 仅镜像仓库统一实体，详见第 15 节）：<code>name,title,summary,tags,archs,version,status,license,maintainer,updated_at,deployable,deployable_archs,published,kind,has_repo,tag_count,size,latest_tag,latest_digest,repo_updated_at,repo_archs,pulls,stars,starred,last_pull_at</code>。<code>q</code> 匹配 name/title/summary/tags/latest_tag/repo_archs/所有 tag</td></tr>
-<tr><td><span class="ep get">GET</span><code>/api/v1/public/projects/{name}</code></td><td>详情：<code>project</code>(同上 + readme_ok/readme_errors)、<code>kind</code>(project|repo)、<code>readme</code>(正文，已去掉 front matter 供页面渲染；仅镜像仓库为空)、<code>files</code>([{scope,path,size,sha256}])、<code>archs</code>([{name,has_compose,has_env,deployable,files}])、<code>env_schemas</code>({arch:[{key,default,comment}]})、<code>images</code>(registry 里同名仓库的 TagInfo 数组，含 platforms/archs/image 元数据)、<code>deployable_archs</code>、<code>registry_addr</code>、<code>engagement{pulls,stars,starred,last_pull_at}</code>。管理员登录后可读未发布项目</td></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/public/projects?q=</code></td><td>公开卡片列表（项目 + 仅镜像仓库统一实体，详见第 15 节）：<code>name,title,summary,tags,archs,version,status,license,maintainer,updated_at,deployable,deployable_archs,published,kind,owner,can_manage,has_repo,tag_count,size,latest_tag,latest_digest,repo_updated_at,repo_archs,pulls,stars,starred,last_pull_at</code>。<code>q</code> 匹配 name/title/summary/tags/latest_tag/repo_archs/所有 tag</td></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/public/projects/{name}</code></td><td>详情：<code>project</code>(同上 + readme_ok/readme_errors)、<code>kind</code>(project|repo)、<code>readme</code>(正文，已去掉 front matter 供页面渲染；仅镜像仓库为空)、<code>files</code>([{scope,path,size,sha256}])、<code>archs</code>([{name,has_compose,has_env,deployable,files}])、<code>env_schemas</code>({arch:[{key,default,comment}]})、<code>images</code>(registry 里同名仓库的 TagInfo 数组，含 platforms/archs/image 元数据)、<code>deployable_archs</code>、<code>registry_addr</code>、<code>engagement{pulls,stars,starred,last_pull_at}</code>。管理员或项目所有者登录后可读未发布项目。<code>{name}</code> 是单个路径段：命名空间项目 <code>alice/notes</code> 在 API URL 中编码为 <code>alice%2Fnotes</code>；<code>owner</code> 为项目归属用户名（历史项目默认 <code>admin</code>），<code>can_manage</code> 表示当前登录者可管理该项目</td></tr>
 <tr><td><span class="ep get">GET</span><code>/api/v1/public/projects/{name}/files/{scope}/{path}</code></td><td>下载公开项目的某个文件（原文；<code>text/*</code>）。<code>{path}</code> 可含 <code>/</code></td></tr>
 <tr><td><span class="ep post">POST</span><code>/api/v1/public/projects/{name}/deploy-command</code></td><td>匿名可调（<code>ALLOW_ANON_DEPLOY=0</code> 时需登录）。见第 6 节</td></tr>
 <tr><td><span class="ep post">POST</span><code>/api/v1/public/projects/{name}/star</code></td><td>登录用户点赞 / 取消点赞（会话需 CSRF，令牌需 full）。body <code>{"starred":true|false}</code> → <code>{"name","starred","stars"}</code>。见第 15 节</td></tr>
-<tr><td><span class="ep get">GET</span><code>/d/{id}</code></td><td>取部署脚本原文（<code>text/x-shellscript</code>），<code>curl -fsSL …/d/{id} | sh</code></td></tr>
+<tr><td>命名空间项目</td><td>路径里的 <code>{name}</code> 为单个路径段，<code>alice/notes</code> 在 API URL 中编码为 <code>alice%2Fnotes</code>（页面地址仍是 <code>/p/alice/notes</code>）</td></tr>
 </table>
 
 <h2 id="deploy">6. 部署命令</h2>
-<p>管理端<b>不</b> SSH 到目标机：只生成一条带随机 id 的命令，目标机执行即可。</p>
+<p>管理端<b>不</b> SSH 到目标机：生成一份<b>自包含部署命令</b>（以及同一份脚本正文），页面默认自动复制命令，也可下载 <code>.sh</code>，贴到目标机执行即可。0.3 起<b>不保存部署档案</b>：不再有 <code>GET/DELETE /api/v1/deploy-profiles</code>，旧的 <code>GET /d/{id}</code> 已移除（404）；命令/脚本只在本次响应里返回，服务端不落盘。</p>
 <pre><code>POST /api/v1/public/projects/{name}/deploy-command      # 匿名可调（未关闭匿名部署时）
 POST /api/v1/projects/{name}/deploy-command             # 登录用户 / 令牌
+# 命名空间项目：路径里的 {name} 编码为 alice%2Fnotes，例如 /api/v1/public/projects/alice%2Fnotes/deploy-command
 Content-Type: application/json
 
-{"arch":"amd64", "values":{"APP_PORT":"9090"}}
+{"arch":"amd64", "values":{"APP_PORT":"9090"}, "restart_policy":"unless-stopped"}
 # arch 可省略或 "auto"：脚本运行时按 uname -m 识别架构（x86_64→amd64, armv7l→armv7, aarch64→arm64），选 auto 时脚本内嵌所有可部署架构
 # values 的 key 必须来自所选架构的 env.example；缺省用默认值
-→ 200 {"ok":true,"data":{"id":"…","project":"fs-pbx","arch":"amd64",
-        "command":"curl -fsSL http://<host>:8080/d/<id> | sh","script_url":"http://<host>:8080/d/<id>"}}</code></pre>
-<p>脚本行为：检查 <code>uname -m</code>（固定架构不匹配会警告并 5 秒后继续）→ <code>mkdir -p ${DEPLOY_DIR:-/srv/&lt;项目&gt;}</code> → 备份已有 <code>.env</code> → 用 base64 写入 common + 该架构全部文件及渲染好的 <code>.env</code> → <code>docker compose pull &amp;&amp; docker compose up -d</code>（兼容旧 <code>docker-compose</code>）。目标机需要能拉取镜像（私有推送的镜像要先 <code>docker login</code>）。</p>
-<p>部署档案（生成过的命令）存在服务端：<span class="ep get">GET</span><code>/api/v1/deploy-profiles</code>（admin）列出，<span class="ep del">DELETE</span><code>/api/v1/deploy-profiles/{id}</code>（admin）删除（删除后 <code>/d/{id}</code> 404）。<code>/d/{id}</code> 本身不需要登录，谁拿到命令都能部署，请当作凭据保管。</p>
+# restart_policy 可省略，默认 unless-stopped；可选 always / on-failure / no
+→ 200 {"ok":true,"data":{"project":"fs-pbx","arch":"amd64","restart_policy":"unless-stopped",
+        "command":"printf '%s' '<base64脚本>' | base64 -d | sh",
+        "script":"#!/bin/sh\n…","filename":"fs-pbx-deploy.sh","size":1234}}</code></pre>
+<p>脚本行为：检查 <code>uname -m</code>（固定架构不匹配会警告并 5 秒后继续）→ <code>mkdir -p ${DEPLOY_DIR:-/srv/&lt;项目&gt;}</code>（自动创建项目文件夹，命名空间项目为 <code>/srv/&lt;用户名&gt;/&lt;项目名&gt;</code>）→ 备份已有 <code>.env</code> → 用 base64 写入 common + 该架构全部文件及渲染好的 <code>.env</code> → <code>docker compose pull</code> + <code>docker compose up -d</code>（兼容旧 <code>docker-compose</code>）→ 对本次启动的容器执行 <code>docker update --restart=&lt;restart_policy&gt; $($DC ps -q)</code>。重启策略只写在运行中的容器上，不改项目 compose 文件；之后手工 <code>docker compose up -d</code> 重建容器时，会重新按 compose 里的 <code>restart</code> 配置生效。目标机需要能拉取镜像（私有推送的镜像要先 <code>docker login</code>）。</p>
+<p>命令/脚本里包含填写的配置值，可能含敏感信息，请当作凭据保管；服务端不保存，关掉页面后只能靠你自己保留的命令或下载的脚本。</p>
 
 <h2 id="registry">7. 镜像仓库管理</h2>
 <p>都是登录用户可读、admin 可写。仓库名即 registry 的 repository（如 <code>fs-pbx</code>）。</p>
@@ -186,25 +190,36 @@ Content-Type: application/json
 
 <h2 id="projects">8. 项目文件</h2>
 <p>每个项目 = 一套部署文件，按 <code>&lt;scope&gt;/&lt;path&gt;</code> 存放：<code>common/</code> 放公共文件（<code>readme.md</code> 等），<code>&lt;架构&gt;/</code> 放该架构文件（<code>docker-compose.yml</code>、<code>env.example</code>、<code>Dockerfile</code>、任意配套文件），架构名如 <code>amd64</code>、<code>armv7</code>、<code>arm64</code>。约束：单文件 ≤ 2MB、项目总计 ≤ 10MB / ≤ 100 个文件、只接受普通文件、路径段 <code>[A-Za-z0-9._@+-]</code>（不能以 <code>.</code> 开头）、<b>禁止 <code>.env</code></b>（用 <code>env.example</code> 作模板）、拒绝 <code>..</code> 与绝对路径。</p>
+<p><b>项目归属与命名空间（0.3）</b>：普通用户的项目放在 <code>&lt;用户名&gt;/&lt;项目名&gt;</code> 命名空间（目录 <code>projects/&lt;用户名&gt;/&lt;项目名&gt;/</code>，镜像 <code>repo.local.com/&lt;用户名&gt;/&lt;项目名&gt;:&lt;tag&gt;</code>，页面 <code>/p/&lt;用户名&gt;/&lt;项目名&gt;</code>）；历史 / 管理员单段项目（如 <code>web</code>）保留。归属记录在项目元数据 <code>project.json</code> 的 <code>owner</code> 字段，旧项目缺省视为 <code>admin</code>。普通用户只能管理/删除自己的项目且只能推送自己命名空间下的镜像；管理员可管理并删除所有项目。API 中 <code>{name}</code> 是单个路径段，命名空间项目要把 <code>/</code> 编码为 <code>%2F</code>（如 <code>/api/v1/projects/alice%2Fnotes/files</code>）；页面地址仍是 <code>/p/alice/notes</code>。</p>
 <table>
 <tr><th>方法与路径</th><th>权限</th><th>说明</th></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/my/projects</code></td><td>登录用户</td><td>自己的项目（含未发布、仅镜像项目），返回 <code>{"projects":[…],"total":n}</code>，结构同 PublicProject（<code>owner</code> 为本人）</td></tr>
+<tr><td><span class="ep post">POST</span><code>/api/v1/projects</code></td><td>登录用户</td><td>新建空项目。普通用户 body <code>{"name":"notes"}</code>（只填项目名，自动加 <code>&lt;用户名&gt;/</code> 前缀；也可传完整 <code>&lt;用户名&gt;/&lt;项目名&gt;</code>）；admin 传合法完整名。已存在返回 409 <code>conflict</code>；成功 201 <code>{"project","owner"}</code></td></tr>
 <tr><td><span class="ep get">GET</span><code>/api/v1/projects</code></td><td>admin</td><td>所有项目（含未发布、未通过校验的），结构同 PublicProject，多个 <code>readme_errors/readme_warnings</code></td></tr>
-<tr><td><span class="ep get">GET</span><code>/api/v1/projects/{name}/files</code></td><td>admin</td><td><code>[{scope,path,size,sha256,uploader,uploaded_at}]</code></td></tr>
-<tr><td><span class="ep put">PUT</span><code>/api/v1/projects/{name}/files/{scope}/{path}</code></td><td>admin</td><td>body = 文件原样字节（不是 multipart，也不是 JSON）。幂等；不存在则自动建项目 / 架构目录。返回 <code>{"file":{…}}</code>。<b>若为 <code>common/readme.md</code>：先校验，不过返回 400 <code>readme_invalid</code> + <code>details:[{line,field,message}]</code> 且不保存</b>；通过返回 <code>{"file":…,"readme":{ok,meta,warnings}}</code></td></tr>
-<tr><td><span class="ep get">GET</span><code>/api/v1/projects/{name}/files/{scope}/{path}</code></td><td>admin</td><td>下载原文</td></tr>
-<tr><td><span class="ep del">DELETE</span><code>/api/v1/projects/{name}/files/{scope}/{path}</code></td><td>admin</td><td>删除单个文件</td></tr>
-<tr><td><span class="ep post">POST</span><code>/api/v1/projects/{name}/import</code></td><td>admin</td><td>body = tar.gz 原样字节。包内路径 <code>&lt;scope&gt;/&lt;file&gt;</code>（如 <code>common/readme.md</code>、<code>amd64/docker-compose.yml</code>）；整包带 <code>&lt;项目名&gt;/</code> 目录一起打也兼容（自动剥掉第一层）。整包先全部校验再写；含 <code>common/readme.md</code> 时校验不过整包拒绝（400 <code>readme_invalid</code>）。返回 <code>{"imported":n,"files":[…]}</code></td></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/projects/{name}/files</code></td><td>项目所有者 / admin</td><td><code>[{scope,path,size,sha256,uploader,uploaded_at}]</code>；返回 <code>{"project","owner","files":[…]}</code></td></tr>
+<tr><td><span class="ep put">PUT</span><code>/api/v1/projects/{name}/files/{scope}/{path}</code></td><td>项目所有者 / admin</td><td>body = 文件原样字节（不是 multipart，也不是 JSON）。幂等；不存在则自动建项目 / 架构目录（普通用户仅限自己命名空间，新项目 owner 记为当前用户）。返回 <code>{"file":{…}}</code>。<b>若为 <code>common/readme.md</code>：先校验，不过返回 400 <code>readme_invalid</code> + <code>details:[{line,field,message}]</code> 且不保存</b>；通过返回 <code>{"file":…,"readme":{ok,meta,warnings}}</code>。非所有者普通用户返回 403 <code>forbidden</code></td></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/projects/{name}/files/{scope}/{path}</code></td><td>项目所有者 / admin</td><td>下载原文</td></tr>
+<tr><td><span class="ep del">DELETE</span><code>/api/v1/projects/{name}/files/{scope}/{path}</code></td><td>项目所有者 / admin</td><td>删除单个文件</td></tr>
+<tr><td><span class="ep post">POST</span><code>/api/v1/projects/{name}/import</code></td><td>项目所有者 / admin</td><td>body = tar.gz 原样字节。包内路径 <code>&lt;scope&gt;/&lt;file&gt;</code>（如 <code>common/readme.md</code>、<code>amd64/docker-compose.yml</code>）；整包带 <code>&lt;项目名&gt;/</code>（命名空间项目也接受 <code>&lt;项目名&gt;/</code> 最后一段）目录一起打也兼容（自动剥掉第一层）。整包先全部校验再写；含 <code>common/readme.md</code> 时校验不过整包拒绝（400 <code>readme_invalid</code>）。返回 <code>{"imported":n,"files":[…]}</code></td></tr>
+<tr><td><span class="ep get">GET</span><code>/api/v1/projects/{name}/delete-preview</code></td><td>项目所有者 / admin</td><td>删除前预览：<code>{project,owner,files:{count,bytes,items:[{scope,path,size}]},image:{repo,tag_count,tags,size_bytes,repo_dir_exists},gc_running,can_delete,image_warning?}</code>；非所有者 403，GC 中 <code>can_delete:false</code></td></tr>
+<tr><td><span class="ep del">DELETE</span><code>/api/v1/projects/{name}</code></td><td>项目所有者 / admin</td><td><b>级联删除整个项目</b>：删除 <code>projects/{name}/</code> 整个目录（文档文件全部），删除 registry 同名仓库全部 tag、manifest 及未打 tag 的 revision，清理空仓库目录；若有 manifest 被删则异步启动 GC（<code>delete_untagged</code>）。不删除 compose 里引用的其他共享镜像。GC 正在进行返回 409 <code>conflict</code>；非所有者 403；返回 <code>{project,deleted,files_deleted,doc_bytes,tags_deleted,manifests_deleted,repo_removed,gc_started,cleanup_message?}</code></td></tr>
 </table>
-<p>上传示例：</p>
-<pre><code># 单文件
+<p>上传示例（普通用户用自己命名空间下的项目）：</p>
+<pre><code># 新建空项目（普通用户 alice → 实际项目 alice/notes）
+curl -s -X POST -H "Authorization: Bearer $TK" -H 'Content-Type: application/json' \
+  -d '{"name":"notes"}' "$BASE/api/v1/projects"
+# 单文件
 curl -s -X PUT -H "Authorization: Bearer $TK" --data-binary @readme.md \
-  "$BASE/api/v1/projects/fs-pbx/files/common/readme.md"
+  "$BASE/api/v1/projects/alice%2Fnotes/files/common/readme.md"
 curl -s -X PUT -H "Authorization: Bearer $TK" --data-binary @docker-compose.yml \
-  "$BASE/api/v1/projects/fs-pbx/files/amd64/docker-compose.yml"
+  "$BASE/api/v1/projects/alice%2Fnotes/files/amd64/docker-compose.yml"
 # 整包
 tar -czf pkg.tar.gz -C ./project common amd64
 curl -s -X POST -H "Authorization: Bearer $TK" --data-binary @pkg.tar.gz \
-  "$BASE/api/v1/projects/fs-pbx/import"</code></pre>
+  "$BASE/api/v1/projects/alice%2Fnotes/import"
+# 预览并删除项目（文档目录 + 同名镜像仓库）
+curl -s -H "Authorization: Bearer $TK" "$BASE/api/v1/projects/alice%2Fnotes/delete-preview"
+curl -s -X DELETE -H "Authorization: Bearer $TK" "$BASE/api/v1/projects/alice%2Fnotes"</code></pre>
 
 <h3>readme.md 格式规范（<code>common/readme.md</code>，UTF-8，≤ 64KB）</h3>
 <p>开头是 <code>---</code> 包裹的 front matter（每行 <code>key: value</code>，不支持行内注释），随后是正文，必须含 5 个非空 <code>##</code> 章节。</p>
@@ -269,7 +284,7 @@ maintainer: 维护人
 <p>令牌权限 = 用户角色 ∩ 令牌 scope（read 令牌不能调写接口、不能 push）。账号禁用 / 改密 / 删用户后其令牌立即失效（已签发的 docker token 最多再活 TOKEN_TTL 秒，默认 300）。</p>
 
 <h2 id="audit">11. 审计</h2>
-<p><span class="ep get">GET</span><code>/api/v1/audit?limit=100&amp;offset=0</code>（admin）→ <code>{"items":[{time,actor_type,actor_id,ip,action,result,detail}],"total","limit","offset"}</code>，最新在前。<code>actor_type</code>: human / key（令牌，actor_id 为令牌 id）/ recovery / anonymous。记录动作：auth_setup、login、change_password、recover、user_create/reset_password/status/delete、token_create/revoke/delete、delete_tags、gc_start、file_upload、file_delete、project_import、deploy_command、deploy_profile_delete、docker_login(失败)、<code>register</code>（自助注册）、<code>email_code</code>（发送邮箱验证码：detail 为 <code>register|reset|bind &lt;email&gt;</code>）、<code>password_reset_email</code>（邮箱找回密码成功）、<code>email_bind</code>（用户自己绑定/改邮箱）、<code>user_email_set</code>（admin 代设邮箱）、<code>site_update</code>（全站设置变更，detail 列出变更字段名，密码只记 <code>smtp.password(已更新)</code>）、<code>smtp_test</code>。不记密码 / 令牌明文 / 验证码。</p>
+<p><span class="ep get">GET</span><code>/api/v1/audit?limit=100&amp;offset=0</code>（admin）→ <code>{"items":[{time,actor_type,actor_id,ip,action,result,detail}],"total","limit","offset"}</code>，最新在前。<code>actor_type</code>: human / key（令牌，actor_id 为令牌 id）/ recovery / anonymous。记录动作：auth_setup、login、change_password、recover、user_create/reset_password/status/delete、token_create/revoke/delete、delete_tags、gc_start、file_upload、file_delete、project_create、project_import、project_delete、deploy_command、docker_login(失败)、<code>register</code>（自助注册）、<code>email_code</code>（发送邮箱验证码：detail 为 <code>register|reset|bind &lt;email&gt;</code>）、<code>password_reset_email</code>（邮箱找回密码成功）、<code>email_bind</code>（用户自己绑定/改邮箱）、<code>user_email_set</code>（admin 代设邮箱）、<code>site_update</code>（全站设置变更，detail 列出变更字段名，密码只记 <code>smtp.password(已更新)</code>）、<code>smtp_test</code>。不记密码 / 令牌明文 / 验证码。</p>
 
 <h2 id="docker">12. Docker 拉取与推送</h2>
 <p>registry 与元数据在同一端口体系：<code>5000</code> 是 Docker Registry HTTP API（<code>/v2/</code>），鉴权用 Bearer token：<code>realm=http://&lt;本服务&gt;:8080/auth/token</code>、<code>service=registry-admin</code>、<code>issuer=registry-admin</code>，签名公钥证书在数据目录（<code>signing.crt</code>，registry 配置 <code>rootcertbundle</code> 指向它）。</p>
@@ -277,7 +292,7 @@ maintainer: 维护人
 <tr><th>场景</th><th>行为</th></tr>
 <tr><td><b>匿名 pull</b></td><td>直接 <code>docker pull &lt;registry_addr&gt;/&lt;repo&gt;:&lt;tag&gt;</code>，无需登录；token 端点对匿名只发 <code>pull</code> scope（不含 catalog，未登录看不到仓库清单）</td></tr>
 <tr><td><b>docker login</b></td><td><code>docker login &lt;registry_addr&gt;</code>：用户名密码 = 管理台账号密码（任意有效用户），或 用户名任意 + 密码 = API 令牌 <code>rak_…</code>（read 令牌只能拉）。登录失败同样限速</td></tr>
-<tr><td><b>push</b></td><td>必须登录且令牌 scope=full（匿名 / read 令牌的 token 里没有 push 权限，registry 返回 <code>denied: requested access to the resource is denied</code>）</td></tr>
+<tr><td><b>push</b></td><td>必须登录且令牌 scope=full；<b>普通用户只能推送自己用户名命名空间下的仓库</b>（<code>&lt;用户名&gt;/...</code>），推其他仓库（含单段历史仓库）时 token 只授予 pull，registry 返回 <code>denied: requested access to the resource is denied</code>；admin 可推任意仓库。匿名 / read 令牌的 token 里没有 push 权限</td></tr>
 <tr><td><b>删除</b></td><td>Docker 客户端拿不到 delete 权限；删除只能走管理 API / 网页（<code>POST /api/v1/delete</code>）</td></tr>
 <tr><td><b>insecure registry</b></td><td>本服务是纯 HTTP（内网）：目标机 <code>/etc/docker/daemon.json</code> 需 <code>{"insecure-registries":["&lt;registry_addr&gt;"]}</code> 并重启 docker</td></tr>
 </table>

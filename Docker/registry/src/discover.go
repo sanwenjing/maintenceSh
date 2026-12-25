@@ -299,6 +299,9 @@ func (a *App) publicEntities(ctx *AuthCtx, includeUnpublished bool) []*PublicPro
 		if !pp.Published && !isAdmin {
 			continue
 		}
+		if ctx != nil {
+			pp.CanManage = a.canManageProject(ctx.User, name)
+		}
 		applyRepoFields(pp, idx, a.disc, viewer)
 		out = append(out, pp)
 		seen[name] = true
@@ -322,6 +325,9 @@ func (a *App) publicEntities(ctx *AuthCtx, includeUnpublished bool) []*PublicPro
 			e := &PublicProject{
 				Name: ri.Name, Title: ri.Name, Summary: "", Tags: []string{}, Archs: []string{},
 				Kind: "repo", Published: true, Visibility: "public",
+			}
+			if ctx != nil && ctx.User.Role == "admin" {
+				e.CanManage = true
 			}
 			applyRepoFields(e, idx, a.disc, viewer)
 			out = append(out, e)
@@ -374,7 +380,7 @@ func (a *App) handleAdminProjects(w http.ResponseWriter, r *http.Request, ctx *A
 }
 
 func (a *App) handlePublicStar(w http.ResponseWriter, r *http.Request, ctx *AuthCtx) {
-	name := r.PathValue("name")
+	name := pathProjectName(r)
 	var req struct {
 		Starred *bool `json:"starred"`
 	}
@@ -389,7 +395,7 @@ func (a *App) handlePublicStar(w http.ResponseWriter, r *http.Request, ctx *Auth
 		errJSON(w, http.StatusNotFound, "not_found", "项目或仓库不存在", nil)
 		return
 	}
-	if projExists && ctx.User.Role != "admin" {
+	if projExists && ctx.User.Role != "admin" && !a.canManageProject(ctx.User, name) {
 		pp, _, _ := a.projectPublic(name)
 		if !pp.Published && !repoExists {
 			errJSON(w, http.StatusNotFound, "not_found", "项目或仓库不存在", nil)

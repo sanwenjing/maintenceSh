@@ -2,7 +2,7 @@
 
 在官方 `registry:3` 镜像里加一个 Go 管理进程（纯标准库、单二进制、前端单页内嵌）：管镜像与 tag、删 tag 后跑 GC 真释放磁盘、按项目存 docker-compose / env.example / readme.md 等多架构部署文件、生成一键部署命令、带一个像 GitHub 公开仓库一样的公开项目首页、多用户 + API 令牌 + 内置 API 文档。
 
-镜像 `repo.local.com/registry-admin:0.2`，容器 `registry-admin`，目录 `/root/git/maintenceSh/Docker/registry/`。端口 `5000`（registry）/ `8080`（管理 API + 网页 + 文档）。
+镜像 `repo.local.com/registry-admin:0.3`，容器 `registry-admin`，目录 `/root/git/maintenceSh/Docker/registry/`。端口 `5000`（registry）/ `8080`（管理 API + 网页 + 文档）。
 
 ## 做什么 / 不做什么
 
@@ -11,11 +11,12 @@
 - 仓库/标签浏览（大小、层数、共享同一 digest 的其它 tag、创建时间）；删除 tag：同一 digest 只勾选部分 = 只 untag（其余 tag 照常可拉），全部勾选才删 manifest；随后可立即 GC 并按前后目录大小差报告 `freed_bytes`。
 - **空仓库清理（仅 admin）**：仓库列表「清理空仓库」按钮先列出 0 tag 仓库及其数据目录大小、残留 `_uploads` 文件；只有 catalog 中存在、实时无 tag 且 `_manifests/` 下没有任何文件的仓库才允许整目录删除，含未打 tag manifest 的标为跳过并给出原因。删除时与 GC 共用互斥锁并临时切只读，完成后恢复可写；支持批量 dry-run 和单个删除接口。
 - 多用户（固定 `admin` + 普通用户）、首启设置 admin 密码、PBKDF2 密码、恢复码（每次启动新码，只打 stdout，5 分钟、一次有效）、登录限速、会话、API 令牌（`rak_` 前缀、只存 sha256、full/read、30/90/180 天）、审计日志。
-- Registry 访问控制：匿名可 pull（token auth，仅发 pull 权限，不含 catalog）；push 需 `docker login`（管理台账号密码，或 API 令牌当密码；read 令牌只能拉）；Docker 客户端拿不到 delete 权限。
-- 项目文件：`common/`（readme.md 等）+ `<架构>/`（docker-compose.yml、env.example、Dockerfile…）；单文件 PUT、tar.gz 整包导入、编辑/删除；只存不构建。
+- Registry 访问控制：匿名可 pull（token auth，仅发 pull 权限，不含 catalog）；push 需 `docker login`（管理台账号密码，或 API 令牌当密码；read 令牌只能拉）；**普通用户只能推送自己用户名命名空间下的镜像（`<用户名>/...`）**，admin 可推任意仓库；Docker 客户端拿不到 delete 权限。
+- 项目文件与归属：`common/`（readme.md 等）+ `<架构>/`（docker-compose.yml、env.example、Dockerfile…）；单文件 PUT、tar.gz 整包导入、编辑/删除；只存不构建。普通用户有自己的项目：命名空间 `用户名/项目名`（目录 `projects/<用户名>/<项目名>/`，镜像 `repo.local.com/<用户名>/<项目名>:<tag>`），可在「我的项目」（`/my`）新建、上传/编辑/删除；历史/管理员单段项目保留，owner 缺省为 admin。项目所有者或 admin 可管理该项目；admin 可管理/删除所有项目。
+- 删除项目（所有者或 admin）：先 `delete-preview` 预览文档文件数/字节、同名 registry 仓库的 tag 数/标签/占用；确认后级联删除 `projects/<项目>/` 整个目录、同名仓库全部 tag/manifest 及未打 tag 的 revision、清理空仓库目录，并在有 manifest 被删时异步触发 GC；不删除 compose 引用的其他共享镜像。
 - `common/readme.md` 格式规范：front matter（format/title/summary/archs/license 必填，tags/version/status/visibility/maintainer/source 可选）+ 5 个必填 `##` 章节；上传即校验，不过不保存（400 + 行号/原因）；通过且 visibility≠internal 自动上公开首页。
-- 部署：网页/API 选架构（或 auto）+ 按 env.example 自动生成的表单填值 → 生成 `curl -fsSL …/d/<随机 id> | sh` 命令；脚本在目标机写文件（备份旧 .env）、`docker compose pull && up -d`。管理端**不** SSH 到目标机。
-- 公开站：`/`（统一发现页：有文档项目 + 仅镜像仓库自动卡片；搜索 name/title/summary/tags/标签/latest_tag/架构、类型/架构/状态筛选、排序 最近更新/最多拉取/最多点赞/名称）、`/p/<名称>`（统一详情页：有文档项目=说明/文件/镜像/部署；裸仓库=镜像元数据/拉取命令，管理员多「管理 / 补充文档」可上传 README 转正）、`/docs`（免登录可看的 API 文档）；登录入口在首页右上角，登录后同一站内出现 仓库 / 用户 / 令牌 / 审计 / 全站设置 / 项目管理。
+- 部署：网页/API 选架构（或 auto）+ 按 env.example 表单填值 + **容器重启策略单选（默认 `unless-stopped`，可选 `always` / `on-failure` / `no`）** → 生成**自包含部署命令**（`printf '%s' '<base64脚本>' | base64 -d | sh`，页面默认自动复制）并同时返回脚本正文（页面可下载 `.sh`）。**不保存部署档案、不落盘**：0.3 移除 `deploy-profiles` 存储/API 与 `/d/{id}`。脚本在目标机自动创建 `/srv/<项目>` 文件夹及部署文件（备份旧 .env）、`docker compose pull && up -d`，最后 `docker update --restart=<策略> $($DC ps -q)`。管理端**不** SSH 到目标机。
+- 公开站：`/`（统一发现页：有文档项目 + 仅镜像仓库自动卡片；搜索 name/title/summary/tags/标签/latest_tag/架构、类型/架构/状态筛选、排序 最近更新/最多拉取/最多点赞/名称）、`/p/<名称>`（名称支持 `alice/notes` 命名空间；统一详情页：有文档项目=说明/文件/镜像/部署；裸仓库=镜像元数据/拉取命令，所有者或管理员多「管理 / 补充文档」「删除项目」）、`/my`（登录用户「我的项目」：新建/打开/删除自己的项目）、`/docs`（免登录可看的 API 文档）；登录入口在首页右上角，登录后同一站内出现 我的项目 / 仓库 / 用户（admin）/ 令牌 / 审计 / 全站设置。
 - **发现页统计与镜像元数据**：登录用户可点赞 / 取消（一人一赞，匿名只看数）；拉取次数在 `/auth/token` 签发<b>纯 pull 授权</b>时按 `(repo, IP, 5 分钟)` 去重计数（push 令牌不计；近似“拉取会话数”，匿名与登录都算）；存 `ADMIN_DATA_DIR/discovery.json`（0600），仓库被删/GC 后下次 scan 自动清孤儿记录（纯文档项目与仍有 tag 的仓库的统计/点赞保留；只剩目录的空仓库不公开展示）。tag 额外解析 `platforms[]{os,architecture,variant,digest,size}`、`archs[]`、`image{created,architecture,os,variant,exposed_ports[],env[],entrypoint[],cmd[],working_dir,user}`（读镜像 config，带缓存），详情页展示 `docker pull --platform=…`、端口、入口命令、环境变量并支持一键复制。
 - **全站页脚**（主站所有页面 + `/docs`）：`registry-admin v版本 · commit · registry 底层版本 · ● 状态` + `N 个仓库（M 个有文档）· T 个镜像 Tag · 占用 X · API 文档`（无文档/无仓库时按实际只写存在的类型）及站点信息；admin 登录后额外显示磁盘剩余与上次 GC（时间 + 释放字节）。状态点：正常 / 垃圾回收中（暂停推送）/ 异常（registry 不可达或磁盘不足）。底层 registry 版本启动时执行 `/bin/registry --version` 解析。
 - **全站设置**（顶栏「全站设置」→ `/settings`，仅 admin）：站点名称（顶栏品牌 + 浏览器标题）、工信部备案号（页脚链接 beian.miit.gov.cn）、公安备案号（自动抽数字生成 beian.mps.gov.cn 查询链接）、版权/主办单位、合规提示、反馈方式（均留空不显示）；开放注册总开关 + 邮箱域名白名单；邮件服务 SMTP（host/port/security=none|starttls|ssl/username/password/from_addr/from_name + 发送测试邮件）。存 `ADMIN_DATA_DIR/site.json`（0600，原子写），保存立即生效；**SMTP 密码只写不读**（GET 只回 `password_set`）。
@@ -43,14 +44,15 @@
 | GET | `/api/v1/repos/empty` | admin：列出所有 0 tag 仓库，标记 `deletable`、`manifest_files`、`upload_files`、`dir_bytes` 与跳过原因 |
 | POST | `/api/v1/repos/cleanup-empty` | admin：批量清理空仓库，body `{names?,dry_run?}`；返回逐仓库结果、`deleted`、`skipped`、`freed_bytes`、`readonly_restored`；与 GC 互斥，运行中返回 409 |
 | DELETE | `/api/v1/repos/{name}` | admin：单个删除空仓库；有 tag 或含未打 tag manifest 返回 409 `not_empty`，不存在 404 |
-| GET | `/api/v1/public/projects` `/public/projects/{name}` `/public/projects/{name}/files/{scope}/{path}` | 公开统一实体列表（项目 + 裸仓库，含 pulls/stars/starred/latest_tag/kind/has_repo 等）/ 详情（含 images 元数据、engagement、kind）/ 文件原文 |
+| GET | `/api/v1/public/projects` `/public/projects/{name}` `/public/projects/{name}/files/{scope}/{path}` | 公开统一实体列表（项目 + 裸仓库，含 owner/can_manage/pulls/stars/starred/latest_tag/kind/has_repo 等）/ 详情（含 images 元数据、engagement、kind）/ 文件原文；`{name}` 是单路径段，命名空间项目 `alice/notes` 在 URL 中编码为 `alice%2Fnotes` |
 | POST | `/api/v1/public/projects/{name}/star` | 登录用户点赞 / 取消点赞，body `{"starred":true\|false}` |
-| POST | `/api/v1/public/projects/{name}/deploy-command` `/projects/{name}/deploy-command` | 匿名（可关）/ 登录，生成部署命令，`{arch,values}` |
-| GET | `/d/{id}` | 部署脚本原文（`text/x-shellscript`），不需登录 |
-| GET | `/api/v1/projects` `/projects/{name}/files` | admin：全部项目（含未发布+校验错误）/ 文件清单 |
-| PUT / GET / DELETE | `/api/v1/projects/{name}/files/{scope}/{path}` | admin：上传（raw body，≤2MB）/ 下载 / 删除；`common/readme.md` 上传即校验 |
-| POST | `/api/v1/projects/{name}/import` | admin：tar.gz 整包导入（路径 `common/…`、`amd64/…`），整包先校验后写 |
-| GET / DELETE | `/api/v1/deploy-profiles` `/deploy-profiles/{id}` | admin：已生成的部署档案列表 / 删除 |
+| POST | `/api/v1/public/projects/{name}/deploy-command` `/projects/{name}/deploy-command` | 匿名（可关）/ 登录，生成自包含部署命令，`{arch,values,restart_policy?}`（默认 unless-stopped）；不落盘；返回 `command/script/filename/size` |
+| GET | `/api/v1/my/projects` | 登录用户：自己的项目（含未发布、仅镜像项目） |
+| POST | `/api/v1/projects` | 登录用户：新建空项目（普通用户自动加 `<用户名>/` 前缀；admin 可传完整合法名）；201 / 409 |
+| GET | `/api/v1/projects` `/projects/{name}/files` | admin：全部项目（含未发布+校验错误）/ 所有者或 admin：文件清单 |
+| PUT / GET / DELETE | `/api/v1/projects/{name}/files/{scope}/{path}` | 所有者或 admin：上传（raw body，≤2MB）/ 下载 / 删除；`common/readme.md` 上传即校验；普通用户仅限自己命名空间 |
+| POST | `/api/v1/projects/{name}/import` | 所有者或 admin：tar.gz 整包导入（路径 `common/…`、`amd64/…`），整包先校验后写 |
+| GET / DELETE | `/api/v1/projects/{name}/delete-preview` `/projects/{name}` | 所有者或 admin：删除前预览（文档数/字节、tag 数/标签/占用）/ 确认后级联删除文档目录 + 同名镜像仓库全部 tag/manifest/revision、清理空仓库目录并触发 GC；GC 中 409，非所有者 403 |
 | GET / POST | `/api/v1/users` `/users/{u}/reset-password` `/users/{u}/status` `DELETE /users/{u}` | admin：普通用户管理（创建/重置密码/禁用/删除） |
 | GET / POST | `/api/v1/tokens` `/tokens/{id}/revoke` `DELETE /tokens/{id}` | API 令牌（明文只显示一次；删除只对已作废开放） |
 | GET | `/api/v1/audit?limit=&offset=` | admin：审计（最新在前，不记密码/令牌明文） |
@@ -61,14 +63,14 @@
 | POST | `/api/v1/auth/forgot-password/send-code` `/auth/forgot-password/reset` | 匿名：发重置验证码（统一回同一句话防枚举）/ 验证码 + 新密码重置（清会话 + 作废全部令牌）；审计 `email_code` / `password_reset_email` |
 | POST | `/api/v1/me/email/send-code` `/me/email` | 登录用户：发绑定验证码 / 验证码确认绑定或修改自己的邮箱；审计 `email_code` / `email_bind` |
 | POST | `/api/v1/users/{u}/email` | admin：直接代设（`{"email":"a@b.com"}`）或清空（`{"email":""}`）某用户邮箱；审计 `user_email_set` |
-| GET | `/auth/token` | distribution token auth 的 realm：匿名只发 pull，登录后发 pull,push（read 令牌只 pull） |
+| GET | `/auth/token` | distribution token auth 的 realm：匿名只发 pull，登录后发 pull,push（read 令牌只 pull；普通用户仅对自己命名空间 `<用户名>/...` 的仓库发 push，admin 不限） |
 
 ## 目录与挂载
 
 | 宿主机 | 容器内 | 读写 | 内容 |
 |---|---|---|---|
 | `${REGISTRY_HOST_DIR:-/srv/registry-admin/registry}` | `/var/lib/registry` | 读写 | registry 镜像层 / manifests（官方 distribution 存储布局）；已有数据目录可直接指向原路径 |
-| `${ADMIN_HOST_DIR:-/srv/registry-admin/admin}` | `/var/lib/registry-admin` | 读写 | `users.json`、`sessions.json`、`tokens.json`、`audit.jsonl`、`site.json`（全站设置/邮件配置，0600）、`signing.key`（0600）/`signing.crt`（token 签名，registry 的 rootcertbundle 指向它）、`projects/<项目>/…`、`deploy-profiles/<id>.json` |
+| `${ADMIN_HOST_DIR:-/srv/registry-admin/admin}` | `/var/lib/registry-admin` | 读写 | `users.json`、`sessions.json`、`tokens.json`、`audit.jsonl`、`site.json`（全站设置/邮件配置，0600）、`signing.key`（0600）/`signing.crt`（token 签名，registry 的 rootcertbundle 指向它）、`projects/<项目>/…`（命名空间项目为 `projects/<用户名>/<项目名>/…`，含 `project.json` 元数据/owner） |
 | 镜像内 `/etc/distribution/config.yml`、`config-readonly.yml` | 同左 | 启动时生成 | 管理进程按环境变量生成的两份 registry 配置（常规 / 只读） |
 
 ## 启动
@@ -88,14 +90,14 @@ Docker 客户端（目标机需把 `主机:5000` 加进 `insecure-registries`）
 ```bash
 docker pull <registry_addr>/<repo>:<tag>              # 匿名可拉
 docker login <registry_addr>                          # 账密 = 管理台账号，或 API 令牌当作密码
-docker push <registry_addr>/<repo>:<tag>              # 必须登录
+docker push <registry_addr>/<repo>:<tag>              # 必须登录；普通用户仅可推 <用户名>/... 仓库
 ```
 
 ## 配置（对应 env.example）
 
 | key | 默认 | 作用 |
 |---|---|---|
-| `PUBLIC_BASE_URL` | `http://127.0.0.1:8080` | 管理端对外地址：Docker token auth 的 realm、部署命令的 curl 地址。**必须改成浏览器/目标机真能访问的地址** |
+| `PUBLIC_BASE_URL` | `http://127.0.0.1:8080` | 管理端对外地址：Docker token auth 的 realm、生成部署命令的默认说明。**必须改成浏览器/目标机真能访问的地址** |
 | `PUBLIC_REGISTRY_ADDR` | 空 | registry 对外「主机:端口」，只用于页面显示 pull 命令；空则前端用当前主机名:5000 |
 | `REGISTRY_HOST_DIR` | `/srv/registry-admin/registry` | 宿主机上的 registry 数据目录（挂到 `/var/lib/registry`）；沿用已有 registry 数据时指向原目录 |
 | `ADMIN_HOST_DIR` | `/srv/registry-admin/admin` | 宿主机上的管理数据目录（挂到 `/var/lib/registry-admin`） |
@@ -127,7 +129,9 @@ docker push <registry_addr>/<repo>:<tag>              # 必须登录
 - **`--delete-untagged` 默认关**：勾选后会清掉没有 tag 引用的 manifest（含构建缓存类残留），有误删风险。
 - **令牌明文只显示一次**，服务端只存 sha256；丢了只能作废重建。
 - **账号禁用 / 改密后**，已经签发给 docker 客户端的 Bearer token 最多还能活 `TOKEN_TTL` 秒（默认 300s），不是立刻失效。
-- **部署命令是一次性凭据**：`/d/<id>` 不需登录，谁拿到命令谁就能在目标机部署；档案可在「仓库 → 部署档案」或 `DELETE /api/v1/deploy-profiles/{id}` 清理。命令里携带填好的配置（可能含敏感值），不要外传；密码类配置不会回显进 shell history。
+- **部署命令是一次性自包含凭据**：命令/脚本不落盘、服务端不保存（0.3 已移除部署档案与 `/d/{id}`），谁拿到命令或下载的 `.sh` 谁就能在目标机部署。命令里携带填好的配置（可能含敏感值），不要外传；关掉页面后只能靠你自己保留的命令或脚本。
+- **重启策略用 `docker update` 写在容器上**：部署页单选（默认 `unless-stopped`），脚本在 `compose up -d` 后对本次启动的容器执行 `docker update --restart=<策略>`，不改项目 compose 文件；若之后手工执行 `docker compose up -d` 重建容器，会按 compose 文件里的 `restart` 原值重新生效。
+- **普通用户项目归属按命名空间隔离**：普通用户项目固定 `<用户名>/<项目名>`，只能创建/管理/删除自己的项目并只能推 `<用户名>/...` 镜像；admin 可管理/删除所有项目（含历史单段项目）。删除项目会同时删同名镜像仓库全部 tag/manifest/revision 并触发 GC，不检查其他 compose 是否引用同名镜像（同名即级联删，删前有预览确认）。
 - **项目文件不保存历史版本**，覆盖即覆盖；不解析 Dockerfile、不构建镜像（构建走你自己的 CI / `docker build`）。
 - **readme 渲染是自写极简 Markdown**（标题/列表/表格/代码块/链接），不支持图片、内嵌 HTML、脚本（防 XSS）。
 - **未做 OpenAPI 文件**：`/docs` 是手写并与实现同版内嵌的文档页；`/api/v1/openapi.json` 尚未提供。
@@ -135,5 +139,5 @@ docker push <registry_addr>/<repo>:<tag>              # 必须登录
 - **SMTP 密码明文存 `site.json`**（0600，容器内可读，接口只写不读）；`none` 加密仅适合内网中继，公网邮箱请用 `starttls` 或 `ssl`。
 - **admin 不参与邮箱找回**：即使绑定了邮箱也不会收到重置码（避免邮箱被盗后绕过恢复码）；admin 忘记密码只能走容器日志恢复码 `/recover`。
 - **邮箱域名白名单只约束注册**，不限制登录后绑定/修改邮箱和 admin 代设邮箱；白名单匹配同时放行子域名。
-- **开放注册的用户即普通用户**（只读仓库/项目、部署命令、自己的令牌与密码/邮箱），写操作与全站设置仍只有 admin。
+- **开放注册的用户即普通用户**（只读仓库/项目、部署命令、自己的令牌/密码/邮箱，并可创建/管理/删除自己的 `<用户名>/<项目名>` 项目、只推自己命名空间镜像），删任意 tag、GC、管用户、全站设置仍只有 admin。
 - **单实例**：会话/限速/邮箱验证码/GC 状态都在进程内存 + 数据目录里，不能多副本同时跑同一份数据目录。

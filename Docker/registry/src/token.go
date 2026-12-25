@@ -151,7 +151,20 @@ func dockerError(w http.ResponseWriter, status int, code, msg string) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"errors": []map[string]string{{"code": code, "message": msg}}})
 }
 
-// handleDockerToken 是 distribution token auth 的 realm 端点：匿名只发 pull，登录后发 pull,push。
+// canPushRepo：admin 可推任意仓库；普通用户只能推自己用户名命名空间下的仓库（<username>/...）。
+func canPushRepo(user *User, repo string) bool {
+	if user == nil || repo == "" {
+		return false
+	}
+	if user.Role == "admin" {
+		return true
+	}
+	prefix := user.Username + "/"
+	return strings.HasPrefix(repo, prefix) && len(repo) > len(prefix)
+}
+
+// handleDockerToken 是 distribution token auth 的 realm 端点：匿名只发 pull，登录后发 pull,push
+//（普通用户 push 仅限自己命名空间 <用户名>/... 的仓库）。
 func (a *App) handleDockerToken(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	scopes := q["scope"]
@@ -215,16 +228,17 @@ func (a *App) handleDockerToken(w http.ResponseWriter, r *http.Request) {
 			act = strings.TrimSpace(act)
 			switch typ {
 			case "repository":
+				pushAllowed := allowPush && canPushRepo(user, name)
 				switch act {
 				case "pull":
 					addAct("pull")
 				case "push":
-					if allowPush {
+					if pushAllowed {
 						addAct("push")
 					}
 				case "*":
 					addAct("pull")
-					if allowPush {
+					if pushAllowed {
 						addAct("push")
 					}
 				}

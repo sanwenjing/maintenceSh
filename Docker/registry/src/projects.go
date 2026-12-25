@@ -33,11 +33,33 @@ var (
 	relSegRe      = regexp.MustCompile(`^[A-Za-z0-9_@+][A-Za-z0-9._@+-]*$`)
 )
 
-func validName(n string) error {
+func validProjectPart(n string) error {
 	if !projectNameRe.MatchString(n) || strings.Contains(n, "..") {
 		return errors.New("项目名不合法：小写字母或数字开头，可含 . _ -，长度 2~48")
 	}
 	return nil
+}
+
+// validName 接受历史/管理员的单段项目名（如 web），或普通用户的 <用户名>/<项目名>（如 alice/notes）。
+func validName(n string) error {
+	if n == "" || len(n) > 82 || strings.Contains(n, "..") {
+		return errors.New("项目名不合法：单段名，或 <用户名>/<项目名>（小写字母/数字/._-）")
+	}
+	parts := strings.Split(n, "/")
+	switch len(parts) {
+	case 1:
+		return validProjectPart(n)
+	case 2:
+		if !usernameRe.MatchString(parts[0]) {
+			return errors.New("项目命名空间不合法：应为 <用户名>/<项目名>，用户名为小写字母开头、可含数字/_/-")
+		}
+		if err := validProjectPart(parts[1]); err != nil {
+			return err
+		}
+		return nil
+	default:
+		return errors.New("项目名不合法：最多一层 <用户名>/<项目名>")
+	}
 }
 
 func validScope(s string) error {
@@ -83,6 +105,7 @@ type FileMeta struct {
 
 type ProjectMeta struct {
 	Name      string              `json:"name"`
+	Owner     string              `json:"owner,omitempty"`
 	CreatedAt string              `json:"created_at"`
 	UpdatedAt string              `json:"updated_at"`
 	Files     map[string]FileMeta `json:"files"`
@@ -107,13 +130,18 @@ func newProjectStore(adminDataDir string) *ProjectStore {
 }
 
 func (s *ProjectStore) metaPath(name string) string {
-	return filepath.Join(s.root, name, "project.json")
+	return filepath.Join(s.root, filepath.FromSlash(name), "project.json")
+}
+
+func (s *ProjectStore) dirPath(name string) string {
+	return filepath.Join(s.root, filepath.FromSlash(name))
 }
 
 func (s *ProjectStore) loadMetaLocked(name string) *ProjectMeta {
 	m := &ProjectMeta{Name: name, Files: map[string]FileMeta{}}
 	var disk ProjectMeta
 	if err := readJSONFile(s.metaPath(name), &disk); err == nil {
+		m.Owner = disk.Owner
 		m.CreatedAt = disk.CreatedAt
 		m.UpdatedAt = disk.UpdatedAt
 		if disk.Files != nil {
@@ -132,8 +160,8 @@ func (s *ProjectStore) Exists(name string) bool {
 	if validName(name) != nil {
 		return false
 	}
-	fi, err := os.Stat(filepath.Join(s.root, name))
-	return err == nil && fi.IsDir()
+	fi, err := os.Stat(s.metaPath(name))
+	return err == nil && !fi.IsDir()
 }
 
 func (s *ProjectStore) ListNames() []string {
@@ -142,20 +170,79 @@ func (s *ProjectStore) ListNames() []string {
 		return []string{}
 	}
 	out := []string{}
+	addIfProject := func(name string) {
+		if validName(name) != nil {
+			return
+		}
+		if fi, err := os.Stat(s.metaPath(name)); err == nil && !fi.IsDir() {
+			out = append(out, name)
+		}
+	}
 	for _, e := range ents {
-		if e.IsDir() && validName(e.Name()) == nil {
-			out = append(out, e.Name())
+		if !e.IsDir() {
+			continue
+		}
+		top := e.Name()
+		// 历史/管理员单段项目
+		addIfProject(top)
+		// 普通用户命名空间 <用户名>/<项目名>（只向下扫一层）
+		children, cerr := os.ReadDir(filepath.Join(s.root, top))
+		if cerr != nil {
+			continue
+		}
+		for _, ch := range children {
+			if ch.IsDir() {
+				addIfProject(top + "/" + ch.Name())
+			}
 		}
 	}
 	sort.Strings(out)
 	return out
 }
 
+// Ensure 创建一个空项目目录（含 project.json，记录 owner）。已存在则返回冲突错误。
+func (s *ProjectStore) Ensure(name, owner string) error {
+	if err := validName(name); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := os.Stat(s.metaPath(name)); err == nil {
+		return errors.New("项目已存在")
+	}
+	now := nowStr()
+	m := &ProjectMeta{Name: name, Owner: owner, CreatedAt: now, UpdatedAt: now, Files: map[string]FileMeta{}}
+	if err := os.MkdirAll(s.dirPath(name), 0o700); err != nil {
+		return err
+	}
+	return s.saveMetaLocked(m)
+}
+
+// DeleteProject 删除整个项目目录；命名空间目录删空后顺带移除。
+func (s *ProjectStore) DeleteProject(name string) error {
+	if err := validName(name); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dir := s.dirPath(name)
+	if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+		return errNotFound
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	if parts := strings.Split(name, "/"); len(parts) == 2 {
+		_ = os.Remove(filepath.Join(s.root, parts[0])) // 仅在命名空间目录已空时成功
+	}
+	return nil
+}
+
 func (s *ProjectStore) Meta(name string) *ProjectMeta {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m := s.loadMetaLocked(name)
-	c := &ProjectMeta{Name: m.Name, CreatedAt: m.CreatedAt, UpdatedAt: m.UpdatedAt, Files: make(map[string]FileMeta, len(m.Files))}
+	c := &ProjectMeta{Name: m.Name, Owner: m.Owner, CreatedAt: m.CreatedAt, UpdatedAt: m.UpdatedAt, Files: make(map[string]FileMeta, len(m.Files))}
 	for k, v := range m.Files {
 		c.Files[k] = v
 	}
@@ -234,6 +321,9 @@ func (s *ProjectStore) WriteFile(name, scope, rel string, data []byte, uploader 
 	now := nowStr()
 	fm := FileMeta{Size: int64(len(data)), SHA256: sha256hex(string(data)), Uploader: uploader, UploadedAt: now}
 	m.Files[key] = fm
+	if m.Owner == "" {
+		m.Owner = uploader
+	}
 	if m.CreatedAt == "" {
 		m.CreatedAt = now
 	}
@@ -536,6 +626,8 @@ func (a *App) validateReadme(name string, content []byte) ReadmeResult {
 
 type PublicProject struct {
 	Name           string        `json:"name"`
+	Owner          string        `json:"owner,omitempty"`
+	CanManage      bool          `json:"can_manage,omitempty"`
 	Title          string        `json:"title"`
 	Summary        string        `json:"summary"`
 	Tags           []string      `json:"tags"`
@@ -571,9 +663,13 @@ type PublicProject struct {
 
 func (a *App) projectPublic(name string) (*PublicProject, string, []FileItem) {
 	meta := a.projects.Meta(name)
+	owner := meta.Owner
+	if owner == "" {
+		owner = "admin"
+	}
 	files := a.projects.ListFiles(name)
 	pp := &PublicProject{
-		Name: name, Title: name, Tags: []string{}, Archs: a.projects.Archs(name),
+		Name: name, Owner: owner, Title: name, Tags: []string{}, Archs: a.projects.Archs(name),
 		UpdatedAt: meta.UpdatedAt, Status: "stable", Kind: "project",
 	}
 	if pp.Archs == nil {
@@ -662,12 +758,15 @@ func projectMatches(pp *PublicProject, q string) bool {
 }
 
 func (a *App) handlePublicProject(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
+	name := pathProjectName(r)
 	viewerCtx, _ := a.authCtx(r)
 	isAdmin := viewerCtx != nil && viewerCtx.User.Role == "admin"
+	isOwner := viewerCtx != nil && a.canWriteProject(viewerCtx.User, name)
 	viewer := ""
+	var viewerUser *User
 	if viewerCtx != nil && viewerCtx.User != nil {
 		viewer = viewerCtx.User.Username
+		viewerUser = viewerCtx.User
 	}
 	idx, _ := a.idx.Get()
 	repoExists := indexHasRepo(idx, name)
@@ -681,7 +780,7 @@ func (a *App) handlePublicProject(w http.ResponseWriter, r *http.Request) {
 	files := []FileItem{}
 	if projExists {
 		p, rd, fs := a.projectPublic(name)
-		if p.Published || isAdmin {
+		if p.Published || isAdmin || isOwner {
 			pp, readme, files = p, rd, fs
 		}
 	}
@@ -696,6 +795,7 @@ func (a *App) handlePublicProject(w http.ResponseWriter, r *http.Request) {
 			Kind: "repo", Published: true, Visibility: "public",
 		}
 	}
+	pp.CanManage = a.canWriteProject(viewerUser, name)
 	applyRepoFields(pp, idx, a.disc, viewer)
 
 	archDetails := []map[string]any{}
@@ -721,7 +821,7 @@ func (a *App) handlePublicProject(w http.ResponseWriter, r *http.Request) {
 		envSchemas[arch] = schema
 		archDetails = append(archDetails, map[string]any{
 			"name": arch, "has_compose": hasCompose, "has_env": hasEnv, "deployable": hasCompose,
-			"files": filesView(archFiles, isAdmin),
+			"files": filesView(archFiles, isAdmin || isOwner),
 		})
 	}
 	images := []TagInfo{}
@@ -746,8 +846,8 @@ func (a *App) handlePublicProject(w http.ResponseWriter, r *http.Request) {
 		"project":          pp,
 		"kind":             pp.Kind,
 		"readme":           readme,
-		"files":            filesView(files, isAdmin),
-		"common_files":     filesView(commonFiles, isAdmin),
+		"files":            filesView(files, isAdmin || isOwner),
+		"common_files":     filesView(commonFiles, isAdmin || isOwner),
 		"archs":            archDetails,
 		"env_schemas":      envSchemas,
 		"images":           images,
@@ -778,18 +878,17 @@ func serveFileBytes(w http.ResponseWriter, rel string, data []byte) {
 }
 
 func (a *App) handlePublicFile(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
+	name := pathProjectName(r)
 	scope := r.PathValue("scope")
 	rel := r.PathValue("path")
 	if validName(name) != nil || validScope(scope) != nil || validRel(rel) != nil {
 		errJSON(w, http.StatusNotFound, "not_found", "文件不存在", nil)
 		return
 	}
-	isAdmin := false
-	if c, ok := a.authCtx(r); ok && c.User.Role == "admin" {
-		isAdmin = true
-	}
-	if !isAdmin {
+	viewerCtx, _ := a.authCtx(r)
+	isAdmin := viewerCtx != nil && viewerCtx.User.Role == "admin"
+	isOwner := viewerCtx != nil && a.canManageProject(viewerCtx.User, name)
+	if !isAdmin && !isOwner {
 		pp, _, _ := a.projectPublic(name)
 		if !pp.Published {
 			errJSON(w, http.StatusNotFound, "not_found", "文件不存在", nil)
@@ -805,20 +904,28 @@ func (a *App) handlePublicFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) handleAdminFileList(w http.ResponseWriter, r *http.Request, ctx *AuthCtx) {
-	name := r.PathValue("name")
+	name := pathProjectName(r)
 	if validName(name) != nil || !a.projects.Exists(name) {
 		errJSON(w, http.StatusNotFound, "not_found", "项目不存在", nil)
 		return
 	}
-	okJSON(w, http.StatusOK, map[string]any{"project": name, "files": filesView(a.projects.ListFiles(name), true)})
+	if !a.canManageProject(ctx.User, name) {
+		errJSON(w, http.StatusForbidden, "forbidden", "只能管理自己的项目", nil)
+		return
+	}
+	okJSON(w, http.StatusOK, map[string]any{"project": name, "owner": a.projectOwner(name), "files": filesView(a.projects.ListFiles(name), true)})
 }
 
 func (a *App) handleFilePut(w http.ResponseWriter, r *http.Request, ctx *AuthCtx) {
-	name := r.PathValue("name")
+	name := pathProjectName(r)
 	scope := r.PathValue("scope")
 	rel := r.PathValue("path")
 	if err := validName(name); err != nil {
 		errJSON(w, http.StatusBadRequest, "bad_request", err.Error(), nil)
+		return
+	}
+	if !a.canWriteProject(ctx.User, name) {
+		errJSON(w, http.StatusForbidden, "forbidden", "只能管理自己的项目（普通用户项目须位于 <用户名>/ 命名空间下）", nil)
 		return
 	}
 	if err := validScope(scope); err != nil {
@@ -863,11 +970,15 @@ func (a *App) handleFilePut(w http.ResponseWriter, r *http.Request, ctx *AuthCtx
 }
 
 func (a *App) handleFileGet(w http.ResponseWriter, r *http.Request, ctx *AuthCtx) {
-	name := r.PathValue("name")
+	name := pathProjectName(r)
 	scope := r.PathValue("scope")
 	rel := r.PathValue("path")
 	if validName(name) != nil || validScope(scope) != nil || validRel(rel) != nil {
 		errJSON(w, http.StatusNotFound, "not_found", "文件不存在", nil)
+		return
+	}
+	if !a.canManageProject(ctx.User, name) {
+		errJSON(w, http.StatusForbidden, "forbidden", "只能管理自己的项目", nil)
 		return
 	}
 	data, err := a.projects.ReadFile(name, scope, rel)
@@ -879,11 +990,15 @@ func (a *App) handleFileGet(w http.ResponseWriter, r *http.Request, ctx *AuthCtx
 }
 
 func (a *App) handleFileDelete(w http.ResponseWriter, r *http.Request, ctx *AuthCtx) {
-	name := r.PathValue("name")
+	name := pathProjectName(r)
 	scope := r.PathValue("scope")
 	rel := r.PathValue("path")
 	if validName(name) != nil || validScope(scope) != nil || validRel(rel) != nil {
 		errJSON(w, http.StatusBadRequest, "bad_request", "参数不合法", nil)
+		return
+	}
+	if !a.canManageProject(ctx.User, name) {
+		errJSON(w, http.StatusForbidden, "forbidden", "只能管理自己的项目", nil)
 		return
 	}
 	if err := a.projects.DeleteFile(name, scope, rel); err != nil {
@@ -899,9 +1014,13 @@ func (a *App) handleFileDelete(w http.ResponseWriter, r *http.Request, ctx *Auth
 }
 
 func (a *App) handleImport(w http.ResponseWriter, r *http.Request, ctx *AuthCtx) {
-	name := r.PathValue("name")
+	name := pathProjectName(r)
 	if err := validName(name); err != nil {
 		errJSON(w, http.StatusBadRequest, "bad_request", err.Error(), nil)
+		return
+	}
+	if !a.canWriteProject(ctx.User, name) {
+		errJSON(w, http.StatusForbidden, "forbidden", "只能管理自己的项目（普通用户项目须位于 <用户名>/ 命名空间下）", nil)
 		return
 	}
 	gz, err := gzip.NewReader(io.LimitReader(r.Body, maxProjectSize*2))
@@ -938,7 +1057,8 @@ func (a *App) handleImport(w http.ResponseWriter, r *http.Request, ctx *AuthCtx)
 		n = strings.TrimPrefix(n, "/")
 		parts := strings.Split(n, "/")
 		// 兼容「tar czf x.tar.gz <项目名>/」这种带着项目目录一起打包的写法：剥掉第一层项目名
-		if len(parts) >= 3 && parts[0] == name {
+		baseName := name[strings.LastIndex(name, "/")+1:]
+		if len(parts) >= 3 && (parts[0] == name || parts[0] == baseName) {
 			parts = parts[1:]
 			n = strings.Join(parts, "/")
 		}
@@ -1080,18 +1200,12 @@ type deployBundle struct {
 	Env   string
 }
 
-type DeployProfile struct {
-	ID        string            `json:"id"`
-	Project   string            `json:"project"`
-	Arch      string            `json:"arch"`
-	CreatedAt string            `json:"created_at"`
-	CreatedBy string            `json:"created_by"`
-	IP        string            `json:"ip"`
-	Values    map[string]string `json:"values,omitempty"`
-	Script    string            `json:"script"`
+var deployRestartPolicies = map[string]bool{
+	"unless-stopped": true,
+	"always":         true,
+	"on-failure":     true,
+	"no":             true,
 }
-
-var profileIDRe = regexp.MustCompile(`^[a-f0-9]{24}$`)
 
 func b64Wrap(data []byte) string {
 	s := base64.StdEncoding.EncodeToString(data)
@@ -1123,17 +1237,18 @@ func writeBundleBlocks(sb *strings.Builder, b *deployBundle, indent string) {
 	}
 }
 
-func buildDeployScript(project, arch string, archs []string, bundles map[string]*deployBundle) string {
+func buildDeployScript(project, arch string, archs []string, bundles map[string]*deployBundle, restartPolicy string) string {
 	var sb strings.Builder
 	sb.WriteString("#!/bin/sh\n")
-	sb.WriteString("# registry-admin 部署脚本（自动生成）\n")
+	sb.WriteString("# registry-admin 部署脚本（无状态生成，不落盘）\n")
 	fmt.Fprintf(&sb, "# 项目: %s\n", project)
 	if arch == "auto" {
 		sb.WriteString("# 架构: auto（运行时按 uname -m 识别）\n")
 	} else {
 		fmt.Fprintf(&sb, "# 架构: %s\n", arch)
 	}
-	sb.WriteString("# 用法: curl -fsSL <本脚本地址> | sh\n")
+	fmt.Fprintf(&sb, "# 容器重启策略: %s\n", restartPolicy)
+	sb.WriteString("# 用法: 保存为 deploy.sh 后执行 sh deploy.sh；或在管理台复制自包含命令直接粘贴执行\n")
 	sb.WriteString("set -eu\n\n")
 	sb.WriteString("detect_arch() {\n  case \"$(uname -m)\" in\n    x86_64|amd64) echo amd64 ;;\n    armv7l|armv7) echo armv7 ;;\n    aarch64|arm64) echo arm64 ;;\n    *) echo unknown ;;\n  esac\n}\n\n")
 	fmt.Fprintf(&sb, "DEPLOY_DIR=\"${DEPLOY_DIR:-/srv/%s}\"\n", project)
@@ -1163,8 +1278,14 @@ func buildDeployScript(project, arch string, archs []string, bundles map[string]
 	sb.WriteString("\nif docker compose version >/dev/null 2>&1; then\n  DC=\"docker compose\"\nelif command -v docker-compose >/dev/null 2>&1; then\n  DC=\"docker-compose\"\nelse\n  echo \"错误：目标机没有 docker compose 或 docker-compose，请先安装 Docker\" >&2\n  exit 1\nfi\n")
 	sb.WriteString("echo \"==> $DC pull\"\n$DC pull\n")
 	sb.WriteString("echo \"==> $DC up -d\"\n$DC up -d\n")
+	fmt.Fprintf(&sb, "IDS=\"$($DC ps -q)\"\nif [ -n \"$IDS\" ]; then\n  echo \"==> docker update --restart=%s\"\n  docker update --restart=%s $IDS\n  echo \"容器重启策略已设为 %s\"\nelse\n  echo \"警告：未找到已创建的容器，未设置重启策略 %s\" >&2\nfi\n", restartPolicy, restartPolicy, restartPolicy, restartPolicy)
 	fmt.Fprintf(&sb, "echo \"部署完成：%s 已在 $DEPLOY_DIR 启动\"\n", project)
 	return sb.String()
+}
+
+func deployScriptCommand(script string) string {
+	// base64 仅含 A-Za-z0-9+/=，单引号包裹对 sh 安全；脚本本体不落盘。
+	return "printf '%s' '" + base64.StdEncoding.EncodeToString([]byte(script)) + "' | base64 -d | sh"
 }
 
 func (a *App) createDeploy(w http.ResponseWriter, r *http.Request, ctx *AuthCtx, public bool) {
@@ -1172,19 +1293,20 @@ func (a *App) createDeploy(w http.ResponseWriter, r *http.Request, ctx *AuthCtx,
 		errJSON(w, http.StatusUnauthorized, "unauthorized", "未开放匿名部署，请先登录", nil)
 		return
 	}
-	name := r.PathValue("name")
+	name := pathProjectName(r)
 	if validName(name) != nil || !a.projects.Exists(name) {
 		errJSON(w, http.StatusNotFound, "not_found", "项目不存在", nil)
 		return
 	}
 	pp, _, _ := a.projectPublic(name)
-	if ctx == nil && !pp.Published {
+	if !pp.Published && (ctx == nil || (ctx.User.Role != "admin" && !a.canManageProject(ctx.User, name))) {
 		errJSON(w, http.StatusNotFound, "not_found", "项目不存在或未发布", nil)
 		return
 	}
 	var req struct {
-		Arch   string            `json:"arch"`
-		Values map[string]string `json:"values"`
+		Arch          string            `json:"arch"`
+		Values        map[string]string `json:"values"`
+		RestartPolicy string            `json:"restart_policy"`
 	}
 	if r.Body != nil {
 		body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
@@ -1198,6 +1320,14 @@ func (a *App) createDeploy(w http.ResponseWriter, r *http.Request, ctx *AuthCtx,
 	req.Arch = strings.TrimSpace(req.Arch)
 	if req.Arch == "" {
 		req.Arch = "auto"
+	}
+	req.RestartPolicy = strings.TrimSpace(req.RestartPolicy)
+	if req.RestartPolicy == "" {
+		req.RestartPolicy = "unless-stopped"
+	}
+	if !deployRestartPolicies[req.RestartPolicy] {
+		errJSON(w, http.StatusBadRequest, "bad_request", "restart_policy 只能是 unless-stopped / always / on-failure / no", nil)
+		return
 	}
 	if len(pp.DeployArchs) == 0 {
 		errJSON(w, http.StatusBadRequest, "not_deployable", "这个项目还没有任何架构上传 docker-compose.yml，无法生成部署命令", nil)
@@ -1257,25 +1387,14 @@ func (a *App) createDeploy(w http.ResponseWriter, r *http.Request, ctx *AuthCtx,
 		}
 		bundles[ar] = b
 	}
-	script := buildDeployScript(name, req.Arch, archsToUse, bundles)
-	id := randHex(12)
-	prof := &DeployProfile{
-		ID: id, Project: name, Arch: req.Arch, CreatedAt: nowStr(), CreatedBy: "anonymous",
-		IP: clientIP(r), Values: req.Values, Script: script,
-	}
-	if ctx != nil {
-		prof.CreatedBy = ctx.User.Username
-	}
-	b, _ := json.Marshal(prof)
-	if err := writeFileAtomic(filepath.Join(a.cfg.AdminDataDir, "deploy-profiles", id+".json"), b, 0o600); err != nil {
-		errJSON(w, http.StatusInternalServerError, "internal", "保存部署档案失败: "+err.Error(), nil)
-		return
-	}
-	cmd := "curl -fsSL " + a.cfg.PublicBaseURL + "/d/" + id + " | sh"
-	a.audit(ctx, r, "deploy_command", "ok", fmt.Sprintf("project=%s arch=%s profile=%s", name, req.Arch, id))
+	script := buildDeployScript(name, req.Arch, archsToUse, bundles, req.RestartPolicy)
+	cmd := deployScriptCommand(script)
+	safeName := strings.ReplaceAll(name, "/", "-")
+	filename := safeName + "-deploy.sh"
+	a.audit(ctx, r, "deploy_command", "ok", fmt.Sprintf("project=%s arch=%s restart_policy=%s script_bytes=%d", name, req.Arch, req.RestartPolicy, len(script)))
 	okJSON(w, http.StatusOK, map[string]any{
-		"id": id, "project": name, "arch": req.Arch, "command": cmd,
-		"script_url": a.cfg.PublicBaseURL + "/d/" + id,
+		"project": name, "arch": req.Arch, "restart_policy": req.RestartPolicy,
+		"command": cmd, "script": script, "filename": filename, "size": len(script),
 	})
 }
 
@@ -1297,67 +1416,4 @@ func (a *App) handlePublicDeployCommand(w http.ResponseWriter, r *http.Request) 
 		ctx = c
 	}
 	a.createDeploy(w, r, ctx, true)
-}
-
-func (a *App) handleDeployScript(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	if !profileIDRe.MatchString(id) {
-		errJSON(w, http.StatusNotFound, "not_found", "部署档案不存在", nil)
-		return
-	}
-	b, err := os.ReadFile(filepath.Join(a.cfg.AdminDataDir, "deploy-profiles", id+".json"))
-	if err != nil {
-		errJSON(w, http.StatusNotFound, "not_found", "部署档案不存在或已过期被清理", nil)
-		return
-	}
-	var p DeployProfile
-	if err := json.Unmarshal(b, &p); err != nil || p.Script == "" {
-		errJSON(w, http.StatusNotFound, "not_found", "部署档案损坏", nil)
-		return
-	}
-	w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(p.Script))
-}
-
-func (a *App) handleDeployProfiles(w http.ResponseWriter, r *http.Request, ctx *AuthCtx) {
-	dir := filepath.Join(a.cfg.AdminDataDir, "deploy-profiles")
-	ents, _ := os.ReadDir(dir)
-	out := []map[string]any{}
-	for _, e := range ents {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
-			continue
-		}
-		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
-		if err != nil {
-			continue
-		}
-		var p DeployProfile
-		if json.Unmarshal(b, &p) != nil {
-			continue
-		}
-		out = append(out, map[string]any{
-			"id": p.ID, "project": p.Project, "arch": p.Arch, "created_at": p.CreatedAt,
-			"created_by": p.CreatedBy, "ip": p.IP,
-			"command": "curl -fsSL " + a.cfg.PublicBaseURL + "/d/" + p.ID + " | sh",
-		})
-	}
-	sort.Slice(out, func(i, j int) bool { return fmt.Sprint(out[i]["created_at"]) > fmt.Sprint(out[j]["created_at"]) })
-	okJSON(w, http.StatusOK, map[string]any{"profiles": out})
-}
-
-func (a *App) handleDeployProfileDelete(w http.ResponseWriter, r *http.Request, ctx *AuthCtx) {
-	id := r.PathValue("id")
-	if !profileIDRe.MatchString(id) {
-		errJSON(w, http.StatusBadRequest, "bad_request", "id 不合法", nil)
-		return
-	}
-	err := os.Remove(filepath.Join(a.cfg.AdminDataDir, "deploy-profiles", id+".json"))
-	if err != nil {
-		errJSON(w, http.StatusNotFound, "not_found", "部署档案不存在", nil)
-		return
-	}
-	a.audit(ctx, r, "deploy_profile_delete", "ok", id)
-	okJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }

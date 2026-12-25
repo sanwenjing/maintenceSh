@@ -103,7 +103,7 @@ func main() {
 	if err := os.MkdirAll(cfg.AdminDataDir, 0o700); err != nil {
 		log.Fatalf("[main] mkdir %s: %v", cfg.AdminDataDir, err)
 	}
-	for _, d := range []string{filepath.Join(cfg.AdminDataDir, "projects"), filepath.Join(cfg.AdminDataDir, "deploy-profiles")} {
+	for _, d := range []string{filepath.Join(cfg.AdminDataDir, "projects")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			log.Fatalf("[main] mkdir %s: %v", d, err)
 		}
@@ -186,12 +186,11 @@ func (a *App) buildMux() *http.ServeMux {
 	mux.HandleFunc("POST /api/v1/me/email/send-code", a.needUser(a.handleMeEmailSendCode))
 	mux.HandleFunc("POST /api/v1/me/email", a.needUser(a.handleMeEmailBind))
 
-	// 公开站
+	// 公开站：项目名 {name} 可以是单段（web）或命名空间（alice/notes，API 调用时 URL 编码为 alice%2Fnotes）
 	mux.HandleFunc("GET /api/v1/public/projects", a.handlePublicProjects)
 	mux.HandleFunc("GET /api/v1/public/projects/{name}", a.handlePublicProject)
 	mux.HandleFunc("GET /api/v1/public/projects/{name}/files/{scope}/{path...}", a.handlePublicFile)
 	mux.HandleFunc("POST /api/v1/public/projects/{name}/deploy-command", a.handlePublicDeployCommand)
-	mux.HandleFunc("GET /d/{id}", a.handleDeployScript)
 
 	// 登录用户
 	mux.HandleFunc("POST /api/v1/public/projects/{name}/star", a.needUser(a.handlePublicStar))
@@ -207,18 +206,22 @@ func (a *App) buildMux() *http.ServeMux {
 	mux.HandleFunc("POST /api/v1/tokens/{id}/revoke", a.needUser(a.handleTokenRevoke))
 	mux.HandleFunc("DELETE /api/v1/tokens/{id}", a.needUser(a.handleTokenDelete))
 
+	// 项目（登录用户；admin 可管理全部，普通用户仅能管理自己的 <用户名>/<项目名>；命名空间名在 URL 中编码为 %2F）
+	mux.HandleFunc("POST /api/v1/projects", a.needUser(a.handleProjectCreate))
+	mux.HandleFunc("GET /api/v1/my/projects", a.needUser(a.handleMyProjects))
+	mux.HandleFunc("GET /api/v1/projects", a.needAdmin(a.handleAdminProjects))
+	mux.HandleFunc("GET /api/v1/projects/{name}/files", a.needUser(a.handleAdminFileList))
+	mux.HandleFunc("PUT /api/v1/projects/{name}/files/{scope}/{path...}", a.needUser(a.handleFilePut))
+	mux.HandleFunc("GET /api/v1/projects/{name}/files/{scope}/{path...}", a.needUser(a.handleFileGet))
+	mux.HandleFunc("DELETE /api/v1/projects/{name}/files/{scope}/{path...}", a.needUser(a.handleFileDelete))
+	mux.HandleFunc("POST /api/v1/projects/{name}/import", a.needUser(a.handleImport))
+	mux.HandleFunc("GET /api/v1/projects/{name}/delete-preview", a.needUser(a.handleProjectDeletePreview))
+	mux.HandleFunc("DELETE /api/v1/projects/{name}", a.needUser(a.handleProjectDelete))
+	mux.HandleFunc("POST /api/v1/projects/{name}/deploy-command", a.needUser(a.handleAuthDeployCommand))
+
 	// 管理员
 	mux.HandleFunc("POST /api/v1/delete", a.needAdmin(a.handleDelete))
 	mux.HandleFunc("POST /api/v1/gc", a.needAdmin(a.handleGC))
-	mux.HandleFunc("GET /api/v1/projects", a.needAdmin(a.handleAdminProjects))
-	mux.HandleFunc("GET /api/v1/projects/{name}/files", a.needAdmin(a.handleAdminFileList))
-	mux.HandleFunc("PUT /api/v1/projects/{name}/files/{scope}/{path...}", a.needAdmin(a.handleFilePut))
-	mux.HandleFunc("GET /api/v1/projects/{name}/files/{scope}/{path...}", a.needAdmin(a.handleFileGet))
-	mux.HandleFunc("DELETE /api/v1/projects/{name}/files/{scope}/{path...}", a.needAdmin(a.handleFileDelete))
-	mux.HandleFunc("POST /api/v1/projects/{name}/import", a.needAdmin(a.handleImport))
-	mux.HandleFunc("POST /api/v1/projects/{name}/deploy-command", a.needUser(a.handleAuthDeployCommand))
-	mux.HandleFunc("GET /api/v1/deploy-profiles", a.needAdmin(a.handleDeployProfiles))
-	mux.HandleFunc("DELETE /api/v1/deploy-profiles/{id}", a.needAdmin(a.handleDeployProfileDelete))
 	mux.HandleFunc("GET /api/v1/users", a.needAdmin(a.handleUsers))
 	mux.HandleFunc("POST /api/v1/users", a.needAdmin(a.handleUsers))
 	mux.HandleFunc("POST /api/v1/users/{u}/reset-password", a.needAdmin(a.handleUserResetPassword))

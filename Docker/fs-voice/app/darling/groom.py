@@ -8,6 +8,9 @@ v1 只做两件事：
 - demote（降级）：这条八成是听岔的，标低置信，以后备课里带提醒，不当真话用
 - discard（丢掉）：不是人话/跟本人说法冲突，标废弃，写一句理由，随时能翻回来
 合并（merge）先不做：把两件事并成一件，比垃圾更糟。
+
+v2（2026-12-24）加一条兜底：降级过的 low 规矩超过 STALE_LOW_RULE_DAYS 天没人再提，
+直接自动 discard——降级只是"别当真"，9B 还是会把它拿去乱说。
 """
 import json
 import os
@@ -17,6 +20,7 @@ from . import memory, store
 
 MAX_ACTIONS = 10          # 一轮最多动十条，防它反复无常
 COOLDOWN_DAYS = 7         # 动过的条目，七天内不再自动动
+STALE_LOW_RULE_DAYS = 7   # 低置信规矩放多久没人再提就自动废弃
 LOG = "groom.jsonl"
 
 
@@ -75,6 +79,31 @@ def candidates(db, person):
     return out
 
 
+def _parse_ts(s):
+    try:
+        return time.mktime(time.strptime(str(s or "")[:19], "%Y-%m-%d %H:%M:%S"))
+    except Exception:
+        return 0.0
+
+
+def stale_low_rules(db, person, days=STALE_LOW_RULE_DAYS):
+    """低置信的规矩，太久没人再提，自动废弃。
+
+    2026-12-24：小明库里一条 12-07 被降级的「以后通知我洗袜子」一直 active，
+    9B 在吃药提醒电话里念了好几天。降级只是"别当真"，不等于"别再说"，得有个头。"""
+    cut = time.time() - days * 86400
+    out = []
+    for r in memory.facts(db, person, kind="rule"):
+        if str(r.get("confidence") or "") != "low":
+            continue
+        if _parse_ts(r.get("updated_at")) >= cut:
+            continue
+        out.append({"kind": r.get("kind"), "key": r.get("key"),
+                    "value": str(r.get("value"))[:200],
+                    "confidence": r.get("confidence")})
+    return out
+
+
 def _ask_for_verdicts(rows, ask):
     now = time.strftime("%Y-%m-%d %H:%M")
     body = "\n".join(
@@ -114,11 +143,17 @@ def _ask_for_verdicts(rows, ask):
 def run(db, person, ask, dry=False):
     """跑一轮。返回摘要；dry=True 只看不动。"""
     rows = candidates(db, person)
-    if not rows:
+    stale = stale_low_rules(db, person)
+    stale_keys = {r["key"] for r in stale}
+    rows = [r for r in rows if r["key"] not in stale_keys]   # 要自动废弃的别再交给模型判
+    if not rows and not stale:
         return {"ok": True, "checked": 0, "demote": [], "discard": []}
-    verdict = _ask_for_verdicts(rows, ask)
+    verdict = _ask_for_verdicts(rows, ask) if rows else {}
     by_key = {r["key"]: r for r in rows}
     acts = []
+    for row in stale[:MAX_ACTIONS]:
+        acts.append(("discard", row,
+                     "低置信规矩超过 %d 天没人再提，自动废弃" % STALE_LOW_RULE_DAYS))
     for act in ("demote", "discard"):
         for item in (verdict.get(act) or [])[:MAX_ACTIONS]:
             key = str((item or {}).get("key") or "").strip()
@@ -142,4 +177,4 @@ def run(db, person, ask, dry=False):
         done[act].append({"key": row["key"], "value": row["value"], "why": why})
     if done["demote"] or done["discard"]:
         _log("清了一遍：降级 %d，丢弃 %d" % (len(done["demote"]), len(done["discard"])))
-    return {"ok": True, "checked": len(rows), "dry": bool(dry), **done}
+    return {"ok": True, "checked": len(rows) + len(stale), "dry": bool(dry), **done}

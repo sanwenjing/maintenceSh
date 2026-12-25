@@ -28,6 +28,24 @@ CANCELLED = re.compile(r"取消(了|掉|好啦|[。！，、\s]|$)|已经取消|
 HONEST = "这条我得看一眼才敢说，您稍等。"
 NOTICE_TOOL = "【工具结果】%s。用一句人话告诉他，不要再写工具行。"
 
+
+def _speak_due(s):
+    """把 'YYYY-MM-DD HH:MM' 说成人话：今天11:06 / 明天08:00 / 12月21日09:00。"""
+    try:
+        t = time.strptime(str(s or "")[:16], "%Y-%m-%d %H:%M")
+    except Exception:
+        return str(s or "").strip()[:16]
+    now = time.localtime()
+    if (t.tm_year, t.tm_mon, t.tm_mday) == (now.tm_year, now.tm_mon, now.tm_mday):
+        return "今天%02d:%02d" % (t.tm_hour, t.tm_min)
+    try:
+        nxt = time.localtime(time.mktime(now[:3] + (0, 0, 0, 0, 0, -1)) + 86400)
+        if (t.tm_year, t.tm_mon, t.tm_mday) == (nxt.tm_year, nxt.tm_mon, nxt.tm_mday):
+            return "明天%02d:%02d" % (t.tm_hour, t.tm_min)
+    except Exception:
+        pass
+    return "%d月%d日%02d:%02d" % (t.tm_mon, t.tm_mday, t.tm_hour, t.tm_min)
+
 ACTIONS = """你能做的事，每轮只回一行 JSON，不要其它文字：
 {"act":"say","text":"要说的话"}
 {"act":"skill","name":"技能名","arg":"关键词"}   真的去查数据，查完我会把结果给你
@@ -153,6 +171,10 @@ class PhoneAgent:
         self.promised = False
         self.saved_this_turn = False
         self.notes = []                      # 复盘用：这一通里它办了什么
+        # 2026-12-24：这通带确认菜单时，菜单选项 {键: 标签}（口头说结果不算数）
+        self.call_menu = None
+        # 来电复述确认：他刚在按键上按了 1，这轮直接办，别再 ask_keys 确认第二遍
+        self.confirmed = False
 
     # ---------- 提示 ----------
 
@@ -176,6 +198,17 @@ class PhoneAgent:
                      "它念了“按 1 确认”“按 2 取消”这类菜单：立刻用 press_key 按它要的那一位，"
                      "只按一次；别只用嘴应，这会儿它只听按键，说话它听不见。"
                      "机器人之间 1 就是“收到”：菜单听不清、只听见它在请你按键，就按 1。")
+        if getattr(self, "call_menu", None) and not getattr(self, "peer_bot", False):
+            _opts = "、".join("%s=%s" % (k, v) for k, v in
+                             sorted(self.call_menu.items(), key=lambda kv: str(kv[0])))
+            _first = sorted(self.call_menu.keys(), key=lambda x: str(x))[0]
+            L.append("这通是带按键确认的提醒（按键菜单：%s）。对方在电话里口头说结果"
+                     "（比如“吃了”“知道了”）不算数：不要说你已经记下 / 办好了，"
+                     "只请他按键确认，比如「好，请按 %s 确认一下」；确认以他按键为准。"
+                     % (_opts, _first))
+        if getattr(self, "confirmed", False):
+            L.append("【已确认】对方刚在按键上按了 1 确认过这句话，直接照办：该调工具就调，"
+                     "不许再调 ask_keys 让他按键确认，也不许再问一遍对不对。")
         if self.ask_tools:
             L.append("工具是给你办事的（查数据、记事、发消息、看时间）。"
                      "工具办完之后，你仍然只能回一行 JSON 动作——"
@@ -186,6 +219,69 @@ class PhoneAgent:
             L.append("现成的技能：" + self.skill_names)
         L.append(RULES)
         return "\n\n".join(L)
+
+    def readback(self, text):
+        """来电复述确认（2026-12-24 用户定）：把要办 / 要记的话用"您"复述一遍，
+        交给代码挂按键等待（1 确认 / 2 取消 / 3 重新设置一条）。
+        判断归模型：闲聊、查询、寒暄、道谢、告别、应答一律输出 SKIP → 返回 ""。
+        只返回一句"您是说：…，对吗？"；判断失败 / 超长也返回 ""（宁可直答，不乱拦）。
+        """
+        if self.channel != "call" or getattr(self, "peer_bot", False):
+            return ""
+        t = str(text or "").strip()
+        if not t or len(t) < 2:
+            return ""
+        sys_p = (
+            "你是%s，正在讲电话。下面是对方刚说的一句话（8k 电话转写，可能有错字）。\n"
+            "判断这句话要不要先复述确认：\n"
+            "【要确认】请你办事、记提醒、记事、改事、取消、传话、记规矩、定时间这类"
+            "会动账或要照办的话。\n"
+            "【不用确认，只输出 SKIP】寒暄、打招呼、道谢、告别、单纯应答"
+            "（好、嗯、行、对、知道了、收到）、纯查询和闲聊"
+            "（问天气、问时间、问你是谁、随便聊聊）。\n"
+            "要确认的，只输出一行，严格照这个格式，不要引号、不要解释、不要别的字：\n"
+            "您是说：<对方的话，只换人称，别的一个字都不许改>，对吗？\n"
+            "人称换法（一定照做）：对方的「我 / 我的 / 我这边」→「您 / 您的 / 您这边」；"
+            "对方的「你 / 你们」→「我 / 我这边」。\n"
+            "时间、数字、人名、地名、事由必须原样保留：不许加、不许漏、不许替他改。\n"
+            "例子：\n"
+            "对方：明天早上七点提醒我吃药\n"
+            "你：您是说：明天早上七点提醒您吃药，对吗？\n"
+            "对方：帮我给小明发消息说明天开会\n"
+            "你：您是说：要我给小明发消息，说明天开会，对吗？\n"
+            "对方：今天天气怎么样\n"
+            "你：SKIP\n"
+            "对方：好的谢谢\n"
+            "你：SKIP\n"
+            "对方：你叫什么名字\n"
+            "你：SKIP\n" % self.voice)
+        try:
+            got = self.ask([{"role": "user", "content": t}], sys_p) or ""
+        except Exception as e:
+            self.log("复述确认生成失败：%r" % e)
+            return ""
+        s = ""
+        for line in str(got).splitlines():
+            line = line.strip().strip(' \t"“”\'')
+            if line:
+                s = line
+                break
+        if not s:
+            return ""
+        if "SKIP" in s.upper()[:12]:
+            return ""
+        # 容错：模型有时没写"您是说："前缀，或把前缀换了标点
+        i = s.find("您是说")
+        if i >= 0:
+            s = s[i:]
+        elif "对吗" in s or "对不对" in s:
+            s = "您是说：" + s.lstrip("：: ")
+        else:
+            return ""
+        s = s.strip().strip('"“”\'')
+        if len(s) > 120 or "，对吗" not in s:
+            return ""
+        return s
 
     def messages(self):
         n = max(2, int(behave.get("history_len")))
@@ -371,12 +467,17 @@ class PhoneAgent:
                     if m:
                         who = m.group(1)
                 try:
-                    self.save_task(body, due, who)
+                    saved = self.save_task(body, due, who)
                 except Exception as e:
                     self.log("脑子：记事失败 %r" % e)
                     return None
                 self.notes.append("记：" + body[:40])
                 self.saved_this_turn = True
+                show = ""
+                if isinstance(saved, dict):
+                    show = _speak_due(saved.get("due_at")) if saved.get("due_at") else str(saved.get("due_hint") or "")
+                if show and show != "不定时":
+                    return "记下了：%s（%s）。不对您说一声。" % (what[:30], show)
                 return "记下了：%s。不对您说一声。" % what[:30]
 
             if a == "callback":

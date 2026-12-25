@@ -81,8 +81,11 @@ def _http_tts(text, out_wav, timeout=8.0):
         payload["model"] = TTS_REMOTE_MODEL
     if TTS_REMOTE_VOICE:
         payload["voice"] = TTS_REMOTE_VOICE
+    hdr = {"Content-Type": "application/json"}
+    if TTS_KEY:
+        hdr["Authorization"] = "Bearer " + TTS_KEY
     req = urllib.request.Request(
-        TTS_URL, method="POST", headers={"Content-Type": "application/json"},
+        TTS_URL, method="POST", headers=hdr,
         data=json.dumps(payload).encode("utf-8"))
     with urllib.request.urlopen(req, timeout=timeout) as r:
         data = r.read()
@@ -116,6 +119,9 @@ TTS_TIMEOUT = float(os.environ.get("VOICE_TTS_TIMEOUT", "8"))
 ASR_REMOTE_MODEL = os.environ.get("VOICE_ASR_REMOTE_MODEL", "sensevoice-small")
 TTS_REMOTE_MODEL = os.environ.get("VOICE_TTS_MODEL", "")
 TTS_REMOTE_VOICE = os.environ.get("VOICE_TTS_VOICE", "")
+# 云端服务（硅基流动等 OpenAI 兼容接口）要带 Bearer key；自建 9100 不设这个，留空即可。
+ASR_KEY = os.environ.get("VOICE_ASR_KEY", "").strip()
+TTS_KEY = os.environ.get("VOICE_TTS_KEY", "").strip()
 # 最近一次实际走的路：remote 还是 local。降级是静默发生的，得留下痕迹。
 _LAST = {"asr": "", "asr_at": 0.0, "tts": "", "tts_at": 0.0}
 
@@ -299,10 +305,13 @@ def _remote_asr(wav, timeout):
     parts.append(wav)
     parts.append(("\r\n--%s--\r\n" % boundary).encode())
     body = b"".join(parts)
-    req = urllib.request.Request(ASR_URL, data=body, method="POST", headers={
+    hdr = {
         "Content-Type": "multipart/form-data; boundary=%s" % boundary,
         "Content-Length": str(len(body)),
-    })
+    }
+    if ASR_KEY:
+        hdr["Authorization"] = "Bearer " + ASR_KEY
+    req = urllib.request.Request(ASR_URL, data=body, method="POST", headers=hdr)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         data = json.loads(r.read().decode("utf-8", "replace"))
     return data.get("text", "") or ""

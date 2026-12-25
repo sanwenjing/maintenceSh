@@ -58,8 +58,31 @@ def need_confirm(text):
     return "low" if (text or "").strip() else ""
 
 
-def open_rec(path, person, task_id, text, risk=None, wait_min=None, voice=""):
-    """开一条回执。同一件事只开一次。"""
+def _looks_reply(body):
+    """这句像不像在回执那条短信（对/不对/改…）。
+
+    「上海天气」这种普通问话不算，别被回执拦走，交回短信脑子照常答。
+    """
+    b = (body or "").strip()
+    if OBJ.match(b):
+        return True
+    return bool(YES.match(b)) and len(b) <= 12
+
+
+def _brief(rec, n=20):
+    """多条待确认时给人看的一条摘要：编号 + 时间 + 事由 + 日期。"""
+    text = str(rec.get("text") or "").strip()
+    if len(text) > n:
+        text = text[:n] + "…"
+    due = str(rec.get("due") or "").strip()
+    if due:
+        text = "%s %s" % (due, text)
+    day = str(rec.get("created") or "")[5:10]
+    return "%s「%s」%s" % (rec.get("cid"), text, ("（%s）" % day) if day else "")
+
+
+def open_rec(path, person, task_id, text, risk=None, wait_min=None, voice="", due=""):
+    """开一条回执。同一件事只开一次。due 是给人看的时间（如「今天11:06」），可空。"""
     recs = load(path)
     for r in recs:
         if r.get("task_id") == task_id and r.get("state") in ("draft", "sent", "awaiting", "asking"):
@@ -86,6 +109,7 @@ def open_rec(path, person, task_id, text, risk=None, wait_min=None, voice=""):
         "wait_min": int(wait_min or DEFAULT_WAIT_MIN),
         "note": "",
         "voice": voice or "",
+        "due": str(due or "").strip(),
     }
     recs.append(rec)
     save(path, recs)
@@ -97,6 +121,9 @@ def render(rec):
     body = rec.get("text") or ""
     if len(body) > 40:
         body = body[:40] + "…"
+    due = str(rec.get("due") or "").strip()
+    if due:
+        body = "%s，%s" % (due, body)
     cid = rec.get("cid")
     return "%s记下：%s。[%s] 回「不对」我改，不回就按这个办。" % (
         rec.get("voice") or "我", body, cid)
@@ -146,6 +173,12 @@ def tick(path, send, now=None, quiet=False, quiet_until=None):
             r["state"] = "defaulted"
             dirty = True
             events.append({"type": "defaulted", "rec": r})
+        elif st == "asking" and r.get("deadline") and now > r.get("deadline"):
+            # 他说了「不对」却没再说改成什么：问过、等了半小时还没下文，就收掉。
+            # 不能永远挂在 asking：否则以后每来一条新回执，他名下就同时有两条「在等确认」。
+            r["state"] = "expired"
+            dirty = True
+            events.append({"type": "expired", "rec": r})
     if dirty:
         save(path, recs)
     return events
@@ -169,15 +202,21 @@ def handle_reply(path, person, body):
         live = [r for r in recs if str(r.get("person")) == str(person)
                 and r.get("state") in ("sent", "awaiting", "asking")]
         if len(live) > 1:
+            if not _looks_reply(body):
+                return None          # 不是回执的回话（「上海天气」），交回短信脑子
             live.sort(key=lambda r: r.get("sent_at") or 0)
-            return ("which", "你有几条在等确认：%s。回「A几 不对」告诉我是哪条。" %
-                    "、".join(str(r.get("cid")) for r in live[-3:]), None)
+            tail = live[-3:]
+            desc = "；".join(_brief(r) for r in tail)
+            head = "你有 %d 条在等确认%s：" % (
+                len(live), "（只列最近 3 条）" if len(live) > 3 else "")
+            return ("which", "%s%s。回「%s 不对」告诉我是哪条。" % (
+                head, desc, tail[-1].get("cid")), None)
         if live:
             target = live[-1]
         else:
             return None
     # 已经收尾的不再改
-    if target.get("state") in ("confirmed", "defaulted", "objected"):
+    if target.get("state") in ("confirmed", "defaulted", "objected", "expired"):
         if m:
             return ("closed", "这条已经定了：%s" % target.get("text", "")[:40], None)
         return None

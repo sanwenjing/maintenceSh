@@ -10,7 +10,7 @@
 #   * 提示词补了正反例：乱码、问句、抱怨、一次性的事各给一条实例，
 #     并加一句"自己先问：这句话读得通吗"。9B 仍然会认错，但明显收敛。
 #
-FROM repo.local.com/fs-voice:2.14
+FROM repo.local.com/fs-voice:2.32-a7278ef
 COPY app/ /opt/voice/app/
 ARG BUILD_ID=dev
 ARG BUILD_COMMIT=unknown

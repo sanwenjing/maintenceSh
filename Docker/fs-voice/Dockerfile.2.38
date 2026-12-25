@@ -1,0 +1,26 @@
+# fs-voice 2.38 —— 2.37 底座 + job 记录按键事实（dtmf / dtmf_at）
+#
+# 相对 2.37 只动 app 代码（两台共用一份）：
+#   1. jobs.py：新建 job 带 dtmf / dtmf_at 两个空列表；新增 add_dtmf(job_id, digit, at)
+#      在 LOCK 里追加；PUBLIC_FIELDS 加 dtmf、dtmf_at；public() 对老记录补 []（不给 null）。
+#   2. sip_bot.py：按键入队时打时间戳（RFC2833 走 onDtmfDigit，带内双音走 DTMFDetect）；
+#      Talker._on_digit 入口先给这一通 job 记一笔事实（键 + 收到时间，unix 秒）再走原分发；
+#      例外：dialogue 引擎 state == "await_code"（正在收查询码/支付码）时不记；
+#      同一键被 RFC2833 与带内双音各认一次（异源、同键、300ms 内）只记一笔。
+#   3. darling/apidoc.py：/docs 的 /jobs 示例补上 dtmf / dtmf_at。
+#   4. 另：把 2026-12-20 18:12 仓库整理时被还原掉的 2.36/2.37 改动一并恢复回宿主工作区
+#      （回执带时间、注册自愈、voice_core 硅基 key），本版 = 2.37 + 上述按键改动。
+# 端口/挂载/网络/环境变量均无变化。
+#
+FROM repo.local.com/fs-voice:2.37
+COPY app/ /opt/voice/app/
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+LABEL org.opencontainers.image.version=$BUILD_ID \
+      org.opencontainers.image.revision=$BUILD_COMMIT \
+      org.opencontainers.image.created=$BUILD_TIME
+RUN printf '{"name":"fs-voice","version":"%s","commit":"%s","built":"%s"}\n' \
+      "$BUILD_ID" "$BUILD_COMMIT" "$BUILD_TIME" > /etc/voice-build.json \
+ && rm -f /opt/voice/app/darling/*.bak.* /opt/voice/app/*.bak.* \
+ && rm -rf /opt/voice/app/__pycache__ /opt/voice/app/darling/__pycache__

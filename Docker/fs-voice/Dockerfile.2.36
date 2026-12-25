@@ -1,0 +1,24 @@
+# fs-voice 2.36 —— 2.35 底座 + 短信回执带时间 / 多条待确认列详情 / asking 过期 / 普通问话不再被回执劫持
+#
+# 相对 2.35 只动 app 代码（镜像里仍 COPY app/；运行期另有 ./app:/opt/voice/app:ro 挂载）：
+#   1. darling/confirm.py：回执记录带 due 字段，render() 在事由前带上时间
+#      （如「小丽记下：今天11:06，通知煮饭。[A37] …」）；多条待确认时列「编号+时间+事由+日期」；
+#      tick() 让 asking 到期变 expired，不再永久挂起；多条在等确认时只在回「对/不对/改…」
+#      这类回执话术时才回编号列表，普通问话（「上海天气」）放行给短信脑子。
+#   2. sip_bot.py：_open_confirms 用 _due_clock 把 due_at 格式成今天11:06 / 明天08:00 传给 confirm.open_rec；
+#      _confirm_tick 记 expired 日志；_t_task_add 的工具结果补「回话时把事由和时间都跟他说清」。
+#   3. darling/agentloop.py：老协议 task 的「记下了」文案带时间。
+#   4. voice_core.py：硅基流动 ASR/TTS 的 Authorization 头（CODEC: VOICE_ASR_KEY / VOICE_TTS_KEY），
+#      2.35 构建时还没改到，这版一并进镜像。端口/挂载/网络/环境变量均无变化。
+#
+FROM repo.local.com/fs-voice:2.35
+COPY app/ /opt/voice/app/
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+LABEL org.opencontainers.image.version=$BUILD_ID \
+      org.opencontainers.image.revision=$BUILD_COMMIT \
+      org.opencontainers.image.created=$BUILD_TIME
+RUN printf '{"name":"fs-voice","version":"%s","commit":"%s","built":"%s"}\n' \
+      "$BUILD_ID" "$BUILD_COMMIT" "$BUILD_TIME" > /etc/voice-build.json \
+ && rm -f /opt/voice/app/darling/*.bak.* /opt/voice/app/*.bak.*

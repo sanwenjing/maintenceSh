@@ -1,0 +1,22 @@
+# fs-voice 2.37 —— 2.36 底座 + SIP 注册自愈（403 自动清旧绑定 + 重注册 + 看门狗）
+#
+# 相对 2.36 只动 app/sip_bot.py：
+#   1. 新增 _sip_register_raw / _sip_clear_old_reg：裸发 SIP REGISTER（digest）清 PBX 上
+#      本分机的旧绑定（Contact:* 全清；不成就点名清 FS 记的那条 ;ob）。
+#   2. 新增 _reg_heal_kick / _reg_watch_loop：onRegState 遇到 403 等失败自动跑自愈
+#      （清旧绑定 → acc.setRegistration(True) → 退避重试 5/15/30/60/120/300 秒，直到 OK 200），
+#      另有看门狗每 60 秒检查一次，没在 OK 200 就踢一脚。
+#   3. 背景：2026-12-20 小丽进程意外退出被 docker 拉起后 REGISTER 被 PBX 403 拒，
+#      pjsua 遇到 403 不再重试 → 一直接不到电话。端口/挂载/网络/环境变量均无变化。
+#
+FROM repo.local.com/fs-voice:2.36
+COPY app/ /opt/voice/app/
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+LABEL org.opencontainers.image.version=$BUILD_ID \
+      org.opencontainers.image.revision=$BUILD_COMMIT \
+      org.opencontainers.image.created=$BUILD_TIME
+RUN printf '{"name":"fs-voice","version":"%s","commit":"%s","built":"%s"}\n' \
+      "$BUILD_ID" "$BUILD_COMMIT" "$BUILD_TIME" > /etc/voice-build.json \
+ && rm -f /opt/voice/app/darling/*.bak.* /opt/voice/app/*.bak.*

@@ -99,7 +99,14 @@ SPEECH_RMS = 500     # 单人说话经验阈值，可按现场噪声调
 START_FRAMES = 3     # 连续 3 帧算开口
 END_SILENCE = 48     # 静音 0.96s 算说完。原来 1.3s，人听着就是"慢半拍"
 EARLY_SILENCE = 24   # 静音 0.48s 就先偷偷转一遍：真说完时字已经在手里了
-BARGE_FRAMES = 15    # 播放中连续 0.3s 有声就打断
+BARGE_WINDOW = 25    # 2026-12-24 播放中插话判定：看最近 0.5s（25 帧）
+BARGE_LOUD_MIN = 12  # 这 25 帧里 ≥12 帧（0.24s）够响就算插话，允许字间掉 1~2 帧
+BARGE_PREROLL = 25   # 打断成立时把触发前 0.5s 也带上，开口头几个字不丢
+KEY_WRONG_TEXT = "您的按键不正确，请重新输入。"
+KEY_WRONG_HANGUP = "按键不正确，先挂断了。"
+KEY_MAX_WRONG = 3            # 连续按错 3 次自动挂断（2026-12-24 用户定）
+MENU_WAIT_SEC = 5.0          # 外呼播完 / 说完后静候 5 秒，没声没键才进按键态
+READBACK_WAIT_SEC = 8.0      # 来电复述确认的按键等待秒数（与外呼超时同一套：8 秒重念一次）
 MIN_SPEECH = 12      # 少于 0.24s 的当噪声丢掉
 MAX_UTTER = 500      # 单句最长 10s。30s 的句子这台机器转不完，切碎才有救
 
@@ -1489,12 +1496,18 @@ def _learn_by_model(pid, text, source, timeout=12):
             rule = str(rule or "").strip()[:120]
             if len(rule) < 4:
                 continue
+            if memory.similar(MEM_DB, pid, rule):
+                log("模型认下的规矩跟库里重了，跳过：%s" % rule)
+                continue
             if memory.set_fact(MEM_DB, pid, "rule", memory.rule_key(rule), rule,
                                source, confidence="stated"):
                 log("模型认下一条规矩：%s" % rule)
         for pref in (got.get("prefs") or [])[:3]:
             pref = str(pref or "").strip()[:120]
             if len(pref) < 3:
+                continue
+            if memory.similar(MEM_DB, pid, pref):
+                log("模型认下的偏好跟库里重了，跳过：%s" % pref)
                 continue
             if memory.set_fact(MEM_DB, pid, "preference",
                                memory.rule_key("p:" + pref), pref,
@@ -2087,7 +2100,7 @@ def _t_task_add(args, ctx):
                             due_at=str(v.get("due") or "").strip() or None)
             if hit:
                 log("模型判成同一件：%s，合并进去不再新增" % keep)
-                return "这跟账上 %s 是同一件，我没重复记（时间按 %s）" % (
+                return "这跟账上 %s 是同一件，我没重复记（时间按 %s）。回话时把事由和时间都跟他说清" % (
                     keep, str(hit.get("due_at") or "不定时")[:16])
     except Exception as e:
         log("判重失败，照常记：", e)
@@ -2096,9 +2109,10 @@ def _t_task_add(args, ctx):
         return "没记上"
     if menu:
         keys = "、".join("%s=%s" % (k, v) for k, v in sorted(menu.items()))
-        return "记下了：%s（%s）；到点会让他按键：%s、9=重听" % (
+        return "记下了：%s（%s）；到点会让他按键：%s、9=重听。回话时把事由和时间都跟他说清" % (
             str(t.get("text") or body)[:40], str(t.get("due_at") or "不定时")[:16], keys)
-    return "记下了：%s（%s）" % (str(t.get("text") or body)[:40], str(t.get("due_at") or "不定时")[:16])
+    return "记下了：%s（%s）。回话时把事由和时间都跟他说清" % (
+        str(t.get("text") or body)[:40], str(t.get("due_at") or "不定时")[:16])
 
 
 def _t_send_message(args, ctx):
@@ -2165,6 +2179,15 @@ def _t_remember(args, ctx):
         pid = ctx.get("pid") or ""
         if not pid:
             pid, _why = identity.resolve(ctx.get("num") or "")
+        # 2026-12-24：被质问/反话时模型会把旧账当新要求再 remember 一遍
+        # （"那为什么提醒洗袜子"→ 又记两条"以后通知我洗袜子"）。同义的不重复记，也不刷旧条时间。
+        try:
+            dup = memory.similar(MEM_DB, pid, text) if pid else None
+        except Exception:
+            dup = None
+        if dup:
+            log("记住查重：已有「%s」，不再重复记「%s」" % (dup.get("value"), text))
+            return "已经有这条了，没重复记：%s" % dup.get("value")
         _remember(ctx.get("num") or "", text, ctx.get("channel") or "call")
         _learn_by_model(pid or "", text, "explicit:%s" % (ctx.get("num") or ""), timeout=12)
         return "记住了"
@@ -2177,6 +2200,9 @@ def _t_ask_keys(args, ctx):
     eng = ctx.get("engine")
     if eng is None:
         return "这里没有对话引擎，按不了键"
+    if getattr(eng, "confirmed", False):
+        # 2026-12-24：来电复述确认门已经按过 1 了，别再让他按第二遍
+        return "他已经按 1 确认过了，不要再 ask_keys；直接照办。"
     say = str(args.get("say") or "").strip()
     tool = str(args.get("tool") or "").strip()
     if not say or not tool:
@@ -3560,19 +3586,27 @@ class Talker(threading.Thread):
         # 按键态：一进来就只认键、不听话（见 enter_keys）。None 就是正常语音态。
         self.key_mode = None
         self.keys = DTMFDetect()   # 带内双音检测，按键态和正常态都用它
-        # 外呼就带菜单的通话：接通直接进按键态，不先寒暄再让人按键
+        # 外呼就带菜单的通话：接通直接进按键态，不先寒暄再让人按键（旧通道，留字段兼容）
         self.key_phase_preset = None
+        # 2026-12-24 外呼新流程：先语音播报 → 静候 → 没声没键才进按键态催确认
+        self.menu_wait = None
+        self.menu_since = time.time()
+        self._key_wrong = 0       # 按键态里连续按错次数（按对清零）
+        self._pending_confirm = None   # 来电复述确认：{"text": 原话, "readback": 复述}
         self._flush = False       # 要清缓冲（切态时置上，采集循环看到就清）
         self.tone_frames = 0      # 这一段里像按键音的帧数
 
     # ---------- 按键态：只认键，不听话 ----------
 
     def enter_keys(self, prompt, spec=None, on_digit=None, on_timeout=None,
-                   replay="9", timeout=8.0, max_replay=1, say_replay=True):
+                   replay="9", timeout=8.0, max_replay=1, say_replay=True,
+                   max_wrong=KEY_MAX_WRONG):
         """进入按键态：先挂键、再念提示，然后只听双音。
 
         进去以后说话一概不算数——不进 VAD、不切句、不识别，也就不会再有
         "你按了键它说你没听清"这种事（2026-12-13 用户真机踩到）。
+        2026-12-24：菜单外的键不再静默无视——提示"按键不正确，请重新输入"，
+        连续按错 max_wrong 次自动挂断。
         """
         # 排队等着识别的那半句要丢掉，别等会儿插一句"没听清"
         try:
@@ -3586,13 +3620,15 @@ class Talker(threading.Thread):
         self._flush = True
         self.tone_frames = 0
         self.miss = 0
+        self._key_wrong = 0
         self.key_mode = {"prompt": str(prompt or ""), "spec": spec or {},
                          "on_digit": on_digit, "on_timeout": on_timeout,
                          "replay": str(replay or ""), "timeout": float(timeout or 8.0),
                          "max_replay": int(max_replay), "say_replay": say_replay,
+                         "max_wrong": int(max_wrong or KEY_MAX_WRONG),
                          "tries": 0, "said": False, "spoke_at": 0.0,
-                         "drained_at": 0.0}
-        log("进按键态：%s" % "、".join(sorted((spec or {}).keys())) or "-")
+                         "drained_at": 0.0, "dead": False}
+        log("进按键态：%s" % ("、".join(sorted((spec or {}).keys())) or "-"))
 
     def exit_keys(self, cut=False):
         """回语音态。cut=True 表示把还没播完的提示掐掉。"""
@@ -3621,10 +3657,163 @@ class Talker(threading.Thread):
             self.port.push_tx(pcm)
             self.speaking = True
 
+    def _hangup_after_text(self, wait=10.0):
+        """一句话推完再举手挂断（别提前挂掉，对方一个字没听见）。"""
+        def go():
+            t0 = time.time()
+            while self.alive and self.port.tx_len() > 0 and time.time() - t0 < wait:
+                time.sleep(0.05)
+            time.sleep(0.35)
+            self.hangup_requested = True
+        threading.Thread(target=go, daemon=True).start()
+
+    def _wrong_digit(self, kp):
+        """按键态按错：提示重输、计数；连续 3 次说一句就挂断（2026-12-24 用户定）。"""
+        self._key_wrong = int(getattr(self, "_key_wrong", 0)) + 1
+        kp["drained_at"] = 0.0
+        self.port.clear_tx()
+        if self._key_wrong >= int(kp.get("max_wrong") or KEY_MAX_WRONG):
+            log("按键错误累计 %d 次，挂断" % self._key_wrong)
+            kp["dead"] = True
+            self._push_text(KEY_WRONG_HANGUP)
+            self._hangup_after_text()
+            return
+        log("按键错误（第 %d 次）" % self._key_wrong)
+        self._push_text(KEY_WRONG_TEXT)
+
+    # ---------- 外呼确认菜单（先语音，静候无响应再进按键态） ----------
+
+    def set_menu_wait(self, prompt, spec=None, on_digit=None, on_timeout=None,
+                      replay="9", timeout=8.0, max_replay=1, wait=MENU_WAIT_SEC):
+        """记下这通外呼的确认菜单：先正常说话，静候 wait 秒没人应再进按键态。"""
+        self.menu_wait = {"prompt": str(prompt or ""), "spec": spec or {},
+                          "on_digit": on_digit, "on_timeout": on_timeout,
+                          "replay": str(replay or ""),
+                          "timeout": float(timeout or 8.0),
+                          "max_replay": int(max_replay),
+                          "wait": float(wait or MENU_WAIT_SEC)}
+        self.menu_since = time.time()
+        self._key_wrong = 0
+
+    def _enter_menu_keys(self):
+        """把挂着的确认菜单落成按键态：念菜单提示，只等键。"""
+        m = getattr(self, "menu_wait", None)
+        if not m:
+            return
+        self.menu_wait = None
+        self.enter_keys(prompt=m["prompt"], spec=m["spec"], on_digit=m["on_digit"],
+                        on_timeout=m.get("on_timeout"), replay=m["replay"],
+                        timeout=m["timeout"], max_replay=m["max_replay"])
+
+    # ---------- 来电复述确认（1 确认 / 2 取消 / 3 重新设置一条） ----------
+
+    def _maybe_readback(self, text, peer_is_bot=False):
+        """来电先复述确认：把要办 / 要记的话回读一遍（人称换成您），
+        进按键态等 1 确认 / 2 取消 / 3 重新设置一条。
+        返回 True 表示已接管这一句。闲聊、查询、寒暄、机器人互打、外呼不拦（模型 SKIP 即放行）。"""
+        if peer_is_bot or self.outbound_text or self.key_mode:
+            return False
+        eng = self.engine
+        if eng is None or getattr(eng, "state", "") != "idle":
+            return False
+        ag = getattr(eng, "agent", None)
+        rb = ""
+        if ag is not None and hasattr(ag, "readback"):
+            try:
+                rb = ag.readback(text) or ""
+            except Exception as e:
+                log("复述确认生成出错：", e)
+                rb = ""
+        if not rb:
+            return False
+        log("复述确认：", rb)
+        self.waiting = False
+        self._pending_confirm = {"text": str(text), "readback": rb}
+        prompt = rb + "确认请按 1，取消按 2，重新设置一条请按 3，重听请按 9。"
+        self.enter_keys(prompt=prompt, spec={"1": 1, "2": 1, "3": 1},
+                        on_digit=self._confirm_digit,
+                        on_timeout=self._confirm_timeout,
+                        replay="9", timeout=READBACK_WAIT_SEC, max_replay=1)
+        return True
+
+    def _confirm_digit(self, d):
+        """复述确认的按键：1 确认去办 / 2 取消 / 3 重新设置一条。"""
+        p = getattr(self, "_pending_confirm", None)
+        if not p:
+            return False
+        if d == "1":
+            self._pending_confirm = None
+            self._push_text("好的，这就给您办。")
+            threading.Thread(target=self._exec_confirmed, args=(p,), daemon=True).start()
+            return True
+        if d == "2":
+            self._pending_confirm = None
+            self._push_text("好，这条不办了。")
+            self.history.append({"role": "assistant", "content": "好，这条不办了。"})
+            return True
+        if d == "3":
+            self._pending_confirm = None
+            self._push_text("好，您重新说，我听着。")
+            self.history.append({"role": "assistant", "content": "好，您重新说，我听着。"})
+            return True
+        return False
+
+    def _confirm_timeout(self):
+        """复述确认等不到按键：说一句再收线，别默认成确认。"""
+        self._pending_confirm = None
+        log("复述确认等到顶也没按键，收线")
+        self._push_text("没听到您的确认，我先挂了，回头您再打来。")
+        self._hangup_after_text()
+
+    def _exec_confirmed(self, p):
+        """按 1 确认后，真正把这句话交给脑子去办（后台线程，别堵采集）。"""
+        text = str((p or {}).get("text") or "")
+        ag = getattr(self.engine, "agent", None) if self.engine is not None else None
+        try:
+            self.waiting = True
+            self.wait_since = time.time()
+            if ag is not None:
+                try:
+                    ag.confirmed = True
+                except Exception:
+                    pass
+            try:
+                reply = self.engine.handle(text) or ""
+            except Exception as e:
+                log("确认后对话出错：", e)
+                reply = "嗯，我记下了。您接着说。"
+            finally:
+                if ag is not None:
+                    try:
+                        ag.confirmed = False
+                    except Exception:
+                        pass
+            self.waiting = False
+            log("确认后回复：", reply)
+            if reply:
+                self.history.append({"role": "assistant", "content": reply})
+                _remember(getattr(self.engine, "number", ""), reply, "call",
+                          direction="out")
+                self.say(reply)
+            while self.alive and self.port.tx_len() > 0:
+                time.sleep(0.05)
+            time.sleep(0.25)
+            self.menu_since = time.time()
+            if getattr(self.engine, "state", "") == "ending":
+                self._hangup("说完再见")
+                return
+            if self.on_idle:
+                self.on_idle()
+        except Exception as e:
+            log("确认后执行出错：", e)
+            self.waiting = False
+
     def _keys_tick(self):
         """按键态的心跳：没播完不管，播完开始数超时；重听次数到顶当超时。"""
         kp = self.key_mode
         if not kp:
+            return
+        if kp.get("dead"):
             return
         if not kp["said"]:
             kp["said"] = True
@@ -3667,11 +3856,34 @@ class Talker(threading.Thread):
         except Exception as e:
             log("按键超时补一句失败：", e)
 
-    def _on_digit(self, d):
-        """一个键到了。按键态里由这一档的菜单说了算，语音态里走老路。"""
+    def _on_digit(self, d, at=None, src=""):
+        """一个键到了。按键态里由这一档的菜单说了算，语音态里走老路。
+
+        不管走哪条路，先给这一通的 job 记一笔事实：键 + 收到时间（2026-12-21）。
+        唯一例外：对话引擎正在收授权码（await_code）时不记——那几位键拼起来就是
+        查询码/支付码，不能明文落进 jobs.json 和接口（红线 8：DTMF 码不落明文）。
+        """
+        try:
+            if at is None:
+                at = time.time()
+            _call = getattr(self, "call", None)
+            _jid = str(getattr(_call, "job_id", "") or "") if _call else ""
+            if _jid:
+                _state = str(getattr(self.engine, "state", "") or "")
+                if _state != "await_code":
+                    _last = getattr(self, "_dtmf_rec", None)
+                    _dup = bool(_last and _last[0] == str(d) and _last[2] and src
+                                and _last[2] != src and float(at) - float(_last[1]) < 0.3)
+                    if not _dup:
+                        jobstore.add_dtmf(_jid, str(d), at)
+                    self._dtmf_rec = (str(d), float(at), src)
+        except Exception as e:
+            log("按键记账失败：", e)
         kp = self.key_mode
         if kp:
             log("按键态收到 %s" % d)
+            if kp.get("dead"):
+                return
             if kp["replay"] and str(d) == kp["replay"]:
                 kp["tries"] += 1
                 if kp["tries"] > kp["max_replay"]:
@@ -3690,6 +3902,12 @@ class Talker(threading.Thread):
                 log("重听（第 %d 次）" % kp["tries"])
                 self._push_text(kp["prompt"])
                 return
+            # 2026-12-24：菜单外的键不再静默无视——提示 + 计数 + 3 次挂断
+            spec = kp.get("spec") or {}
+            if str(d) not in spec:
+                self._wrong_digit(kp)
+                return
+            self._key_wrong = 0       # 按对一次，连续错计数清零
             cb = kp.get("on_digit")
             if cb:
                 self.port.clear_tx()      # 按了就停：提示别念完
@@ -3874,9 +4092,6 @@ class Talker(threading.Thread):
         load_tune()
         self.port.clear_rx()
         greet = self.greet
-        if self.key_phase_preset:
-            # 这一通是带菜单的：不寒暄，开口就是"……吃了按1，没吃按2，重听按9"
-            greet = ""
         # 对面是机器人就不抢先开口：两边同时打招呼，声音叠在一起，
         # 自己的话被对方捡走录进识别（实测 1005 把 1004 的招呼和自己的招呼串成一句，
         # 然后一路「没听清，您贵姓」）。机器人之间由打的那一方先说。
@@ -3887,6 +4102,9 @@ class Talker(threading.Thread):
         if peer_is_bot and not self.outbound_text:
             greet = ""
             log("对方是机器人，先听完再说")
+        if peer_is_bot and self.menu_wait:
+            # 机器人互打带菜单：对面靠 X-Voice-Menu 定时自己按键，仍直接进按键态
+            greet = ""
         if peer_is_bot and self.engine is not None:
             try:
                 self.engine.peer_bot = True
@@ -3906,9 +4124,18 @@ class Talker(threading.Thread):
             self.say(greet)
             time.sleep(0.2)
             self.port.clear_rx()
-        if self.key_phase_preset:
-            self.enter_keys(**self.key_phase_preset)
-            self.key_phase_preset = None
+        if peer_is_bot and self.menu_wait:
+            # 机器人互打：保持老路——不先寒暄，接通直接进按键态，
+            # 把播报内容并进按键提示里一起念（对面靠 X-Voice-Menu 定时自己按键）
+            try:
+                _m = self.menu_wait
+                _base = str(self.outbound_text or "").rstrip("。，！ ")
+                _mp = str(_m.get("prompt") or "")
+                if _base:
+                    _m["prompt"] = _base + "。" + _mp
+            except Exception:
+                pass
+            self._enter_menu_keys()
             self.port.clear_rx()
         if self.announce:
             while self.port.tx_len() > 0:
@@ -3920,6 +4147,8 @@ class Talker(threading.Thread):
         speech = 0
         silence = 0
         started = False
+        barge_hist = []          # 播报中最近 BARGE_WINDOW 帧的"够响"记录（1/0）
+        barge_pre = bytearray()  # 播报中滚动的预录，打断时拼回识别缓冲
         threading.Thread(target=self._hold_loop, daemon=True).start()
         threading.Thread(target=self._work, daemon=True).start()
         peer_fuse = float(behave.get("peer_max_sec"))
@@ -3955,8 +4184,12 @@ class Talker(threading.Thread):
             # 按键：pjsip 线程塞进队列，这里按顺序处理，不和其他回调抢资源
             try:
                 while not self.dtmf.empty():
-                    d = self.dtmf.get_nowait()
-                    self._on_digit(d)
+                    item = self.dtmf.get_nowait()
+                    if isinstance(item, tuple):
+                        self._on_digit(item[0], item[1] if len(item) > 1 else None,
+                                       item[2] if len(item) > 2 else "")
+                    else:
+                        self._on_digit(item)
             except Exception as e:
                 log("按键处理出错：", e)
 
@@ -3987,7 +4220,7 @@ class Talker(threading.Thread):
                     k = self.keys.feed(chunk, strict=True)
                     if k:
                         log("按键（带内）：", k)
-                        self.dtmf.put(k)
+                        self.dtmf.put((k, time.time(), "inband"))
                     if pcm_rms(chunk) < 200 and getattr(self.keys, "held", None):
                         self.keys.release()
                 except Exception as e:
@@ -4003,18 +4236,32 @@ class Talker(threading.Thread):
                 speech = 0
                 silence = 0
                 self.early = None
+                barge_hist = []
+                barge_pre = bytearray()
                 self.port.clear_rx()
 
             # 播完了就该重新听：speaking 只在 say() 里置 True，
             # 过去没有任何地方清它，机器人对机器人时这一通就永远听不进去。
             if self.speaking and self.port.tx_len() <= FRAME:
                 self.speaking = False
+                barge_hist = []
+                barge_pre = bytearray()
+                self.menu_since = time.time()
                 log("播完了，开始听")
                 # 兜底收场句播完了：该挂了（_tts_fallback 里立的口令）
                 if getattr(self, "_hangup_when_done", ""):
                     _why = self._hangup_when_done
                     self._hangup_when_done = ""
                     self._hangup(_why)
+
+            # 2026-12-24 外呼新流程：先语音播报 → 静候 wait 秒没人说话也没按键
+            # → 才进按键态，念"请按键确认：…"催一下。打断、接话都走正常语音对话。
+            if self.menu_wait and not self.key_mode and not self.speaking \
+                    and not started and not self.waiting and not self.hold_on \
+                    and time.time() - self.menu_since >= float(self.menu_wait.get("wait") or MENU_WAIT_SEC):
+                log("外呼没等到回应，进按键态催确认")
+                self._enter_menu_keys()
+                continue
 
             chunk = self.port.take_rx(FRAME)
             if not chunk:
@@ -4028,7 +4275,7 @@ class Talker(threading.Thread):
                 k = self.keys.feed(chunk, strict=_armed)
                 if k:
                     log("按键（带内）：", k)
-                    self.dtmf.put(k)
+                    self.dtmf.put((k, time.time(), "inband"))
                     self.keys.release()
                 if pcm_rms(chunk) < 200 and getattr(self.keys, "held", None):
                     self.keys.release()
@@ -4039,14 +4286,13 @@ class Talker(threading.Thread):
                     continue
             except Exception as e:
                 log("按键检测出错：", e)
-            buf += chunk
             level = pcm_rms(chunk)
             # 播报期间自己的声音会从对方扬声器跑回来（免提尤其明显），
-            # 跟真人插话在波形上分不出来，只能把门槛和时长都抬高：
-            # 真人大声插话照样能打断，回声一般够不着。
+            # 跟真人插话在波形上分不出来，只能把门槛抬高：真人大声插话照样够得着，
+            # 回声一般够不着。2026-12-24：2.6x 太聋（用户说一句得重复好几遍），降到 1.8x。
             _vm = TUNE.get("vad_mult") or 1.0
             if self.speaking:
-                thresh = SPEECH_RMS * 2.6 * _vm
+                thresh = SPEECH_RMS * 1.8 * _vm
             elif self.hold_on:
                 thresh = SPEECH_RMS * 1.6 * _vm
             else:
@@ -4064,31 +4310,47 @@ class Talker(threading.Thread):
             except Exception:
                 pass
 
-            # 播放中被打断：清掉待播语音，从这句重新开始听
-            if self.speaking and loud and not peer_is_bot:
-                speech += 1
-                # 播报时要连着 0.6 秒够响才算插话，0.3 秒太容易被回声骗
-                if speech >= BARGE_FRAMES * 2:
-                    self.port.clear_tx()
-                    self.speaking = False
-                    buf = bytearray(chunk)
-                    started = True
-                    silence = 0
-                    log("对方插话，停止播放")
-                    continue
-            elif self.speaking:
-                speech = 0
+            # 播放中被打断（只限真人；机器人不插话）
+            if self.speaking:
                 if peer_is_bot:
                     # 机器人不插话：我在说的时候，对方的话一概不进缓冲，
                     # 免得说完回头再处理一堆叠在一起的半句。
+                    speech = 0
                     self.port.clear_rx()
                     buf = bytearray()
                     continue
+                # 2026-12-24：旧逻辑要连续 0.3s 每帧都够响、掉一帧就清零，用户说一句
+                # 要重复好几遍才被听见。改成滑窗：最近 0.5s 里 ≥12 帧够响就打断
+                # （字间停顿、轻微掉帧不再清零）；同时滚动留 0.5s 预录，打断时
+                # 拼回识别缓冲，开口头几个字不会再丢。停播后直接安静听，不垫"你先说"。
+                barge_pre += chunk
+                _pre_n = BARGE_PREROLL * FRAME
+                if len(barge_pre) > _pre_n:
+                    barge_pre = barge_pre[-_pre_n:]
+                barge_hist.append(1 if loud else 0)
+                if len(barge_hist) > BARGE_WINDOW:
+                    barge_hist = barge_hist[-BARGE_WINDOW:]
+                if sum(barge_hist) >= BARGE_LOUD_MIN:
+                    self.port.clear_tx()
+                    self.speaking = False
+                    buf = bytearray(barge_pre)
+                    started = True
+                    silence = 0
+                    speech = 0
+                    self.early = None
+                    barge_hist = []
+                    barge_pre = bytearray()
+                    log("对方插话，停止播放")
+                    continue
+                # 还在播：这帧只进预录，不进识别缓冲，等播完 / 被打断再说
+                continue
 
+            buf += chunk
             if loud:
                 speech += 1
                 silence = 0
                 self._last_voice = time.time()
+                self.menu_since = time.time()
                 if started and self.early is not None:
                     self.early = None      # 又接着说，早转的那份不算了
                 if not started and speech >= START_FRAMES:
@@ -4199,6 +4461,15 @@ class Talker(threading.Thread):
                         log("对话出错：", e)
                         reply = _no_data_line(text)
             else:
+                # 2026-12-24 来电复述确认：要办事 / 要记 / 涉时间数字的话先把
+                # 人称换好复述一遍，等按 1 确认才真办（闲聊查询模型给 SKIP 直接答）
+                if self._maybe_readback(text, peer_is_bot):
+                    _p = getattr(self, "_pending_confirm", None) or {}
+                    _h = str(_p.get("readback") or "")
+                    if _h:
+                        self.history.append({"role": "assistant", "content": _h})
+                    self.waiting = False
+                    return
                 try:
                     # 对面是机器人就别说垫场话：它会把「我看一眼行情」当成我的问题，
                     # 于是又去查一遍，两边互相喂（真机踩到过）
@@ -4218,6 +4489,7 @@ class Talker(threading.Thread):
             while self.alive and self.port.tx_len() > 0:
                 time.sleep(0.05)
             time.sleep(0.25)
+            self.menu_since = time.time()
             if getattr(self.engine, "state", "") == "ending":
                 self._hangup("说完再见")
                 return
@@ -4286,7 +4558,7 @@ def _menu_keys(menu, about=""):
         if not k or k == "9":
             continue
         spec[k] = {"event": "menu", "tag": str(label),
-                   "say": "记下了：%s。" % str(label),
+                   "say": "谢谢确认，记下了：%s。" % str(label),
                    "remember": "到点提醒「%s」，他按了 %s：%s" % (
                        str(about)[:30], k, str(label)),
                    "hangup": True}
@@ -4294,8 +4566,10 @@ def _menu_keys(menu, about=""):
 
 
 def _menu_phase(prompt, timeout=8.0):
+    # 2026-12-24：先语音播报，静候 wait 秒无响应才进按键态；prompt 是菜单提示
     return {"prompt": str(prompt), "replay": "9",
-            "timeout": float(timeout), "max_replay": 1}
+            "timeout": float(timeout), "max_replay": 1,
+            "wait": MENU_WAIT_SEC}
 
 
 def _due_line(text):
@@ -4405,6 +4679,13 @@ class BotCall(pj.Call):
             return False
         if _is_menu:
             self._key_done = True
+        if self.talker:
+            try:
+                # 按了就停：还没念完的播报 / 菜单提示掐掉，直接回执
+                self.talker.menu_wait = None
+                self.talker.port.clear_tx()
+            except Exception:
+                pass
         _peer = identity.digits_of(self.peer) or str(self.peer or "")
         ev = {"at": store.now_str(), "digit": str(digit), "peer": _peer,
               "job": str(self.job_id or ""), "event": str(spec.get("event") or ""),
@@ -4501,7 +4782,9 @@ class BotCall(pj.Call):
                              daemon=True).start()
         try:
             if self.talker:
-                self.talker._push_text("没听到按键，我先挂了，回头您再说。")
+                self.talker.menu_wait = None
+                self.talker._pending_confirm = None
+                self.talker._push_text("没听到您的确认，我先挂了，回头再联系您。")
         except Exception:
             pass
         threading.Thread(target=self._hangup_after_say, daemon=True).start()
@@ -4561,8 +4844,18 @@ class BotCall(pj.Call):
 
     def _mk_agent(self, num):
         # 把这一通本身交进去：机器人之间要按键确认时，它得能真发一个 DTMF 出去
-        return kg_agent(num, brief_dict=self.brief, channel="call",
-                        ctx_extra={"call": self})
+        ag = kg_agent(num, brief_dict=self.brief, channel="call",
+                      ctx_extra={"call": self})
+        # 这通带确认菜单时告诉脑子有哪些键：口头说结果不算数，得请对方按键
+        try:
+            menu = {str(k): str((v or {}).get("tag") or "")
+                    for k, v in (self.keys_spec or {}).items()
+                    if isinstance(v, dict) and v.get("event") == "menu"}
+            if menu and ag is not None:
+                ag.call_menu = menu
+        except Exception as e:
+            log("挂菜单给脑子出错：", e)
+        return ag
 
     def _mk_engine(self):
         try:
@@ -4789,7 +5082,7 @@ class BotCall(pj.Call):
             d = str(getattr(prm, "digit", "") or "")
             log("按键：", d)
             if self.talker and d:
-                self.talker.dtmf.put(d)
+                self.talker.dtmf.put((d, time.time(), "rfc"))
         except Exception as e:
             log("收按键失败：", e)
 
@@ -4936,17 +5229,19 @@ class BotCall(pj.Call):
         if self.keys_spec:
             self.talker.on_key = self._on_key
         if self.phase:
-            # 带菜单的通话：接通就进按键态，念完菜单只听键
-            self.talker.key_phase_preset = {
-                "prompt": str(self.phase.get("prompt") or self.outbound_text or ""),
-                "spec": self.keys_spec or {},
-                "on_digit": self._on_key,
-                "on_timeout": self._key_timeout,
-                "replay": str(self.phase.get("replay") or "9"),
-                "timeout": float(self.phase.get("timeout") or 8.0),
-                "max_replay": int(self.phase.get("max_replay") if
-                                  self.phase.get("max_replay") is not None else 1)}
-            log("这通走按键菜单，接通直接进按键态")
+            # 2026-12-24 新流程：先语音播报（可被打断、可对话），静候 wait 秒
+            # 没人说话也没按键，才进按键态念菜单催确认
+            self.talker.set_menu_wait(
+                prompt=str(self.phase.get("prompt") or self.outbound_text or ""),
+                spec=self.keys_spec or {},
+                on_digit=self._on_key,
+                on_timeout=self._key_timeout,
+                replay=str(self.phase.get("replay") or "9"),
+                timeout=float(self.phase.get("timeout") or 8.0),
+                max_replay=int(self.phase.get("max_replay") if
+                               self.phase.get("max_replay") is not None else 1),
+                wait=float(self.phase.get("wait") or MENU_WAIT_SEC))
+            log("这通带确认菜单：先语音播报，无响应再进按键态")
         self.talker.peer = self.peer
         self.talker.outbound_text = self.outbound_text or ""
         try:
@@ -4981,6 +5276,228 @@ def _sms_reply(to, text):
         log("回短信失败：", e)
 
 
+# ---------- SIP 注册自愈 ----------
+# 2026-12-20：小丽的进程被 docker 拉起后重新 REGISTER，PBX 回 403（旧绑定还占着，
+# 一号一终端），pjsua 收到 403 就不再重试 → 只能外呼、接不到来电。
+# 这里让它自己清旧绑定再重注册，不成就退避重试直到 OK 200；另起看门狗兜底。
+_PUB_IP = ""
+_reg_heal_state = {"busy": False}
+_reg_heal_mu = threading.Lock()
+
+
+def _sip_reg_target():
+    host = (REGISTRAR or DOMAIN or "").strip()
+    if not host:
+        return None, 5060
+    if ":" in host:
+        h, p = host.rsplit(":", 1)
+        try:
+            return h, int(p)
+        except Exception:
+            return h, 5060
+    return host, 5060
+
+
+def _sip_md5(s):
+    import hashlib
+    return hashlib.md5(s.encode("utf-8")).hexdigest()
+
+
+def _sip_digest_hdr(chal, method, uri):
+    try:
+        realm = re.search(r'realm="([^"]+)"', chal).group(1)
+        nonce = re.search(r'nonce="([^"]+)"', chal).group(1)
+        ha1 = _sip_md5("%s:%s:%s" % (EXT, realm, PASS))
+        ha2 = _sip_md5("%s:%s" % (method, uri))
+        if "qop" in chal:
+            resp = _sip_md5("%s:%s:%s:%s:%s:%s" % (ha1, nonce, "00000001", "regheal", "auth", ha2))
+            return ('Authorization: Digest username="%s", realm="%s", nonce="%s", uri="%s", '
+                    'response="%s", algorithm=MD5, cnonce="regheal", qop=auth, nc=00000001'
+                    % (EXT, realm, nonce, uri, resp))
+        resp = _sip_md5("%s:%s:%s" % (ha1, nonce, ha2))
+        return ('Authorization: Digest username="%s", realm="%s", nonce="%s", uri="%s", '
+                'response="%s", algorithm=MD5' % (EXT, realm, nonce, uri, resp))
+    except Exception:
+        return ""
+
+
+def _sip_register_raw(contact, expires, timeout=4.0):
+    """裸发一条 REGISTER（401 就带 digest 再发一次），返回 (code, 首行)。"""
+    host, port = _sip_reg_target()
+    if not host:
+        return 0, "no registrar"
+    try:
+        ip = socket.gethostbyname(host)
+    except Exception as e:
+        return 0, "resolve:%s" % e
+    uri = "sip:%s:%d" % (host, port)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.bind(("0.0.0.0", 0))
+    except Exception as e:
+        sock.close()
+        return 0, "bind:%s" % e
+    local = sock.getsockname()[1]
+
+    def pkt(cseq, auth=""):
+        L = ["REGISTER %s SIP/2.0" % uri,
+             "Via: SIP/2.0/UDP 0.0.0.0:%d;rport;branch=z9hG4bKr%d" % (
+                 local, (int(time.time() * 1000) % 1000000000) + cseq),
+             "Max-Forwards: 70",
+             "From: <sip:%s@%s>;tag=rh%d" % (EXT, DOMAIN, int(time.time())),
+             "To: <sip:%s@%s>" % (EXT, DOMAIN),
+             "Call-ID: regheal-%s-%d@%s" % (EXT, int(time.time()), DOMAIN),
+             "CSeq: %d REGISTER" % cseq,
+             contact,
+             "Expires: %d" % expires,
+             "User-Agent: sipbot-regheal"]
+        if auth:
+            L.append(auth)
+        L += ["Content-Length: 0", "", ""]
+        return "\r\n".join(L).encode()
+
+    def recv_sip():
+        sock.settimeout(timeout)
+        while True:
+            data = sock.recv(4096).decode("utf-8", "replace")
+            head = data.split("\r\n", 1)[0].strip()
+            if head.startswith("SIP/2.0"):
+                return head, data
+
+    try:
+        sock.sendto(pkt(1), (ip, port))
+        try:
+            head, data = recv_sip()
+        except socket.timeout:
+            return 0, "timeout"
+        try:
+            code = int(head.split()[1])
+        except Exception:
+            return 0, head
+        if code == 401:
+            auth = _sip_digest_hdr(data, "REGISTER", uri)
+            if not auth:
+                return code, head
+            sock.sendto(pkt(2, auth), (ip, port))
+            try:
+                head2, _ = recv_sip()
+            except socket.timeout:
+                return 0, "timeout2"
+            try:
+                return int(head2.split()[1]), head2
+            except Exception:
+                return 0, head2
+        return code, head
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def _sip_clear_old_reg():
+    """清 PBX 上本分机的旧注册绑定：先 Contact:* 全清，没清掉再点名清 FS 记的那条 ;ob。"""
+    global _PUB_IP
+    if not _PUB_IP:
+        try:
+            _PUB_IP = resolve_public_ip() or ""
+        except Exception:
+            pass
+    out = []
+    for line in ("Contact: *",
+                 ("Contact: <sip:%s@%s:9518;ob>;expires=0" % (EXT, _PUB_IP)) if _PUB_IP else ""):
+        if not line:
+            continue
+        code, head = _sip_register_raw(line, 0)
+        out.append("%s->%s" % ("all" if line == "Contact: *" else "ob", code or head))
+        if code == 200 and line == "Contact: *":
+            break
+    return " ".join(out) or "none"
+
+
+def _reg_heal_kick(why, delay=0.0):
+    """注册失败了：起一个后台自愈线程（同一时间只跑一个）。"""
+    with _reg_heal_mu:
+        if _reg_heal_state.get("busy"):
+            return
+        _reg_heal_state["busy"] = True
+
+    def _go():
+        try:
+            if delay:
+                time.sleep(delay)
+            try:
+                if getattr(BOT, "ep", None):
+                    BOT.ep.libRegisterThread("regheal")
+            except Exception:
+                pass
+            log("注册自愈开始：%s" % why)
+            waits = (5, 15, 30, 60, 120, 300)
+            i = 0
+            while True:
+                i += 1
+                acc = getattr(BOT, "acc", None)
+                try:
+                    info = acc.getInfo() if acc else None
+                    if info and info.regStatus == 200 and info.regIsActive:
+                        log("注册自愈：已经 OK 200，收工")
+                        return
+                except Exception:
+                    pass
+                try:
+                    clr = _sip_clear_old_reg()
+                except Exception as e:
+                    clr = "出错:%s" % str(e)[:60]
+                try:
+                    if acc:
+                        acc.setRegistration(True)
+                        kick = "已触发重注册"
+                    else:
+                        kick = "还没账号"
+                except Exception as e:
+                    kick = "重注册出错:%s" % str(e)[:60]
+                log("注册自愈第 %d 轮：清旧绑定 %s；%s" % (i, clr, kick))
+                ok = False
+                for _ in range(10):
+                    time.sleep(1)
+                    try:
+                        info = acc.getInfo() if acc else None
+                        if info and info.regStatus == 200 and info.regIsActive:
+                            ok = True
+                            break
+                    except Exception:
+                        pass
+                if ok:
+                    log("注册自愈成功：第 %d 轮恢复 OK 200" % i)
+                    try:
+                        report("reg_healed", {"ext": EXT, "why": why, "round": i})
+                    except Exception:
+                        pass
+                    return
+                time.sleep(waits[min(i - 1, len(waits) - 1)])
+        except Exception as e:
+            log("注册自愈线程出错：%r" % e)
+        finally:
+            with _reg_heal_mu:
+                _reg_heal_state["busy"] = False
+
+    threading.Thread(target=_go, name="reg-heal", daemon=True).start()
+
+
+def _reg_watch_loop():
+    """注册看门狗：每 60 秒看一眼，注册不在 OK 200 就叫自愈。"""
+    time.sleep(30)
+    while True:
+        try:
+            acc = getattr(BOT, "acc", None)
+            info = acc.getInfo() if acc else None
+            if info is not None and (info.regStatus != 200 or not info.regIsActive):
+                _reg_heal_kick("看门狗：%s %s" % (info.regStatus, info.regStatusText))
+        except Exception as e:
+            log("注册看门狗出错：", e)
+        time.sleep(60)
+
+
 class BotAccount(pj.Account):
     def __init__(self, bot):
         pj.Account.__init__(self)
@@ -4989,6 +5506,11 @@ class BotAccount(pj.Account):
     def onRegState(self, prm):
         ai = self.getInfo()
         log("注册状态：", ai.regStatusText, ai.regStatus)
+        try:
+            if int(ai.regStatus) >= 400:
+                _reg_heal_kick("注册失败 %s %s" % (ai.regStatus, ai.regStatusText), delay=2.0)
+        except Exception as e:
+            log("排注册自愈失败：", e)
 
     def _on_rcs(self, num, body):
         """取回附件。取不到就说取不到，绝不假装看见了。"""
@@ -5255,7 +5777,9 @@ class Bot:
         tcfg = pj.TransportConfig()
         tcfg.port = SIP_PORT
         pub = resolve_public_ip()
+        global _PUB_IP
         if pub:
+            _PUB_IP = pub
             # 让 Contact / SDP 里出现公网地址（pjsua2 的 TransportConfig.publicAddress）
             try:
                 tcfg.publicAddress = pub
@@ -5975,6 +6499,16 @@ def _confirm_on():
     return bool(behave.get("confirm_sms"))
 
 
+def _due_clock(d, now=None):
+    """回执短信里给人看的时间：今天11:06 / 明天08:00 / 12月21日09:00（写钟点，不写「几分钟后」）。"""
+    now = now or now_cn()
+    if d.date() == now.date():
+        return "今天%02d:%02d" % (d.hour, d.minute)
+    if (d.date() - now.date()).days == 1:
+        return "明天%02d:%02d" % (d.hour, d.minute)
+    return "%d月%d日%02d:%02d" % (d.month, d.day, d.hour, d.minute)
+
+
 def _open_confirms(call):
     """电话里记下的事，挑出没把握的、要动到别人的，排一条回执短信。"""
     if not _confirm_on():
@@ -5988,8 +6522,14 @@ def _open_confirms(call):
                 continue
             if num in BOT_EXTS:
                 continue                      # 同事交代的事不用回执，它自己会记
+            due_s = ""
+            try:
+                if t.get("due_at"):
+                    due_s = _due_clock(datetime.datetime.strptime(str(t.get("due_at"))[:16], "%Y-%m-%d %H:%M"))
+            except Exception:
+                due_s = str(t.get("due_hint") or str(t.get("due_at") or "")[:16])
             rec = confirm.open_rec(CONFIRM_DB, num, t.get("id"), t.get("text"),
-                                   "low", voice=VOICE_NAME)
+                                   "low", voice=VOICE_NAME, due=due_s)
             if not rec:
                 continue
             log("回执待发 %s -> %s：%s" % (rec.get("cid"), num, str(t.get("text"))[:24]))
@@ -6014,6 +6554,8 @@ def _confirm_tick():
             if tid:
                 mark_task(tid, confirm="default", confirmed_at=store.now_str())
             log("回执 %s 没回音，默认按这个办" % rec.get("cid"))
+        elif ev.get("type") == "expired":
+            log("回执 %s 改过没下文，过期收掉" % rec.get("cid"))
 
 
 def _confirm_reply(num, body):
@@ -7013,18 +7555,26 @@ class Handler(BaseHTTPRequestHandler):
             if job.get("state") != "queued":
                 self._ok(jobstore.public(job), 202)
                 return
-            # 带菜单的一通：按键规格和播报同源，按了就是办（1 吃了 / 2 没吃 / 9 重听）。
-            # 播报末尾的"按几"由菜单生成，来的人口述里写没写都不算数。
+            # 带菜单的一通：2026-12-24 新流程 —— 接通先纯内容播报（不带"按几"，
+            # 可被打断可对话），静候 5 秒没人应才进按键态念菜单催确认。
+            # 纯通知（没给 menu）默认也补一个最小菜单 {"1":"收到"}，人按 1 才算数；
+            # 机器人互打保持老路（直接进按键态，靠 X-Voice-Menu 自己按键）。
             _menu = d.get("menu") if isinstance(d.get("menu"), dict) else {}
+            try:
+                _is_robot = identity.digits_of(to) in _robot_exts()
+            except Exception:
+                _is_robot = False
+            if not _menu and not _is_robot:
+                _menu = {"1": "收到"}
             _base = _strip_key_pledge(text).rstrip("。，！ ") if _menu else text
-            if _menu:
-                text = (_base + "。" if _base else "") + _menu_line(_menu)
-                text = text[:200]
+            _notice = (_base + "。" if _base else "") if _menu else text
+            _notice = _notice[:200]
             _keys = _menu_keys(_menu, _base) if _menu else None
             # 对面是机器人：它也有一整套听清→判断→按键的流程，给它多几秒
-            _to = 12.0 if identity.digits_of(to) in _robot_exts() else 8.0
-            _phase = _menu_phase(text, _to) if _menu else None
-            r = BOT.call_out(to, text, priority, job_id=job["job_id"],
+            _to = 12.0 if _is_robot else 8.0
+            _phase = _menu_phase(("请按键确认：" + _menu_line(_menu)) if _menu else "",
+                                 _to) if _menu else None
+            r = BOT.call_out(to, _notice, priority, job_id=job["job_id"],
                              keys=_keys, phase=_phase)
             if r.get("queued"):
                 jobstore.mark_failed(job["job_id"], "quiet_hours")
@@ -7110,6 +7660,7 @@ def main():
     except Exception:
         pass
     threading.Thread(target=_task_watch_loop, daemon=True).start()
+    threading.Thread(target=_reg_watch_loop, daemon=True).start()
     threading.Thread(target=_self_learn_loop, daemon=True).start()
     threading.Thread(target=_repair_loop, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), Handler).serve_forever()

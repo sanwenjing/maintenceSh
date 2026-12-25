@@ -1,0 +1,37 @@
+# fs-voice 2.40 —— 2.39 底座 + 两套通话确认新流程（2026-12-24 用户定稿）
+#
+# 相对 2.39 只动 app 代码（两台共用一份，不改库、不改接口、不改端口）：
+#   1. sip_bot.py 外呼确认新流程：/notify 带 menu（纯通知无 menu 默认补 {"1":"收到"}，
+#      机器人除外）接通先纯内容播报（不带"按几"，可被语音打断、可正常对话）；
+#      播报完/说完静默约 5 秒没声没键，才进按键态念"请按键确认：…"菜单；
+#      按键态菜单外的键提示"您的按键不正确，请重新输入。"，连续 3 次说
+#      "按键不正确，先挂断了。"后挂断；按对说"谢谢确认，记下了：X。"播完挂断；
+#      8 秒超时重念一遍菜单，再没有说"没听到您的确认，我先挂了，回头再联系您。"
+#      挂断并记未确认（keyevents no_key）。机器人互打保持接通直接进按键态；
+#      带菜单那通脑子收到 call_menu 提示：口头说结果不算数，请对方按 1 确认。
+#   2. sip_bot.py + darling/agentloop.py 来电复述确认门：听我说完后，对要办事 /
+#      记事 / 涉具体时间数字的话，PhoneAgent.readback 先复述一遍（人称换：
+#      我→您、你→我，时间数字人名地名不改不添不漏），进按键态"确认请按 1，
+#      取消按 2，重新设置一条请按 3，重听请按 9。"；1=确认后引擎照常执行原话
+#      （confirmed=True 防二次 ask_keys）、2="好，这条不办了。"、
+#      3="好，您重新说，我听着。"；按错 / 3 次挂断 / 8 秒重念 / 超时收线同一套；
+#      纯查询（天气/时间等）、寒暄、道谢、告别、应答模型输出 SKIP 直答；
+#      机器人互打、外呼、非 idle 状态不拦。
+#   3. sip_bot.py 按键态共用校验（enter_keys/_on_digit/_wrong_digit/_hangup_after_text）：
+#      错键提示+计数+3 次挂断；按对清零；_on_key 按了就掐播报再回执。
+#   4. darling/dialogue.py Engine.opening 开场白：熟人和无档来电改为
+#      "您好，我是XX。有什么可以帮您？"；首通陌生人问称呼、ticket 补确认分支保留。
+# 端口/挂载/网络/环境变量均无变化。
+#
+FROM repo.local.com/fs-voice:2.39
+COPY app/ /opt/voice/app/
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+LABEL org.opencontainers.image.version=$BUILD_ID \
+      org.opencontainers.image.revision=$BUILD_COMMIT \
+      org.opencontainers.image.created=$BUILD_TIME
+RUN printf '{"name":"fs-voice","version":"%s","commit":"%s","built":"%s"}\n' \
+      "$BUILD_ID" "$BUILD_COMMIT" "$BUILD_TIME" > /etc/voice-build.json \
+ && rm -f /opt/voice/app/darling/*.bak.* /opt/voice/app/*.bak.* \
+ && rm -rf /opt/voice/app/__pycache__ /opt/voice/app/darling/__pycache__

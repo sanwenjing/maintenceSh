@@ -130,7 +130,7 @@ class Engine:
             return self.outbound["text"]
         if not self.pid:
             self.state = "idle"
-            return "您好，我是%s。您说。" % self.voice
+            return "您好，我是%s。有什么可以帮您？" % self.voice
         if not identity.get_person(self.pid).get("onboarded"):
             name = identity.get_person(self.pid).get("name") or ""
             if not name:
@@ -153,7 +153,7 @@ class Engine:
             self.state = "confirm"
             return hello + self._readback()
         self.state = "idle"
-        return hello + "您说。"
+        return hello + "有什么可以帮您？"
 
     # ---------- 收到一句话 ----------
 

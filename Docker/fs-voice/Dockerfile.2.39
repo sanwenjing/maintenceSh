@@ -1,0 +1,28 @@
+# fs-voice 2.39 —— 2.38 底座 + 语音避让（barge-in）改造 + 记忆脏数据治本
+#
+# 相对 2.38 只动 app 代码（两台共用一份，不改库、不改接口、不改端口）：
+#   1. sip_bot.py 语音避让：播报中打断阈值 2.6x→1.8x（保留 vad_mult 兜底）；
+#      打断判定从"连续 15 帧一帧不能掉"改成 0.5s 滑窗（25 帧里 ≥12 帧够响）；
+#      播报中只攒预录不攒识别缓冲，打断时把触发前 0.5s 预录拼回识别缓冲（不丢开头字）；
+#      停播后不垫话直接听。只限真人；机器人互打、按键态（只认键）原样不动。
+#   2. darling/memory.py：prompt_block 不再把 confidence=low 的 rule 塞进提示词；
+#      新增 similar()（去称呼/虚词后做包含比较）查同义条目。
+#   3. sip_bot.py：_t_remember 与 _learn_by_model 写入前先 memory.similar 查重，
+#      已有同义条目不重复记、不刷旧条 updated_at。
+#   4. darling/groom.py：新增 stale_low_rules()——low 置信的规矩超过 7 天没人再提
+#      自动 discard 并记 groom.jsonl（dry 不落库），并入 run() 的 done["discard"]。
+#   5. 另（数据，不在镜像里）：fs-voice2/data/memory.db 清理了 3 条脏规则 + 2 条假聊天。
+# 端口/挂载/网络/环境变量均无变化。
+#
+FROM repo.local.com/fs-voice:2.38
+COPY app/ /opt/voice/app/
+ARG BUILD_ID=dev
+ARG BUILD_COMMIT=unknown
+ARG BUILD_TIME=unknown
+LABEL org.opencontainers.image.version=$BUILD_ID \
+      org.opencontainers.image.revision=$BUILD_COMMIT \
+      org.opencontainers.image.created=$BUILD_TIME
+RUN printf '{"name":"fs-voice","version":"%s","commit":"%s","built":"%s"}\n' \
+      "$BUILD_ID" "$BUILD_COMMIT" "$BUILD_TIME" > /etc/voice-build.json \
+ && rm -f /opt/voice/app/darling/*.bak.* /opt/voice/app/*.bak.* \
+ && rm -rf /opt/voice/app/__pycache__ /opt/voice/app/darling/__pycache__

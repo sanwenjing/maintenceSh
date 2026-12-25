@@ -35,10 +35,11 @@ API = [
      '{"ok":true,"data":{"message_id":"m_1a2b3c4d","ok":true,"status":"200"}}'),
     ("GET", "/confirmations", True, "回执短信（裸数组，没有信封）",
      "", '[{"task":"T031","body":"…"}]'),
-    ("GET", "/jobs", True, "通话记录：谁打给谁、多久、整段转写、录音地址、当时说了什么",
+    ("GET", "/jobs", True, "通话记录：谁打给谁、多久、整段转写、录音地址、当时说了什么、收到的按键",
      "", '{"ok":true,"data":{"items":[{"job_id":"j_43ee76fc","duration":53,'
      '"text":"请求里让说的事","spoken":"接通后真正念出来的第一句",'
      '"answered_by":"human|announcement|voicemail","notified":true,'
+     '"dtmf":["1","9"],"dtmf_at":[1766300000,1766300007],'
      '"transcript":"…","audio_url":"/jobs/j_43ee76fc/audio"}],'
      '"total":1,"limit":50,"offset":0}}'),
     ("GET", "/persons", True, "认得的联系人", "", '{"ok":true,"data":[{"id":"p_1001","name":"王辉"}]}'),

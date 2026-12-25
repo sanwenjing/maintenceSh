@@ -64,6 +64,10 @@ def create(to, text, collect=False, ref="", priority="normal", robot="", truncat
             "transcript": "",
             "audio_url": "",
             "reason": "",
+            # 2026-12-21 调用方要"这一通收到了哪些按键"：机器人只报事实（键 + 收到时间），
+            # 解释归站里。dtmf 与 dtmf_at 一一对应，dtmf_at 是 unix 秒。
+            "dtmf": [],
+            "dtmf_at": [],
         }
         d["jobs"].append(j)
         d["jobs"] = d["jobs"][-KEEP:]
@@ -120,6 +124,35 @@ def mark_answered(job_id, kind="", notified=None):
 
 def mark_failed(job_id, reason):
     return _patch(job_id, state="failed", detail="", reason=reason, ended_at=now())
+
+
+def add_dtmf(job_id, digit, at=None):
+    """记一笔这一通收到的按键（事实）：键 + 收到时间（unix 秒，缺省现在）。
+
+    只追加，不碰状态；job 不存在或没 job_id 就什么都不做。
+    """
+    if not job_id:
+        return None
+    d = str(digit or "").strip()[:2]
+    if not d:
+        return None
+    try:
+        ts = int(at) if at is not None else now()
+    except Exception:
+        ts = now()
+    with LOCK:
+        data = _load()
+        for j in data["jobs"]:
+            if j.get("job_id") == job_id:
+                if not isinstance(j.get("dtmf"), list):
+                    j["dtmf"] = []
+                if not isinstance(j.get("dtmf_at"), list):
+                    j["dtmf_at"] = []
+                j["dtmf"].append(d)
+                j["dtmf_at"].append(ts)
+                _save(data)
+                return dict(j)
+    return None
 
 
 def get(job_id):
@@ -181,11 +214,20 @@ PUBLIC_FIELDS = ("job_id", "state", "detail", "to", "ref", "robot", "collect",
                  "text", "spoken",
                  # 2026-12-07：接通不等于通知到。谁接的（人／自动播报／语音信箱），
                  # 以及到底有没有通知到人，由模型看材料判，这里只记它的结论。
-                 "answered_by", "notified")
+                 "answered_by", "notified",
+                 # 2026-12-21 调用方要的"任一按键 + 按下时间"（机器人报事实，站里做解释）：
+                 # 两个列表一一对应，dtmf 是键（0-9、*、#），dtmf_at 是 unix 秒。
+                 "dtmf", "dtmf_at")
 
 
 def public(j):
     """对外的样子：不带发给机器人的原文，别人不需要知道播了什么。"""
     if not j:
         return None
-    return {k: j.get(k) for k in PUBLIC_FIELDS}
+    out = {k: j.get(k) for k in PUBLIC_FIELDS}
+    # 老记录没有按键字段：给空列表，别让调用方拿到 null
+    if not isinstance(out.get("dtmf"), list):
+        out["dtmf"] = []
+    if not isinstance(out.get("dtmf_at"), list):
+        out["dtmf_at"] = []
+    return out

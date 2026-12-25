@@ -8,7 +8,7 @@
 
 services:
   fs-voice2:
-    image: repo.local.com/fs-voice:2.35
+    image: repo.local.com/fs-voice:2.40
     container_name: fs-voice2
     restart: unless-stopped
     network_mode: host
@@ -55,9 +55,11 @@ services:
       VOICE_ASR_URL: ${VOICE_ASR_URL:-http://192.168.31.33:9100/v1/audio/transcriptions}
       VOICE_ASR_REMOTE_MODEL: ${VOICE_ASR_REMOTE_MODEL:-sensevoice-small}
       VOICE_ASR_REMOTE_TIMEOUT: ${VOICE_ASR_REMOTE_TIMEOUT:-5}
+      VOICE_ASR_KEY: ${VOICE_ASR_KEY:-}
       VOICE_TTS_URL: ${VOICE_TTS_URL:-http://192.168.31.33:9100/v1/audio/speech}
       VOICE_TTS_MODEL: ${VOICE_TTS_MODEL:-}
       VOICE_TTS_VOICE: ${VOICE_TTS_VOICE:-}
+      VOICE_TTS_KEY: ${VOICE_TTS_KEY:-}
       VOICE_TTS_TIMEOUT: ${VOICE_TTS_TIMEOUT:-8}
 
       # agent 模式：模型在前、代码只当执行器。以前是"名字叫小丽/小明就开"，改名字会静默退回老协议。

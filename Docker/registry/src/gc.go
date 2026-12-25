@@ -258,6 +258,8 @@ func (g *GCManager) setPhase(p string) {
 var gcSummaryRe = regexp.MustCompile(`\d+ blobs marked[^\n]*`)
 
 func (g *GCManager) run(deleteUntagged bool) {
+	g.a.opMu.Lock()
+	defer g.a.opMu.Unlock()
 	start := time.Now()
 	var (
 		before, after  int64

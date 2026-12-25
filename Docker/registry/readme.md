@@ -2,13 +2,14 @@
 
 在官方 `registry:3` 镜像里加一个 Go 管理进程（纯标准库、单二进制、前端单页内嵌）：管镜像与 tag、删 tag 后跑 GC 真释放磁盘、按项目存 docker-compose / env.example / readme.md 等多架构部署文件、生成一键部署命令、带一个像 GitHub 公开仓库一样的公开项目首页、多用户 + API 令牌 + 内置 API 文档。
 
-镜像 `repo.local.com/registry-admin:0.1`，容器 `registry-admin`，目录 `/root/git/maintenceSh/Docker/registry/`。端口 `5000`（registry）/ `8080`（管理 API + 网页 + 文档）。
+镜像 `repo.local.com/registry-admin:0.2`，容器 `registry-admin`，目录 `/root/git/maintenceSh/Docker/registry/`。端口 `5000`（registry）/ `8080`（管理 API + 网页 + 文档）。
 
 ## 做什么 / 不做什么
 
 做：
 - 以官方 distribution v3（`registry:3`）为底座，管理进程当 PID 1，把 `/bin/registry serve <配置>` 当子进程拉起；GC 时切只读配置 → 跑 `/bin/registry garbage-collect` → 切回可写。
 - 仓库/标签浏览（大小、层数、共享同一 digest 的其它 tag、创建时间）；删除 tag：同一 digest 只勾选部分 = 只 untag（其余 tag 照常可拉），全部勾选才删 manifest；随后可立即 GC 并按前后目录大小差报告 `freed_bytes`。
+- **空仓库清理（仅 admin）**：仓库列表「清理空仓库」按钮先列出 0 tag 仓库及其数据目录大小、残留 `_uploads` 文件；只有 catalog 中存在、实时无 tag 且 `_manifests/` 下没有任何文件的仓库才允许整目录删除，含未打 tag manifest 的标为跳过并给出原因。删除时与 GC 共用互斥锁并临时切只读，完成后恢复可写；支持批量 dry-run 和单个删除接口。
 - 多用户（固定 `admin` + 普通用户）、首启设置 admin 密码、PBKDF2 密码、恢复码（每次启动新码，只打 stdout，5 分钟、一次有效）、登录限速、会话、API 令牌（`rak_` 前缀、只存 sha256、full/read、30/90/180 天）、审计日志。
 - Registry 访问控制：匿名可 pull（token auth，仅发 pull 权限，不含 catalog）；push 需 `docker login`（管理台账号密码，或 API 令牌当密码；read 令牌只能拉）；Docker 客户端拿不到 delete 权限。
 - 项目文件：`common/`（readme.md 等）+ `<架构>/`（docker-compose.yml、env.example、Dockerfile…）；单文件 PUT、tar.gz 整包导入、编辑/删除；只存不构建。
@@ -39,6 +40,9 @@
 | GET | `/api/v1/overview` `/repos` `/tags?repo=` `/gc` | 概览 / 仓库 / tag 明细 / GC 状态 |
 | POST | `/api/v1/delete` | 删除 tag：`{items:[{repo,tags}],dry_run,gc,delete_untagged}`，返回逐 tag 处置 + 预计可回收字节 |
 | POST | `/api/v1/gc` | 异步启动 GC（只读窗口 + garbage-collect + 切回），409 表示已在跑 |
+| GET | `/api/v1/repos/empty` | admin：列出所有 0 tag 仓库，标记 `deletable`、`manifest_files`、`upload_files`、`dir_bytes` 与跳过原因 |
+| POST | `/api/v1/repos/cleanup-empty` | admin：批量清理空仓库，body `{names?,dry_run?}`；返回逐仓库结果、`deleted`、`skipped`、`freed_bytes`、`readonly_restored`；与 GC 互斥，运行中返回 409 |
+| DELETE | `/api/v1/repos/{name}` | admin：单个删除空仓库；有 tag 或含未打 tag manifest 返回 409 `not_empty`，不存在 404 |
 | GET | `/api/v1/public/projects` `/public/projects/{name}` `/public/projects/{name}/files/{scope}/{path}` | 公开统一实体列表（项目 + 裸仓库，含 pulls/stars/starred/latest_tag/kind/has_repo 等）/ 详情（含 images 元数据、engagement、kind）/ 文件原文 |
 | POST | `/api/v1/public/projects/{name}/star` | 登录用户点赞 / 取消点赞，body `{"starred":true\|false}` |
 | POST | `/api/v1/public/projects/{name}/deploy-command` `/projects/{name}/deploy-command` | 匿名（可关）/ 登录，生成部署命令，`{arch,values}` |
@@ -105,6 +109,7 @@ docker push <registry_addr>/<repo>:<tag>              # 必须登录
 
 ## 踩过的坑
 
+- 症状：仓库列表里出现 `0 tag / 0 B` 的仓库。原因：`docker push` 开始/失败会创建仓库目录，删除全部 tag/manifest 后 distribution 的删除接口与 GC 都不删空的仓库目录。解法：仓库列表点「清理空仓库」；含未打 tag manifest 的需先删 manifest 或跑 GC `--delete-untagged`，确认无 manifest 后再清理。
 - 症状：删了 tag、registry 里也删了 manifest，但 `du` 看存储目录没变小。原因：distribution 的 blob 按内容寻址、全局共享，删 manifest 只是断引用；必须跑 `garbage-collect`（mark-sweep）才真删层。解法：`POST /api/v1/delete` 带 `gc:true` 或网页勾选「删除后立即 GC」。
 - 症状：并发 push 时跑 GC，推成功的镜像之后拉不下来（`blob unknown`）。原因：GC 与写入并发会误删刚上传的层。解法：GC 前把 registry 切到只读配置并重启子进程（`storage.maintenance.readonly.enabled: true`），gc 完切回；只读窗口内管理端删除接口返回 409，push 会被 registry 拒绝。
 - 症状：两个 tag 指向同一 digest，删其中一个导致另一个也拉不到。原因：registry API 只有按 digest 删 manifest，会把指向它的 tag 一起删。解法：只勾选一部分时先取 manifest 原文 → 删 digest → 用剩余 tag 逐个 PUT 回去（即只 untag）；全部勾选才真删 manifest。

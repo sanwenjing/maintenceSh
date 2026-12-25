@@ -12,7 +12,7 @@ version: "2"
 
 services:
   registry:
-    image: repo.local.com/registry-admin:0.1
+    image: repo.local.com/registry-admin:0.2
     container_name: registry-admin
     restart: unless-stopped
     ports:

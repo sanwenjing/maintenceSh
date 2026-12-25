@@ -92,6 +92,9 @@ type App struct {
 
 	createdMu    sync.Mutex
 	createdCache map[string]*ImageConfigInfo
+
+	// opMu 串行化会切换 registry 只读/可写或改仓库目录的维护动作（GC、空仓库清理）
+	opMu sync.Mutex
 }
 
 func main() {
@@ -194,6 +197,9 @@ func (a *App) buildMux() *http.ServeMux {
 	mux.HandleFunc("POST /api/v1/public/projects/{name}/star", a.needUser(a.handlePublicStar))
 	mux.HandleFunc("GET /api/v1/overview", a.needUser(a.handleOverview))
 	mux.HandleFunc("GET /api/v1/repos", a.needUser(a.handleRepos))
+	mux.HandleFunc("GET /api/v1/repos/empty", a.needAdmin(a.handleEmptyRepos))
+	mux.HandleFunc("POST /api/v1/repos/cleanup-empty", a.needAdmin(a.handleCleanupEmptyRepos))
+	mux.HandleFunc("DELETE /api/v1/repos/{name...}", a.needAdmin(a.handleDeleteEmptyRepo))
 	mux.HandleFunc("GET /api/v1/tags", a.needUser(a.handleTags))
 	mux.HandleFunc("GET /api/v1/gc", a.needUser(a.handleGC))
 	mux.HandleFunc("GET /api/v1/tokens", a.needUser(a.handleTokens))

@@ -939,7 +939,9 @@ async function renderRegistry(){
   const app = $('#app');
   if (!S.user) { app.innerHTML = loginPrompt('仓库管理'); return; }
   app.innerHTML = '<h1>仓库管理</h1><div id="ov" class="statgrid"></div><div id="gcbox"></div>' +
-    '<div class="panel"><div class="panel-head"><b>仓库列表</b><button class="btn small" onclick="loadRepos(true)">刷新</button></div><div id="repolist">加载中…</div></div>';
+    '<div class="panel"><div class="panel-head"><b>仓库列表</b><span><button class="btn small" onclick="loadRepos(true)">刷新</button>' +
+    ((S.user && S.user.role === 'admin') ? ' <button class="btn small danger" onclick="askCleanEmpty()">清理空仓库</button>' : '') +
+    '</span></div><div id="repolist">加载中…</div></div>';
   await refreshOverview();
   await loadRepos(true);
 }
@@ -1004,6 +1006,37 @@ async function loadRepos(force){
   RG.repos = r.data.repos || [];
   if (force) { RG.expanded = {}; RG.tags = {}; RG.selected = {}; }
   renderRepoList();
+}
+async function askCleanEmpty(){
+  const r = await api('GET','/api/v1/repos/empty');
+  if (!r.ok) return toast(r.error?.message || '检查空仓库失败', true);
+  const all = r.data.repos || [];
+  const del = all.filter(x => x.deletable);
+  const skip = all.filter(x => !x.deletable);
+  if (!del.length) {
+    return toast(skip.length ? '没有可清理的空仓库；其余 0 tag 仓库含未打 tag 的 manifest，未自动删除' : '没有空仓库');
+  }
+  const rows = del.map(x => '<tr><td><b>' + esc(x.name) + '</b></td><td>' + fmtBytes(x.dir_bytes || 0) + '</td><td>' + (x.upload_files ? ('残留上传文件 ' + x.upload_files + ' 个') : '无 manifest') + '</td></tr>').join('');
+  const extra = skip.length ? '<p class="small muted">另有 ' + skip.length + ' 个 0 tag 仓库不能自动清理：</p><ul class="small muted">' +
+    skip.slice(0, 8).map(x => '<li>' + esc(x.name) + '：' + esc(x.reason || '含未打 tag 的 manifest') + '</li>').join('') +
+    (skip.length > 8 ? '<li>…还有 ' + (skip.length - 8) + ' 个</li>' : '') + '</ul>' : '';
+  showModal('<div class="modal"><div class="modal-head"><b>清理空仓库（' + del.length + ' 个）</b><button class="btn small" onclick="closeModal()">关闭</button></div>' +
+    '<p class="small">只删除 <b>0 tag 且无 manifest</b> 的仓库目录，不动其它仓库的 tag、镜像层和全局 blob。清理期间 registry 会短暂切只读（推送会失败几秒）。</p>' +
+    '<table class="tbl"><thead><tr><th>仓库</th><th>目录大小</th><th>说明</th></tr></thead><tbody>' + rows + '</tbody></table>' + extra +
+    '<div class="modal-foot"><button class="btn" onclick="closeModal()">取消</button><button class="btn danger" onclick="doCleanEmpty(this)">确认清理</button></div></div>');
+  window._cleanEmptyNames = del.map(x => x.name);
+}
+async function doCleanEmpty(btn){
+  btn.disabled = true;
+  const r = await api('POST','/api/v1/repos/cleanup-empty', { names: window._cleanEmptyNames || [] });
+  if (!r.ok) { btn.disabled = false; return toast(r.error?.message || '清理失败', true); }
+  closeModal();
+  const bad = (r.data.results || []).filter(x => x.action !== 'deleted');
+  toast('已清理 ' + r.data.deleted + ' 个空仓库，释放 ' + fmtBytes(r.data.freed_bytes || 0) +
+    (bad.length ? '；跳过/失败 ' + bad.length + ' 个：' + (bad[0].message || bad[0].action) : ''), bad.length > 0);
+  RG.expanded = {}; RG.tags = {}; RG.selected = {};
+  await refreshOverview();
+  await loadRepos(true);
 }
 function renderRepoList(){
   const el = $('#repolist'); if (!el) return;
